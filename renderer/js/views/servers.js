@@ -1,5 +1,11 @@
 'use strict';
 /* Servers view: launch form, lifecycle controls, live logs, external processes. */
+function applyAgenticCodingPreset(values = {}) {
+  const current = Number(values && values.contextLength);
+  const contextLength = Number.isFinite(current) && current > 0 ? Math.max(16384, Math.round(current)) : 16384;
+  return { toolCalling: true, contextLength, temperature: 0.15 };
+}
+
 const ServersView = (() => {
   const $ = id => document.getElementById(id);
   const state = { servers: [], gateway: null, paramSchema: [], config: null, selectedId: null, logTimer: null, logTail: null };
@@ -318,6 +324,7 @@ const ServersView = (() => {
       // model select (library models for gguf-path engines; server model list for ollama/lemonade)
       const modelSel = BMUtil.el('select');
       let gpuRow = null;
+      let agentPresetRow = null;
       const fillModels = async () => {
         modelSel.innerHTML = '';
         const eng = usable.find(e => e.id === engineSel.value);
@@ -329,6 +336,7 @@ const ServersView = (() => {
         assessBox.style.display = attach ? 'none' : '';
         attachNote.style.display = attach ? '' : 'none';
         if (gpuRow) gpuRow.style.display = attach ? 'none' : '';
+        if (agentPresetRow) agentPresetRow.style.display = attach ? 'none' : '';
         if (attach || eng.family === 'ollama' || eng.family === 'lemonade') {
           try {
             const list = await window.Bridge.servers.engineModels(eng.id, attach ? { port: Number(portInput.value) } : undefined);
@@ -458,8 +466,21 @@ const ServersView = (() => {
       if (inputs.flashAttention) inputs.flashAttention.addEventListener('change', assessNow);
       modelSel.addEventListener('change', assessNow);
 
+      const agentPresetBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '⚡ Agentic Coding Preset', onclick: () => {
+        const preset = applyAgenticCodingPreset({ contextLength: inputs.contextLength ? inputs.contextLength.value : undefined });
+        if (inputs.toolCalling) inputs.toolCalling.checked = preset.toolCalling;
+        if (inputs.contextLength) inputs.contextLength.value = String(preset.contextLength);
+        if (inputs.temperature) inputs.temperature.value = String(preset.temperature);
+        assessNow();
+        toast('Agentic Coding preset applied: --jinja, context 16384+, temperature 0.15', 'ok');
+      } });
+      agentPresetRow = BMUtil.el('div', { class: 'agent-preset-row', style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0' }, [
+        agentPresetBtn,
+        BMUtil.el('span', { class: 'dim small', text: 'Sets --jinja, context 16384+ and temperature 0.15 for Agent Mode.' })
+      ]);
       form.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Inference engine' }), engineSel]));
       form.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Model' }), modelSel]));
+      form.appendChild(agentPresetRow);
       form.appendChild(paramsGrid);
       form.appendChild(gpuRow);
       form.appendChild(netGrid);
@@ -519,3 +540,7 @@ const ServersView = (() => {
     }
   };
 })();
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { ServersView, applyAgenticCodingPreset };
+}
