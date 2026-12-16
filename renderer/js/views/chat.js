@@ -1,5 +1,98 @@
 'use strict';
 /* Chat view: streaming, branching conversations, thinking, attachments, MCP tools. */
+
+/** Pure Agent Mode helpers (also exported for Node tests). */
+const AgentUI = (() => {
+  const READ_WORDS = new Set(['read', 'list', 'search', 'find', 'get', 'stat', 'tree', 'grep', 'open', 'view', 'show', 'inspect', 'fetch', 'query', 'glob', 'ls', 'cat', 'head', 'tail']);
+  const EXEC_WORDS = new Set(['run', 'exec', 'execute', 'shell', 'command', 'bash', 'sh', 'terminal', 'spawn', 'kill', 'chmod', 'chown', 'sudo', 'process']);
+  const WRITE_WORDS = new Set(['write', 'edit', 'create', 'delete', 'remove', 'move', 'rename', 'mkdir', 'rmdir', 'patch', 'append', 'update', 'save', 'copy', 'cp', 'mv', 'rm', 'touch', 'apply', 'install', 'uninstall', 'upload', 'download']);
+
+  function tokensFor(name, description) {
+    return `${name || ''} ${description || ''}`
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+  }
+
+  function toolKind(name, description = '') {
+    const tokens = tokensFor(name, description);
+    if (tokens.some(t => EXEC_WORDS.has(t))) return 'exec';
+    if (tokens.some(t => WRITE_WORDS.has(t))) return 'write';
+    if (tokens.some(t => READ_WORDS.has(t))) return 'read';
+    return 'write'; // unknown tools are treated as potentially mutating
+  }
+
+  function classifyTool(name, description = '') {
+    return toolKind(name, description) === 'read' ? 'read' : 'write/exec';
+  }
+
+  function createApprovalState({ id, name, args, description } = {}) {
+    return {
+      id: id || '',
+      name: name || 'tool',
+      args: args && typeof args === 'object' ? args : {},
+      kind: toolKind(name, description),
+      status: 'pending',
+      decision: null,
+      result: null,
+      error: null,
+      autoApproved: false
+    };
+  }
+
+  function decideApproval(state, decision) {
+    if (!state || state.status !== 'pending') return state;
+    if (decision === 'deny') {
+      state.status = 'denied';
+      state.decision = 'deny';
+      return state;
+    }
+    state.status = 'running';
+    state.decision = decision === 'always' ? 'always' : 'once';
+    state.autoApproved = decision === 'always';
+    return state;
+  }
+
+  function completeApproval(state, result, isError = false) {
+    if (!state || state.status === 'denied') return state;
+    state.status = isError ? 'error' : 'complete';
+    state.result = result == null ? '' : String(result);
+    state.error = isError ? String(result || 'Tool failed') : null;
+    return state;
+  }
+
+  function toOpenAITools(tools) {
+    return (Array.isArray(tools) ? tools : []).map(t => {
+      if (!t) return null;
+      if (t.type === 'function' && t.function) return t;
+      const name = String(t.name || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+      if (!name) return null;
+      const parameters = t.inputSchema && typeof t.inputSchema === 'object'
+        ? t.inputSchema
+        : { type: 'object', properties: {} };
+      return { type: 'function', function: { name, description: t.description || '', parameters } };
+    }).filter(Boolean);
+  }
+
+  function buildAgentSystemPrompt(tools = [], basePrompt = '') {
+    const list = (Array.isArray(tools) ? tools : []).map(t => {
+      const fn = t && t.function ? t.function : t;
+      return fn && fn.name ? `- ${fn.name}${fn.description ? ': ' + fn.description : ''}` : null;
+    }).filter(Boolean);
+    return [
+      String(basePrompt || '').trim(),
+      "You are in Agent Mode. You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code—use the tools to inspect, write, run, and verify your work.",
+      list.length ? 'Available MCP tools:\n' + list.join('\n') : 'No MCP tools are currently connected. If a task needs one, say so plainly.',
+      'Use tools when they help. Read before you write. After a tool runs, inspect its result and continue until the task is complete.'
+    ].filter(Boolean).join('\n\n');
+  }
+
+  return { toolKind, classifyTool, createApprovalState, decideApproval, completeApproval, toOpenAITools, buildAgentSystemPrompt };
+})();
+
+if (typeof window !== 'undefined') window.AgentUI = AgentUI;
+
 const ChatView = (() => {
   const $ = id => document.getElementById(id);
   const TEXT_EXT = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|py|js|mjs|cjs|ts|tsx|jsx|c|h|cc|cpp|hpp|cs|java|go|rs|rb|php|sh|bash|zsh|sql|html|htm|css|scss|xml|yaml|yml|toml|ini|cfg|conf|env|dockerfile|makefile)$/i;
@@ -8,6 +101,12 @@ const ChatView = (() => {
     servers: [], attachments: [], convMessages: [], lastPromptTokens: 0,
     config: null, searchHits: null,
     mcp: { servers: [], tools: [], openAITools: [], approvals: {} },
+    agentMode: false,
+    agentTools: [],
+    agentAutoApprove: false,
+    agentApprovalCards: new Map(),
+    agentToolHost: null,
+    mcpBridge: { connected: false, connecting: false, toolCount: 0, serverName: null, lastError: null, url: 'http://127.0.0.1:8765/mcp' },
     windowStart: null, windowEnd: null
   };
   const WINDOW_SIZE = 80;
@@ -27,9 +126,13 @@ const ChatView = (() => {
     wireSide();
     wireDropZone();
     try { state.config = await window.Bridge.getConfig(); } catch (_) { state.config = null; }
+    state.agentMode = !!(state.config && state.config.chat && state.config.chat.agentMode);
+    wireAgentMode();
     await refreshMcp();
+    await refreshMcpBridge();
     await reloadConvs();
     window.Bridge.on('server-state', onServerState);
+    try { window.Bridge.on('mcp-event', () => { refreshMcpBridge().catch(() => {}); }); } catch (_) { /* bridge without events */ }
     onServerState(await window.Bridge.servers.list());
     updateBudget();
   }
@@ -202,6 +305,7 @@ const ChatView = (() => {
   }
 
   function renderMessage(m, live) {
+    if (m && m.role === 'tool') return renderToolMessage(m);
     const wrap = BMUtil.el('div', { class: `msg msg-${m.role}`, 'data-message-id': m.id || '' });
     if (!live && m.variantCount > 1) wrap.appendChild(variantNav(m));
     if (m.attachments && m.attachments.length) {
@@ -236,8 +340,9 @@ const ChatView = (() => {
     if (m.role === 'assistant' && thinkingEnabled() && parsed.reasoning) {
       wrap.appendChild(renderThinking(parsed.reasoning, m));
     }
-    if (m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length) {
-      wrap.appendChild(renderToolTrace(m.toolCalls));
+    const trace = m.toolCalls || m.tool_calls;
+    if (m.role === 'assistant' && Array.isArray(trace) && trace.length) {
+      wrap.appendChild(renderToolTrace(trace));
     }
 
     const meta = BMUtil.el('div', { class: 'msg-meta' });
@@ -300,17 +405,42 @@ const ChatView = (() => {
       BMUtil.el('summary', { text: `🔧 ${trace.length} tool call${trace.length === 1 ? '' : 's'}` })
     ]);
     for (const tc of trace) {
-      const status = tc.approved === false ? 'denied' : (tc.isError ? 'error' : 'ok');
+      const kind = AgentUI.toolKind(tc.name, tc.description);
+      const status = tc.approved === false || tc.decision === 'deny' ? 'denied' : (tc.isError ? 'error' : 'ok');
+      const args = tc.args ? JSON.stringify(tc.args, null, 2) : '';
       details.appendChild(BMUtil.el('div', { class: 'tool-call' }, [
-        BMUtil.el('div', {}, [
+        BMUtil.el('div', { class: 'agent-tool-head' }, [
           BMUtil.el('span', { class: 'tool-call-name', text: tc.name || 'tool' }),
+          BMUtil.el('span', { class: `tool-kind tool-kind-${kind}`, text: kind === 'read' ? 'read' : (kind === 'exec' ? 'write/exec · exec' : 'write/exec') }),
           BMUtil.el('span', { class: 'dim small', text: ' · ' + status })
         ]),
-        tc.args ? BMUtil.el('div', { class: 'tool-call-result', text: JSON.stringify(tc.args) }) : null,
-        tc.result ? BMUtil.el('div', { class: 'tool-call-result', text: String(tc.result) }) : null
+        args ? BMUtil.el('details', { class: 'tool-call-args' }, [
+          BMUtil.el('summary', { text: 'arguments' }),
+          BMUtil.el('pre', { text: args })
+        ]) : null,
+        tc.result ? BMUtil.el('details', { class: 'tool-call-result-block' }, [
+          BMUtil.el('summary', { text: 'result' }),
+          BMUtil.el('pre', { text: String(tc.result) })
+        ]) : null
       ]));
     }
     return details;
+  }
+
+  function renderToolMessage(m) {
+    const kind = AgentUI.toolKind(m.name || 'tool', m.description || '');
+    const card = BMUtil.el('div', { class: 'agent-tool-card complete' }, [
+      BMUtil.el('div', { class: 'agent-tool-head' }, [
+        BMUtil.el('span', { class: 'agent-tool-name', text: m.name || 'tool result' }),
+        BMUtil.el('span', { class: `tool-kind tool-kind-${kind}`, text: kind === 'read' ? 'read' : (kind === 'exec' ? 'write/exec · exec' : 'write/exec') }),
+        BMUtil.el('span', { class: 'agent-tool-status', text: 'result' })
+      ]),
+      BMUtil.el('details', { class: 'agent-tool-args' }, [
+        BMUtil.el('summary', { text: 'stdout / result' }),
+        BMUtil.el('pre', { text: String(m.content || '') })
+      ])
+    ]);
+    return BMUtil.el('div', { class: 'msg msg-tool', 'data-message-id': m.id || '' }, [card]);
   }
 
   function currentContextMax() {
@@ -565,6 +695,140 @@ const ChatView = (() => {
     updateBudget();
   }
 
+  function bridgeMcp() {
+    return window.Bridge && window.Bridge.mcp ? window.Bridge.mcp : null;
+  }
+
+  async function loadAgentTools() {
+    const mcp = bridgeMcp();
+    if (!mcp) return { raw: [], openAI: [] };
+    if (typeof mcp.listTools === 'function') {
+      const listed = await mcp.listTools();
+      if (Array.isArray(listed)) return { raw: listed, openAI: AgentUI.toOpenAITools(listed) };
+      const raw = Array.isArray(listed && listed.tools) ? listed.tools : [];
+      const openAI = Array.isArray(listed && listed.openAITools)
+        ? listed.openAITools
+        : AgentUI.toOpenAITools(raw);
+      return { raw, openAI };
+    }
+    if (typeof mcp.tools === 'function') return { raw: [], openAI: await mcp.tools() };
+    return { raw: [], openAI: [] };
+  }
+
+  function updateAgentUi() {
+    const toggle = $('btn-agent-toggle');
+    if (toggle) {
+      toggle.classList.toggle('active', state.agentMode);
+      toggle.setAttribute('aria-pressed', state.agentMode ? 'true' : 'false');
+      const label = toggle.querySelector('.agent-toggle-label');
+      if (label) label.textContent = state.agentMode ? 'Agent Mode on' : 'Agent Mode';
+    }
+    const status = $('mcp-bridge-status');
+    if (status) {
+      const connected = !!state.mcpBridge.connected;
+      status.classList.toggle('connected', connected);
+      status.classList.toggle('disconnected', !connected);
+      const dot = status.querySelector('.mcp-status-dot');
+      if (dot) dot.className = 'mcp-status-dot ' + (connected ? 'on' : 'off');
+      const label = status.querySelector('.mcp-status-label');
+      if (label) {
+        label.textContent = connected
+          ? `tim-mcp-bridge: Connected · ${state.mcpBridge.toolCount || 0} tools`
+          : 'tim-mcp-bridge: Disconnected';
+      }
+      status.title = state.mcpBridge.lastError || state.mcpBridge.url || '';
+    }
+  }
+
+  async function refreshMcpBridge({ connect = false } = {}) {
+    const mcp = bridgeMcp();
+    if (!mcp || typeof mcp.status !== 'function') {
+      state.mcpBridge = { ...state.mcpBridge, connected: false, connecting: false, lastError: 'MCP bridge controls are unavailable in this bridge' };
+      updateAgentUi();
+      return state.mcpBridge;
+    }
+    try {
+      if (connect && typeof mcp.connect === 'function') {
+        state.mcpBridge.connecting = true;
+        updateAgentUi();
+        await mcp.connect();
+      }
+      const st = await mcp.status();
+      state.mcpBridge = { ...state.mcpBridge, ...(st || {}), connecting: false };
+      if (state.mcpBridge.connected) {
+        const loaded = await loadAgentTools();
+        state.agentTools = loaded.openAI;
+        state.mcp.openAITools = loaded.openAI;
+        state.mcpBridge.toolCount = loaded.openAI.length || state.mcpBridge.toolCount || 0;
+      } else {
+        state.agentTools = [];
+        state.mcp.openAITools = [];
+      }
+    } catch (e) {
+      state.mcpBridge = { ...state.mcpBridge, connected: false, connecting: false, lastError: e.message };
+      state.agentTools = [];
+      state.mcp.openAITools = [];
+    }
+    updateAgentUi();
+    updateBudget();
+    return state.mcpBridge;
+  }
+
+  async function connectMcpBridge() {
+    const mcp = bridgeMcp();
+    if (!mcp || typeof mcp.connect !== 'function') {
+      toast('MCP bridge controls are unavailable in this bridge', 'warn');
+      return false;
+    }
+    try {
+      await mcp.connect();
+      const st = await refreshMcpBridge();
+      if (st.connected) toast(`tim-mcp-bridge connected · ${st.toolCount || 0} tools`, 'ok');
+      else toast(st.lastError || 'tim-mcp-bridge is not reachable', 'err', 6000);
+      return !!st.connected;
+    } catch (e) {
+      state.mcpBridge = { ...state.mcpBridge, connected: false, connecting: false, lastError: e.message };
+      updateAgentUi();
+      toast(e.message, 'err', 6000);
+      return false;
+    }
+  }
+
+  function persistAgentMode() {
+    try {
+      if (window.Bridge && typeof window.Bridge.setConfig === 'function') {
+        Promise.resolve(window.Bridge.setConfig('chat.agentMode', state.agentMode)).catch(() => {});
+      }
+    } catch (_) { /* non-fatal */ }
+  }
+
+  function wireAgentMode() {
+    const toggle = $('btn-agent-toggle');
+    if (toggle) {
+      toggle.addEventListener('click', async () => {
+        if (!state.agentMode) {
+          if (!state.mcpBridge.connected) {
+            const ok = await connectMcpBridge();
+            if (!ok) return;
+          }
+          state.agentMode = true;
+        } else {
+          state.agentMode = false;
+        }
+        persistAgentMode();
+        updateAgentUi();
+      });
+    }
+    const status = $('mcp-bridge-status');
+    if (status) {
+      status.addEventListener('click', async () => {
+        if (!state.mcpBridge.connected) await connectMcpBridge();
+        else await refreshMcpBridge();
+      });
+    }
+    updateAgentUi();
+  }
+
   function onServerState(servers) {
     state.servers = servers || [];
     const running = state.servers.find(s => s.status === 'running');
@@ -634,8 +898,18 @@ const ChatView = (() => {
           }
           out.push({ role: 'user', content: full });
         }
-      } else if (m.role === 'assistant' && m.content) {
-        out.push({ role: 'assistant', content: m.content });
+      } else if (m.role === 'assistant') {
+        const msg = { role: 'assistant', content: m.content || null };
+        const calls = m.tool_calls || m.toolCalls;
+        if (Array.isArray(calls) && calls.length) msg.tool_calls = calls;
+        if (msg.content || msg.tool_calls) out.push(msg);
+      } else if (m.role === 'tool') {
+        out.push({
+          role: 'tool',
+          tool_call_id: m.tool_call_id || m.toolCallId || m.id || null,
+          name: m.name || null,
+          content: m.content || ''
+        });
       }
     }
     return out;
@@ -668,9 +942,29 @@ const ChatView = (() => {
 
     let tools = [];
     try {
-      if (window.Bridge.mcp && window.Bridge.mcp.tools) tools = await window.Bridge.mcp.tools();
-      state.mcp.openAITools = tools || [];
+      if (state.agentMode) {
+        const loaded = await loadAgentTools();
+        tools = loaded.openAI;
+        state.agentTools = tools;
+        state.mcp.openAITools = tools;
+      } else if (window.Bridge.mcp && window.Bridge.mcp.tools) {
+        tools = await window.Bridge.mcp.tools();
+        state.mcp.openAITools = tools || [];
+      }
     } catch (_) { tools = []; }
+
+    if (state.agentMode) {
+      const prompt = (typeof BMAgentLoop !== 'undefined' && typeof BMAgentLoop.buildAgentSystemPrompt === 'function')
+        ? BMAgentLoop.buildAgentSystemPrompt(tools, state.current.systemPrompt || '')
+        : AgentUI.buildAgentSystemPrompt(tools, state.current.systemPrompt || '');
+      const sysIdx = messages.findIndex(m => m.role === 'system');
+      if (sysIdx >= 0) messages[sysIdx] = { role: 'system', content: prompt };
+      else messages.unshift({ role: 'system', content: prompt });
+    }
+
+    const maxSteps = Math.max(1, Math.min(50, Number(state.config && state.config.mcp && state.config.mcp.maxAgentSteps) || 12));
+    state.agentToolHost = liveTools;
+    state.agentApprovalCards.clear();
 
     state.streaming = true;
     $('btn-send').classList.add('hidden');
@@ -749,11 +1043,18 @@ const ChatView = (() => {
       });
     };
 
-    const approve = async ({ name, args, toolCall }) => {
+    const approve = async ({ id, name, args, toolCall }) => {
+      if (state.agentMode && state.agentAutoApprove) return 'always';
       const approvals = state.mcp.approvals || {};
       if (approvals[name]) return 'once';
-      const decision = await promptToolApproval(name, args, toolCall);
+      const decision = state.agentMode
+        ? await promptInlineToolApproval(name, args, toolCall, id)
+        : await promptToolApproval(name, args, toolCall);
       if (decision === 'always') {
+        if (state.agentMode) {
+          state.agentAutoApprove = true;
+          return 'always';
+        }
         try {
           await window.Bridge.mcp.setApproval(name, true);
           state.mcp.approvals[name] = true;
@@ -764,18 +1065,24 @@ const ChatView = (() => {
     };
 
     const onToolResult = (item) => {
-      liveTools.appendChild(renderToolCallCard(item));
+      updateToolCard(item);
       box.scrollTop = box.scrollHeight;
     };
 
     try {
-      const result = await BMToolLoop.runToolLoop({
+      const loopRunner = (typeof BMAgentLoop !== 'undefined' && typeof BMAgentLoop.runAgentLoop === 'function')
+        ? BMAgentLoop.runAgentLoop
+        : BMToolLoop.runToolLoop;
+      const result = await loopRunner({
         messages,
         tools,
         requestFn,
-        callTool: (name, args) => window.Bridge.mcp.callTool(name, args),
+        callTool: (name, args) => (window.api && typeof window.api.mcpCallTool === 'function')
+          ? window.api.mcpCallTool(name, args)
+          : window.Bridge.mcp.callTool(name, args),
         approve,
-        maxRounds: 6,
+        maxSteps: state.agentMode ? maxSteps : 6,
+        maxRounds: state.agentMode ? maxSteps : 6,
         signal: state.abort.signal,
         onToolResult
       });
@@ -867,6 +1174,96 @@ const ChatView = (() => {
     }
   }
 
+  function renderApprovalCard(approval) {
+    const card = BMUtil.el('div', { class: `agent-tool-card ${approval.status}`, 'data-tool-id': approval.id });
+    approval.el = card;
+    const kindLabel = approval.kind === 'read' ? 'read' : (approval.kind === 'exec' ? 'write/exec · exec' : 'write/exec');
+    card.appendChild(BMUtil.el('div', { class: 'agent-tool-head' }, [
+      BMUtil.el('span', { class: 'agent-tool-name', text: approval.name }),
+      BMUtil.el('span', { class: `tool-kind tool-kind-${approval.kind}`, text: kindLabel }),
+      BMUtil.el('span', { class: 'agent-tool-status', text: 'needs approval' })
+    ]));
+    card.appendChild(BMUtil.el('details', { class: 'agent-tool-args' }, [
+      BMUtil.el('summary', { text: 'arguments' }),
+      BMUtil.el('pre', { text: JSON.stringify(approval.args || {}, null, 2) })
+    ]));
+    card.appendChild(BMUtil.el('div', { class: 'agent-tool-actions' }, [
+      BMUtil.el('button', { class: 'btn btn-primary btn-sm', 'data-decision': 'once', text: 'Allow Once' }),
+      BMUtil.el('button', { class: 'btn btn-ghost btn-sm', 'data-decision': 'always', text: 'Auto-Approve Session' }),
+      BMUtil.el('button', { class: 'btn btn-danger btn-sm', 'data-decision': 'deny', text: 'Deny' })
+    ]));
+    card.appendChild(BMUtil.el('span', { class: 'agent-tool-spinner hidden', text: '◌ running…' }));
+    card.appendChild(BMUtil.el('pre', { class: 'agent-tool-result hidden' }));
+    return card;
+  }
+
+  function updateApprovalCard(approval) {
+    const card = approval && approval.el;
+    if (!card) return;
+    card.className = `agent-tool-card ${approval.status}`;
+    const status = card.querySelector('.agent-tool-status');
+    if (status) {
+      status.textContent = approval.status === 'running'
+        ? 'running…'
+        : (approval.status === 'pending' ? 'needs approval' : approval.status);
+    }
+    const actions = card.querySelector('.agent-tool-actions');
+    if (actions) actions.classList.toggle('hidden', approval.status !== 'pending');
+    const spinner = card.querySelector('.agent-tool-spinner');
+    if (spinner) spinner.classList.toggle('hidden', approval.status !== 'running');
+    const result = card.querySelector('.agent-tool-result');
+    if (result) {
+      const text = approval.result != null ? String(approval.result) : '';
+      result.textContent = text;
+      result.classList.toggle('hidden', !text);
+    }
+  }
+
+  function promptInlineToolApproval(name, args, toolCall, id) {
+    const toolId = id || (toolCall && toolCall.id) || ('tool-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7));
+    const description = (toolCall && (toolCall.description || (toolCall.function && toolCall.function.description))) || '';
+    const approval = AgentUI.createApprovalState({ id: toolId, name, args, description });
+    state.agentApprovalCards.set(toolId, approval);
+    const card = renderApprovalCard(approval);
+    const host = $('chat-messages');
+    if (host) {
+      host.appendChild(card);
+      host.scrollTop = host.scrollHeight;
+    }
+    return new Promise(resolve => {
+      const finish = (decision) => {
+        AgentUI.decideApproval(approval, decision);
+        updateApprovalCard(approval);
+        resolve(decision);
+      };
+      card.querySelectorAll('[data-decision]').forEach(btn => {
+        btn.addEventListener('click', () => finish(btn.dataset.decision));
+      });
+    });
+  }
+
+  function updateToolCard(item) {
+    if (!item) return;
+    const id = item.id || '';
+    let approval = id ? state.agentApprovalCards.get(id) : null;
+    if (!approval) {
+      approval = AgentUI.createApprovalState({ id, name: item.name, args: item.args, description: item.description });
+      approval.status = 'running';
+      approval.el = renderApprovalCard(approval);
+      const host = state.agentToolHost || $('chat-messages');
+      if (host) host.appendChild(approval.el);
+      if (id) state.agentApprovalCards.set(id, approval);
+    }
+    if (item.decision === 'deny' || item.approved === false && !item.error) {
+      approval.status = 'denied';
+      approval.decision = 'deny';
+      approval.result = item.result || 'Tool call denied by the user.';
+    } else {
+      AgentUI.completeApproval(approval, item.result != null ? item.result : (item.error || ''), !!(item.isError || item.error));
+    }
+    updateApprovalCard(approval);
+  }
+
   function promptToolApproval(name, args, toolCall) {
     return new Promise(resolve => {
       const box = BMUtil.el('div', { class: 'tool-approval glass' }, [
@@ -883,17 +1280,6 @@ const ChatView = (() => {
       $('chat-messages').appendChild(box);
       $('chat-messages').scrollTop = $('chat-messages').scrollHeight;
     });
-  }
-
-  function renderToolCallCard(item) {
-    const status = item.approved === false ? 'denied' : (item.isError ? 'error' : 'ok');
-    return BMUtil.el('div', { class: 'tool-call' }, [
-      BMUtil.el('div', {}, [
-        BMUtil.el('span', { class: 'tool-call-name', text: item.name || 'tool' }),
-        BMUtil.el('span', { class: 'dim small', text: ' · ' + status })
-      ]),
-      item.result ? BMUtil.el('div', { class: 'tool-call-result', text: String(item.result) }) : null
-    ]);
   }
 
   function updateStats(m) {
@@ -941,3 +1327,7 @@ const ChatView = (() => {
     focusComposer: () => { const el = $('composer-input'); if (el) el.focus(); }
   };
 })();
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { ChatView, AgentUI };
+}
