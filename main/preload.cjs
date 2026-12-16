@@ -112,7 +112,8 @@ contextBridge.exposeInMainWorld('blackMirror', {
   // recommended profiles
   profiles: {
     list: (opts) => invoke('profiles:list', opts),
-    goals: () => invoke('profiles:goals')
+    goals: () => invoke('profiles:goals'),
+    saveOptimalProfile: (opts) => invoke('profiles:saveOptimalProfile', opts)
   },
 
   // diagnostics
@@ -154,6 +155,8 @@ contextBridge.exposeInMainWorld('blackMirror', {
   bench: {
     results: () => invoke('bench:results'),
     run: (cfg) => invoke('bench:run', cfg),
+    runSweep: (cfg) => invoke('bench:runSweep', cfg),
+    csv: (ids) => invoke('bench:csv', ids),
     remove: (id) => invoke('bench:remove', id),
     trackPid: (pid) => ipcRenderer.send('bench:track-pid', pid)
   },

@@ -88,6 +88,16 @@ class CompatibilityLab {
     return stale ? { ...best, stale: true, staleReason: stale } : best;
   }
 
+  /** Most recent saved test for a model (freshness can be evaluated by the caller). */
+  latestResultForModel(modelPath) {
+    let best = null;
+    for (const r of this.store.data.results || []) {
+      if (r.modelPath !== modelPath) continue;
+      if (!best || r.at > best.at) best = r;
+    }
+    return best ? { ...best } : null;
+  }
+
   _emit(event, payload) { this.onEvent({ event, ...payload, ts: Date.now() }); }
 
   /**

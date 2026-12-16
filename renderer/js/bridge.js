@@ -275,6 +275,8 @@ class MockBridge {
   bench = {
     results: () => Promise.resolve([]),
     run: () => Promise.reject(new Error('Benchmarks need a real engine — not available in preview')),
+    runSweep: () => Promise.reject(new Error('Sweep benchmarks need a real engine — not available in preview')),
+    csv: () => Promise.resolve(''),
     remove: () => Promise.resolve(true)
   };
 
@@ -313,6 +315,7 @@ class MockBridge {
     invalidate: () => Promise.resolve(0)
   };
   profiles = {
+    saveOptimalProfile: (opts) => Promise.resolve({ ...(opts || {}), optimal: true, savedAt: Date.now() }),
     list: () => Promise.resolve([
       { id: 'cpu-performance', label: 'CPU Performance', description: 'Threads set to 6 (detected 12 logical cores minus system reserve).', params: { contextLength: 8192, threads: 6, threadsBatch: 6, batchSize: 1024, parallelSlots: 1, kvCacheType: 'f16', useMmap: true, flashAttention: true }, notes: ['Threads set to 6 (detected 12 logical cores minus system reserve; tune ±2 and compare in the Benchmark Lab).'], assumptions: ['Assumes CPU-only execution; generation speed follows memory bandwidth.'], requiresExplicitApply: true },
       { id: 'moe', label: 'Mixture-of-Experts', description: 'Expert offload starts at 12 layers on CPU.', params: { contextLength: 8192, threads: 6, threadsBatch: 6, batchSize: 512, parallelSlots: 1, kvCacheType: 'f16', useMmap: true, cpuMoeLayers: 12, flashAttention: true }, notes: ['Expert offload starts at 12 layers on CPU (tune 0..N): ALL experts stay resident either way — offload changes compute placement, not total memory.'], assumptions: [], requiresExplicitApply: true },
@@ -526,7 +529,8 @@ class HttpBridge {
   };
   profiles = {
     list: (opts) => this._rpc('profiles:list', [opts]),
-    goals: () => this._rpc('profiles:goals')
+    goals: () => this._rpc('profiles:goals'),
+    saveOptimalProfile: (opts) => this._rpc('profiles:saveOptimalProfile', [opts])
   };
   diagnostics = {
     snapshot: () => this._rpc('diag:snapshot'),
@@ -557,6 +561,8 @@ class HttpBridge {
   bench = {
     results: () => this._rpc('bench:results'),
     run: (cfg) => this._rpc('bench:run', [cfg]),
+    runSweep: (cfg) => this._rpc('bench:runSweep', [cfg]),
+    csv: (ids) => this._rpc('bench:csv', [ids]),
     remove: (id) => this._rpc('bench:remove', [id]),
     trackPid: (pid) => this._rpc('bench:trackPid', [pid])
   };

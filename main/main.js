@@ -24,7 +24,7 @@ const { Monitor } = require('./monitor/monitor');
 const { BenchRunner } = require('./benchmark/bench');
 const { CompatibilityLab } = require('./compatlab/lab');
 const { assessCompatibility } = require('./compatlab/assessor');
-const { recommendAll, GOALS } = require('./profiles');
+const { recommendAll, GOALS, saveOptimalProfile } = require('./profiles');
 const { Diagnostics } = require('./diagnostics');
 const { JsonStore } = require('./core/store');
 const { PARAM_SCHEMA } = require('./engines/adapters');
@@ -95,17 +95,25 @@ function initCore() {
     store: benchStore,
     onProgress: p => send('bench-progress', p),
     memorySampler: async () => {
+      const gpu = lastMonitorSample && lastMonitorSample.gpu;
+      const out = {
+        memoryBytes: null,
+        vramBytes: gpu && gpu.available ? gpu.memoryUsedBytes : null,
+        gpuTempC: gpu ? (gpu.temperatureC ?? gpu.tempC ?? gpu.gpuTempC ?? null) : null
+      };
       const pid = lastBenchPid();
-      if (!pid) return null;
+      if (!pid) return out;
       if (isWindows()) {
         const w = monitor.win && await monitor.win.sample();
-        return w ? { memoryBytes: w.pidWorkingSet(pid) } : null;
+        if (w) out.memoryBytes = w.pidWorkingSet(pid);
+        return out;
       }
       try {
         const txt = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
         const m = txt.match(/VmRSS:\s+(\d+)\s+kB/);
-        return m ? { memoryBytes: parseInt(m[1], 10) * 1024 } : null;
-      } catch (_) { return null; }
+        if (m) out.memoryBytes = parseInt(m[1], 10) * 1024;
+      } catch (_) { /* keep GPU-only sample */ }
+      return out;
     }
   });
   let lastBenchPidValue = null;
@@ -292,12 +300,19 @@ function registerIpc() {
   handle('mcp:setApproval', (name, allowed) => mcp.setApproval(name, allowed));
 
   // ---- benchmark ----
+  const benchPrompt = (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5);
   handle('bench:results', () => bench.results());
   handle('bench:run', async cfg => {
     bus.emit('bench:pid', null);
-    const result = await bench.run(cfg, (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5));
+    const result = await bench.run(cfg, benchPrompt);
     return result;
   });
+  handle('bench:runSweep', async cfg => {
+    bus.emit('bench:pid', null);
+    const result = await bench.runSweep(cfg, benchPrompt);
+    return result;
+  });
+  handle('bench:csv', ids => bench.csv(ids));
   handle('bench:remove', id => bench.remove(id));
   ipcMain.on('bench:track-pid', (_e, pid) => bus.emit('bench:pid', pid));
 
@@ -328,6 +343,46 @@ function registerIpc() {
     return recommendAll({ model, hardware, capabilities: st ? { helpFlags: st.probedHelpFlags || null } : null, engine: st, logicalCores: require('os').cpus().length });
   });
   handle('profiles:goals', () => GOALS);
+  handle('profiles:saveOptimalProfile', async opts => {
+    const o = opts || {};
+    if (!o.modelPath) throw new Error('modelPath is required');
+    const model = library.get(o.modelPath);
+    if (!model) throw new Error('Model not found in library');
+    if (o.runId) {
+      const run = bench.results().find(r => r.id === o.runId);
+      if (!run) throw new Error('Benchmark run not found');
+      return saveOptimalProfile(library, o.modelPath, { model, run });
+    }
+    const st = o.engineId ? ((await registry.status()).find(x => x.id === o.engineId) || null) : null;
+    let assessment = o.assessment || null;
+    let latest = null;
+    if (!assessment && lab && typeof lab.latestResultForModel === 'function') {
+      latest = lab.latestResultForModel(o.modelPath);
+      if (latest) {
+        const stale = latest.modelMtimeMs != null && model && Number(latest.modelMtimeMs) !== Number(model.mtimeMs);
+        assessment = {
+          status: latest.outcome === 'pass'
+            ? (stale ? 'likely-compatible' : 'verified-compatible')
+            : 'previously-failed',
+          key: { engineId: latest.engineId, engineTag: latest.engineTag, accel: latest.accel, profileKey: latest.profileKey },
+          savedResult: latest,
+          reasons: []
+        };
+      }
+    }
+    const requested = {
+      engineId: o.engineId || (st && st.id) || (assessment && assessment.key && assessment.key.engineId) || null,
+      engineTag: o.engineTag || (st && st.activeTag) || (assessment && assessment.key && assessment.key.engineTag) || null,
+      accel: o.accel || (st && st.acceleration) || (assessment && assessment.key && assessment.key.accel) || null,
+      params: o.params || (latest && latest.profileParams) || {}
+    };
+    return saveOptimalProfile(library, o.modelPath, {
+      model,
+      assessment,
+      requested,
+      engine: st || { id: requested.engineId, activeTag: requested.engineTag, acceleration: requested.accel }
+    });
+  });
 
   // ---- diagnostics ----
   handle('diag:snapshot', () => diagnostics.collect());
