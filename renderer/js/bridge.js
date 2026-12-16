@@ -21,6 +21,7 @@ class MockBridge {
       params: { contextLength: 8192, threads: 6, gpuLayers: 8, batchSize: 512, parallelSlots: 1, temperature: 0.8, topP: 0.95, topK: 40, repeatPenalty: 1.1, maxTokens: 2048, kvCacheType: 'f16', useMmap: true, flashAttention: false, thinkingMode: 'on' },
       chat: { stream: true, showThinking: true },
       monitor: { intervalMs: 2000 },
+      guardrails: { autoRetryOOM: true, maxRetries: 3, stepDownFactor: 0.5, vramWarnPct: 90, tempWarnC: 80 },
       logging: { level: 'info' }
     };
     this._models = [
@@ -65,15 +66,21 @@ class MockBridge {
     getProfile: () => Promise.resolve(null),
     saveProfile: () => Promise.resolve({ savedAt: Date.now() }),
     deleteProfile: () => Promise.resolve(true),
-    assess: (p, contextLength) => {
+    assess: (p, contextLength, slots, opts = {}) => {
       const m = this._models.find(x => x.path === p) || this._models[0];
       const total = 44e9, free = 21.4e9;
-      const kv = Math.round((m.nLayers || 32) * 512 * (contextLength || 8192));
-      const need = m.sizeBytes + kv + 1.2e9;
+      const ctx = contextLength || 8192;
+      const kvCacheType = opts.kvCacheType || 'f16';
+      const kvMul = { f16: 1, bf16: 1, q8_0: 8.5 / 16, q4_0: 4.5 / 16 }[kvCacheType] ?? 1;
+      const kvPerToken = (m.nLayers || 32) * 512;
+      const kvBytesF16 = Math.round(kvPerToken * ctx);
+      const kv = Math.round(kvBytesF16 * kvMul);
+      const need = Math.round(m.sizeBytes + kv * Math.max(1, (slots || 1) * 0.92 + 0.08) + 1.2e9);
       const ratio = need / total;
+      const ceiling = Math.max(0, Math.min(m.ctxTrain || 40960, Math.floor((free - m.sizeBytes - 1.2e9) / (kvPerToken * kvMul))));
       return Promise.resolve({
-        estimate: { weightsBytes: m.sizeBytes, kvBytes: kv, overheadBytes: 1.2e9, totalBytes: need, kvPerTokenBytes: 512 },
-        verdict: { level: ratio > 0.85 ? 'warning' : ratio > 0.7 ? 'caution' : 'ok', need, free, notes: m.isMoE ? ['MoE model: all expert weights stay resident.'] : [] }
+        estimate: { weightsBytes: m.sizeBytes, kvBytes: kv, kvBytesF16, kvCacheType, kvSavingsPct: kvBytesF16 > 0 ? Math.round((1 - kv / kvBytesF16) * 1000) / 10 : 0, overheadBytes: 1.2e9, totalBytes: need, kvPerTokenBytes: 512 },
+        verdict: { level: ratio > 0.85 ? 'warning' : ratio > 0.7 ? 'caution' : 'ok', need, free, maxContextTokens: ceiling, maxContextCeiling: ceiling, maxContextLimitedBy: ceiling >= (m.ctxTrain || 40960) ? 'training context' : 'available memory', requestedContextTokens: ctx, requestedContextExceedsCeiling: ctx > ceiling, kvCacheType, notes: m.isMoE ? ['MoE model: all expert weights stay resident.'] : [] }
       });
     }
   };
@@ -123,6 +130,11 @@ class MockBridge {
       return Promise.resolve(true);
     },
     restart: (id) => Promise.resolve(this._servers[0] || null),
+    retryLowerNgl: (id) => {
+      const s = this._servers.find(x => x.id === id) || this._servers[0];
+      if (s) s.params = { ...(s.params || {}), gpuLayers: Math.floor((s.params?.gpuLayers || 8) / 2) };
+      return Promise.resolve(s || null);
+    },
     engineModels: (engineId) => Promise.resolve(engineId === 'ollama' ? [{ id: 'qwen3:8b', displayName: 'qwen3:8b', quant: 'Q4_K_M', parameterSize: '8.2B' }] : [{ id: 'Llama-3.2-1B-Instruct-Hybrid', displayName: 'Llama 3.2 1B Instruct (Hybrid)' }]),
     addRemote: (opts) => { const r = { id: 'remote-' + Date.now(), label: opts.label || opts.baseUrl, baseUrl: opts.baseUrl, model: null, status: 'unknown', mode: 'remote' }; this._remotes.push(r); this._emit('server-state', this._remotes); return Promise.resolve(r); },
     removeRemote: (id) => { this._remotes = this._remotes.filter(r => r.id !== id); this._emit('server-state', this._remotes); return Promise.resolve(true); },
@@ -250,10 +262,25 @@ class MockBridge {
       ts: Date.now(),
       cpu: { percent: 21.3, cores: 12, model: '12th Gen Intel(R) Core(TM) i5-12500' },
       memory: { totalBytes: 47.2e9, freeBytes: 24.1e9, usedPct: 48.9, committedTotalBytes: 52.3e9, committedFreeBytes: 30.1e9, committedUsedBytes: 22.2e9, pagefileAllocatedBytes: 9.2e9, pagefileUsedBytes: 2.1e9 },
-      gpu: { available: false, utilizationPercent: null, note: 'No GPU telemetry probe available (preview mode).' },
+      gpu: { available: false, utilizationPercent: null, note: 'No GPU telemetry probe available (preview mode).', devices: [], warnings: [] },
       managedProcesses: [], topProcesses: [], uptimeSec: 98234, servers: []
     });
   }
+
+  gpu = {
+    inventory: () => Promise.resolve({
+      ts: Date.now(), available: false, note: 'Preview GPU telemetry.', warnings: [],
+      devices: [
+        { index: 0, vendor: 'nvidia', name: 'Preview GPU 0', vramTotalBytes: 12 * 1024 ** 3, vramUsedBytes: 3 * 1024 ** 3, vramFreeBytes: 9 * 1024 ** 3, temperatureC: 51, utilizationPercent: 8 },
+        { index: 1, vendor: 'nvidia', name: 'Preview GPU 1', vramTotalBytes: 12 * 1024 ** 3, vramUsedBytes: 4 * 1024 ** 3, vramFreeBytes: 8 * 1024 ** 3, temperatureC: 48, utilizationPercent: 4 }
+      ]
+    }),
+    autoBalance: () => Promise.resolve({
+      ratios: [1.13, 1], tensorSplit: '1.13,1', mainGpu: 0, deviceIndices: [0, 1],
+      sizesBytes: [9 * 1024 ** 3, 8 * 1024 ** 3], basis: 'free-vram',
+      note: 'Ratios are proportional to current free VRAM. Values are a snapshot, not a benchmark.', devices: [], warnings: []
+    })
+  };
 
   _listeners = {};
   on(channel, handler) {
@@ -354,7 +381,7 @@ class HttpBridge {
     getProfile: (p) => this._rpc('library:getProfile', [p]),
     saveProfile: (p, prof) => this._rpc('library:saveProfile', [p, prof]),
     deleteProfile: (p) => this._rpc('library:deleteProfile', [p]),
-    assess: (p, contextLength, slots) => this._rpc('library:assess', [p, contextLength, slots])
+    assess: (p, contextLength, slots, opts) => this._rpc('library:assess', [p, contextLength, slots, opts])
   };
   engines = {
     status: () => this._rpc('engines:status'),
@@ -374,6 +401,7 @@ class HttpBridge {
     start: (opts) => this._rpc('servers:start', [opts]),
     stop: (id) => this._rpc('servers:stop', [id]),
     restart: (id) => this._rpc('servers:restart', [id]),
+    retryLowerNgl: (id, opts) => this._rpc('servers:retryLowerNgl', [id, opts]),
     logs: (id) => this._rpc('servers:logs', [id]),
     engineModels: (engineId, override) => this._rpc('servers:engineModels', [engineId, override]),
     addRemote: (opts) => this._rpc('servers:addRemote', [opts]),
@@ -391,6 +419,10 @@ class HttpBridge {
     clearKey: () => this._rpc('gateway:clearKey')
   };
   monitorSample() { return this._rpc('monitor:sample'); }
+  gpu = {
+    inventory: () => this._rpc('gpu:inventory'),
+    autoBalance: (opts) => this._rpc('gpu:autoBalance', [opts])
+  };
   lab = {
     assess: (opts) => this._rpc('lab:assess', [opts]),
     runTest: (cfg) => this._rpc('lab:runTest', [cfg]),

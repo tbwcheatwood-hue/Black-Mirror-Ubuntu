@@ -150,9 +150,14 @@ describe('Memory estimation', () => {
     assert.equal(est.totalBytes, 8 * 1024 ** 3 + 32 * 4096 * 512 + est.overheadBytes);
   });
 
-  test('q8_0 cache halves to one byte per element', () => {
+  test('q8_0 cache uses the real 8.5-bit block size (not a rough 50% guess)', () => {
+    const f16 = estimateMemory(model, { contextLength: 4096, kvCacheType: 'f16' });
     const est = estimateMemory(model, { contextLength: 4096, kvCacheType: 'q8_0' });
-    assert.equal(est.kvPerTokenBytes, 256);
+    // (128 + 128) dims × 8.5 bits / 8 = 272 bytes per token per layer
+    assert.equal(est.kvPerTokenBytes, 272);
+    assert.equal(est.kvBytes, 32 * 4096 * 272);
+    assert.equal(est.kvBytesF16, f16.kvBytes);
+    assert.ok(est.kvSavingsPct < 50 && est.kvSavingsPct > 46, 'q8_0 saves about 46.9% vs f16');
   });
 
   test('param count estimate from bpw', () => {

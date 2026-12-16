@@ -78,6 +78,19 @@ function parseMemInfo(text) {
   };
 }
 
+function readHwmonTemp(readdir, read, dev) {
+  try {
+    const base = path.join(dev, 'hwmon');
+    const entries = readdir(base) || [];
+    for (const entry of entries) {
+      if (!/^hwmon\d+$/.test(entry)) continue;
+      const raw = safeRead(read, path.join(base, entry, 'temp1_input'));
+      if (raw && /^-?\d+$/.test(raw.trim())) return parseInt(raw.trim(), 10) / 1000;
+    }
+  } catch (_) { /* no hwmon node */ }
+  return null;
+}
+
 function readSysGpus(opts) {
   const exists = opts.existsSync;
   const read = opts.readFileSync;
@@ -100,10 +113,18 @@ function readSysGpus(opts) {
     let shared = false;
     const vramTotal = safeRead(read, path.join(dev, 'mem_info_vram_total'));
     if (vramTotal && /^\d+$/.test(vramTotal.trim())) vramBytes = parseInt(vramTotal.trim(), 10);
+    const vramUsedRaw = safeRead(read, path.join(dev, 'mem_info_vram_used'));
+    let vramUsedBytes = null;
+    if (vramUsedRaw && /^\d+$/.test(vramUsedRaw.trim())) vramUsedBytes = parseInt(vramUsedRaw.trim(), 10);
+    const vramFreeBytes = vramBytes != null && vramUsedBytes != null ? Math.max(0, vramBytes - vramUsedBytes) : null;
     const gtt = safeRead(read, path.join(dev, 'mem_info_gtt_total'));
     let sharedBytes = null;
     if (gtt && /^\d+$/.test(gtt.trim())) sharedBytes = parseInt(gtt.trim(), 10);
+    const gttUsedRaw = safeRead(read, path.join(dev, 'mem_info_gtt_used'));
+    let sharedUsedBytes = null;
+    if (gttUsedRaw && /^\d+$/.test(gttUsedRaw.trim())) sharedUsedBytes = parseInt(gttUsedRaw.trim(), 10);
     if (vendor === 'intel' && vramBytes == null) shared = true;
+    const temperatureC = readHwmonTemp(readdir, read, dev);
     let driver = null;
     try {
       const link = opts.readlinkSync ? opts.readlinkSync(path.join(dev, 'driver')) : fs.readlinkSync(path.join(dev, 'driver'));
@@ -113,16 +134,22 @@ function readSysGpus(opts) {
       || safeRead(read, path.join(root, name, 'device', 'product_name'));
     gpus.push({
       id: name,
+      index: parseInt(name.replace(/^card/, ''), 10),
       vendor,
       vendorId,
       deviceId: deviceRaw ? deviceRaw.trim().toLowerCase() : null,
       name: product ? product.trim() : null,
       driver,
       vramBytes,
+      vramTotalBytes: vramBytes,
+      vramUsedBytes,
+      vramFreeBytes,
+      temperatureC,
       sharedMemoryBytes: sharedBytes,
+      sharedMemoryUsedBytes: sharedUsedBytes,
       shared,
       source: 'sysfs',
-      telemetry: null
+      telemetry: temperatureC != null || vramUsedBytes != null ? 'sysfs' : null
     });
   }
   return gpus;
@@ -160,6 +187,103 @@ function parseNvidiaSmi(text) {
 function parseCudaVersion(text) {
   const m = String(text || '').match(/CUDA Version:\s*([0-9.]+)/i);
   return m ? m[1] : null;
+}
+
+function _num(value) {
+  if (value == null) return null;
+  const s = String(value).trim();
+  if (!s || /^\[?n\/a\]?$/i.test(s)) return null;
+  const n = parseFloat(s.replace(/,/g, '').replace(/[^0-9.+-]/g, ''));
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Parse live nvidia-smi telemetry CSV:
+ *   index, name, memory.total, memory.used, memory.free, temperature.gpu, utilization.gpu
+ * Units are optional (MiB/C/% suffixes are tolerated). Never invents numbers.
+ */
+function parseNvidiaTelemetry(text) {
+  const gpus = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || /^index\s*,/i.test(trimmed)) continue;
+    const parts = trimmed.split(',').map(s => s.trim());
+    if (parts.length < 5) continue;
+    const index = _num(parts[0]);
+    const name = parts[1] || null;
+    const totalMB = _num(parts[2]);
+    const usedMB = _num(parts[3]);
+    const freeMB = parts.length >= 6 ? _num(parts[4]) : (totalMB != null && usedMB != null ? Math.max(0, totalMB - usedMB) : null);
+    const tempC = parts.length >= 6 ? _num(parts[5]) : _num(parts[4]);
+    const util = parts.length >= 7 ? _num(parts[6]) : null;
+    const toBytes = mb => (mb == null ? null : Math.round(mb * 1024 * 1024));
+    gpus.push({
+      index: index == null ? gpus.length : Math.round(index),
+      name,
+      vramTotalBytes: toBytes(totalMB),
+      vramUsedBytes: toBytes(usedMB),
+      vramFreeBytes: toBytes(freeMB),
+      temperatureC: tempC,
+      utilizationPercent: util,
+      vendor: 'nvidia',
+      source: 'nvidia-smi-live',
+      telemetry: 'nvidia-smi'
+    });
+  }
+  return gpus;
+}
+
+/**
+ * Generate llama.cpp --tensor-split ratios and a main GPU from live per-card
+ * free VRAM. Falls back to total VRAM when free figures are unavailable. The
+ * result is advisory: it reflects the instant telemetry was read, not a benchmark.
+ */
+function autoBalanceGpuSplit(gpus, opts = {}) {
+  const list = Array.isArray(gpus) ? gpus : [];
+  const reserveBytes = Number(opts.reserveBytes) || 0;
+  const norm = list.map((g, i) => {
+    const free = _num(g.vramFreeBytes ?? g.memoryFreeBytes ?? g.freeBytes);
+    const total = _num(g.vramTotalBytes ?? g.vramBytes ?? g.memoryTotalBytes ?? g.totalBytes);
+    return {
+      index: Number.isInteger(g.index) ? g.index : (Number.isInteger(g.deviceIndex) ? g.deviceIndex : i),
+      name: g.name || `${g.vendor || 'gpu'} ${i}`,
+      vendor: g.vendor || null,
+      freeBytes: free,
+      totalBytes: total,
+      shared: !!g.shared,
+      usableFree: free != null ? Math.max(0, free - reserveBytes) : null
+    };
+  });
+  let eligible = norm.filter(g => !g.shared && g.usableFree != null && g.usableFree > 0);
+  let basis = 'free-vram';
+  let sizes = eligible.map(g => g.usableFree);
+  if (!eligible.length) {
+    eligible = norm.filter(g => !g.shared && g.totalBytes != null && g.totalBytes > 0);
+    basis = 'total-vram';
+    sizes = eligible.map(g => g.totalBytes);
+  }
+  if (!eligible.length) {
+    return {
+      ratios: [], tensorSplit: '', mainGpu: null, deviceIndices: [], sizesBytes: [],
+      basis: 'none',
+      note: 'No GPU with a reported VRAM figure was found; auto-balance needs nvidia-smi or sysfs VRAM telemetry.'
+    };
+  }
+  const min = Math.min(...sizes);
+  const ratios = sizes.map(v => Math.round((v / min) * 100) / 100);
+  const maxSize = Math.max(...sizes);
+  const mainIdx = sizes.indexOf(maxSize);
+  return {
+    ratios,
+    tensorSplit: ratios.join(','),
+    mainGpu: eligible[mainIdx].index,
+    deviceIndices: eligible.map(g => g.index),
+    sizesBytes: sizes,
+    basis,
+    note: basis === 'free-vram'
+      ? 'Ratios are proportional to current free VRAM. Values are a snapshot, not a benchmark.'
+      : 'Free VRAM was not reported for these GPUs; ratios use total VRAM instead.'
+  };
 }
 
 // Older nvidia-smi builds reject the compute_cap field and exit non-zero for
@@ -377,7 +501,10 @@ module.exports = {
   parseCpuInfo,
   parseMemInfo,
   parseNvidiaSmi,
+  parseNvidiaTelemetry,
   parseCudaVersion,
   readSysGpus,
+  readHwmonTemp,
+  autoBalanceGpuSplit,
   nvidiaProbeInfo
 };

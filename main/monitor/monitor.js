@@ -33,6 +33,19 @@ class Monitor {
     this.onSample = opts.onSample || (() => {});
     this.getManagedPids = opts.getManagedPids || (() => []);
     this.serverStartTimes = opts.serverStartTimes || (() => ({}));
+    this.getGuardrails = opts.getGuardrails || (() => ({}));
+    this.vramWarnPct = opts.vramWarnPct;
+    this.tempWarnC = opts.tempWarnC;
+    this._lastGpu = null;
+  }
+
+  _guardrailThresholds() {
+    const g = (this.getGuardrails && this.getGuardrails()) || {};
+    const vramWarnPct = Number.isFinite(Number(this.vramWarnPct)) ? Number(this.vramWarnPct)
+      : (Number.isFinite(Number(g.vramWarnPct)) ? Number(g.vramWarnPct) : 90);
+    const tempWarnC = Number.isFinite(Number(this.tempWarnC)) ? Number(this.tempWarnC)
+      : (Number.isFinite(Number(g.tempWarnC)) ? Number(g.tempWarnC) : 80);
+    return { vramWarnPct, tempWarnC };
   }
 
   _detectNvidia() {
@@ -148,27 +161,43 @@ class Monitor {
           this._linuxHwAt = Date.now();
         }
         const hw = this._linuxHw;
-        const devices = hw.gpus || [];
+        const baseDevices = hw.gpus || [];
         const telemetry = nvidiaTelemetryState();
         // The identity probe above already timed nvidia-smi; a slow tool is not polled again.
         if (probeNvidiaInfo().slow && !telemetry.disabled) {
           nvidiaTelemetryState().disabled = true;
           nvidiaTelemetryState().callMs = probeNvidiaInfo().elapsedMs;
         }
+        let liveDevices = [];
+        let legacy = null;
         if (hw.nvidia && !telemetry.disabled && findNvidiaSmi()) {
-          const live = queryNvidiaLive();
-          if (live) {
-            return {
-              available: true,
-              name: hw.nvidia.name,
-              utilizationPercent: live.utilizationPercent,
-              memoryUsedBytes: live.memoryUsedBytes,
-              memoryTotalBytes: hw.nvidia.vramMB ? hw.nvidia.vramMB * 1024 * 1024 : null,
-              sharedMemoryBytes: null,
-              devices,
-              note: devices.length > 1 ? `${devices.length} GPUs reported. Figures are from nvidia-smi for the queried device only.` : null
-            };
-          }
+          liveDevices = queryNvidiaAll() || [];
+          if (!liveDevices.length) legacy = queryNvidiaLive();
+        }
+        const devices = mergeGpuDevices(baseDevices, liveDevices);
+        const warnings = evaluateGpuWarnings(devices, this._guardrailThresholds());
+        const firstLive = liveDevices[0] || null;
+        const used = firstLive ? firstLive.vramUsedBytes : (legacy ? legacy.memoryUsedBytes : null);
+        const total = firstLive ? firstLive.vramTotalBytes : (hw.nvidia && hw.nvidia.vramMB ? hw.nvidia.vramMB * 1024 * 1024 : null);
+        const free = firstLive ? firstLive.vramFreeBytes : (used != null && total != null ? Math.max(0, total - used) : null);
+        const util = firstLive ? firstLive.utilizationPercent : (legacy ? legacy.utilizationPercent : null);
+        const tempC = firstLive ? firstLive.temperatureC : (devices.find(d => d.temperatureC != null)?.temperatureC ?? null);
+        if (firstLive || legacy) {
+          const result = {
+            available: true,
+            name: (firstLive && firstLive.name) || hw.nvidia.name,
+            utilizationPercent: util,
+            memoryUsedBytes: used,
+            memoryTotalBytes: total,
+            memoryFreeBytes: free,
+            temperatureC: tempC,
+            sharedMemoryBytes: null,
+            devices,
+            warnings,
+            note: devices.length > 1 ? `${devices.length} GPUs reported. Per-card telemetry is in devices.` : null
+          };
+          this._lastGpu = result;
+          return result;
         }
         const named = devices.map(g => g.name || `${g.vendor || 'gpu'}${g.deviceId ? ' ' + g.deviceId : ''}`).filter(Boolean);
         const note = telemetry.disabled
@@ -176,18 +205,23 @@ class Monitor {
           : named.length
           ? `GPU hardware is visible (${named.join('; ')}) but no telemetry probe returned numbers. Seeing a device is not the same as working acceleration.`
           : 'No GPU telemetry probe available on this system (nvidia-smi absent or it returned no device). Vulkan, ROCm and SYCL are not assumed.';
-        return {
+        const result = {
           available: false,
           name: named[0] || null,
           utilizationPercent: null,
           memoryUsedBytes: null,
           memoryTotalBytes: null,
+          memoryFreeBytes: null,
+          temperatureC: devices.find(d => d.temperatureC != null)?.temperatureC ?? null,
           sharedMemoryBytes: null,
           devices,
+          warnings,
           note
         };
+        this._lastGpu = result;
+        return result;
       } catch (e) {
-        return { available: false, name: null, utilizationPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, sharedMemoryBytes: null, devices: [], note: `GPU probe failed: ${e.message}` };
+        return { available: false, name: null, utilizationPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, memoryFreeBytes: null, temperatureC: null, sharedMemoryBytes: null, devices: [], warnings: [], note: `GPU probe failed: ${e.message}` };
       }
     }
     if (!this.nvidia) {
@@ -197,24 +231,49 @@ class Monitor {
         utilizationPercent: null,
         memoryUsedBytes: null,
         memoryTotalBytes: null,
+        memoryFreeBytes: null,
+        temperatureC: null,
         sharedMemoryBytes: null,
+        devices: [],
+        warnings: [],
         note: 'No GPU telemetry probe available on this system (nvidia-smi absent). Intel iGPU utilization has no standard user-space API here; GPU acceleration may still work through Vulkan/SYCL but is not claimed.'
       };
     }
     try {
       const live = queryNvidiaLive();
       if (live) {
-        return {
+        const devices = [{ vendor: 'nvidia', name: this.nvidia.name, index: 0, vramTotalBytes: this.nvidia.vramMB ? this.nvidia.vramMB * 1024 * 1024 : null, vramUsedBytes: live.memoryUsedBytes, vramFreeBytes: live.memoryUsedBytes != null && this.nvidia.vramMB ? Math.max(0, this.nvidia.vramMB * 1024 * 1024 - live.memoryUsedBytes) : null, utilizationPercent: live.utilizationPercent }];
+        const result = {
           available: true, name: this.nvidia.name,
           utilizationPercent: live.utilizationPercent,
           memoryUsedBytes: live.memoryUsedBytes,
           memoryTotalBytes: this.nvidia.vramMB ? this.nvidia.vramMB * 1024 * 1024 : null,
+          memoryFreeBytes: devices[0].vramFreeBytes,
+          temperatureC: null,
           sharedMemoryBytes: null,
+          devices,
+          warnings: evaluateGpuWarnings(devices, this._guardrailThresholds()),
           note: null
         };
+        this._lastGpu = result;
+        return result;
       }
     } catch (_) { /* fall through */ }
-    return { available: false, name: this.nvidia.name, utilizationPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, sharedMemoryBytes: null, note: 'nvidia-smi probe failed' };
+    return { available: false, name: this.nvidia.name, utilizationPercent: null, memoryUsedBytes: null, memoryTotalBytes: null, memoryFreeBytes: null, temperatureC: null, sharedMemoryBytes: null, devices: [], warnings: [], note: 'nvidia-smi probe failed' };
+  }
+
+  /** Current GPU inventory for the auto-balance calculator (includes warnings). */
+  gpuInventory() {
+    const gpu = this.gpuSnapshot();
+    return { ts: Date.now(), devices: gpu.devices || [], warnings: gpu.warnings || [], note: gpu.note || null, available: !!gpu.available };
+  }
+
+  /** Proportional --tensor-split suggestion from live per-card free VRAM. */
+  autoBalanceGpus(opts = {}) {
+    const snap = this.gpuInventory();
+    const { autoBalanceGpuSplit } = require('./linuxprobe');
+    const balance = autoBalanceGpuSplit(snap.devices, opts);
+    return { ...balance, devices: snap.devices, warnings: snap.warnings };
   }
 
   /** Heavier external process listing (llama-server/ollama/lemonade). */
@@ -283,6 +342,106 @@ function queryNvidiaLive() {
   };
 }
 
+/** All-GPU live telemetry (memory free/used, temperature, utilization). */
+function queryNvidiaAll() {
+  const { spawnSync } = require('child_process');
+  if (nvidiaTelemetry.disabled) return null;
+  const startedAt = Date.now();
+  const r = spawnSync('nvidia-smi', [
+    '--query-gpu=index,name,memory.total,memory.used,memory.free,temperature.gpu,utilization.gpu',
+    '--format=csv,noheader,nounits'
+  ], { timeout: 4000, encoding: 'utf8', windowsHide: true });
+  const callMs = Date.now() - startedAt;
+  if (callMs > NVIDIA_LIVE_SLOW_MS || r.error) {
+    nvidiaTelemetry.disabled = true;
+    nvidiaTelemetry.callMs = callMs;
+    return null;
+  }
+  if (r.status !== 0 || !r.stdout) return null;
+  const { parseNvidiaTelemetry } = require('./linuxprobe');
+  return parseNvidiaTelemetry(r.stdout);
+}
+
+/** Merge nvidia-smi live telemetry into the sysfs/probe GPU list. */
+function mergeGpuDevices(baseDevices, liveDevices) {
+  const out = (baseDevices || []).map(g => ({ ...g }));
+  const used = new Set();
+  for (const live of (liveDevices || [])) {
+    const liveName = String(live.name || '').toLowerCase();
+    let i = out.findIndex((g, idx) => {
+      if (used.has(idx) || g.vendor !== 'nvidia') return false;
+      const n = String(g.name || '').toLowerCase();
+      return n && liveName && (n.includes(liveName) || liveName.includes(n));
+    });
+    if (i < 0) i = out.findIndex((g, idx) => !used.has(idx) && g.vendor === 'nvidia' && !g.name);
+    if (i >= 0) {
+      used.add(i);
+      const prev = out[i];
+      out[i] = {
+        ...prev,
+        ...live,
+        id: prev.id || `nvidia${live.index}`,
+        index: live.index,
+        cudaIndex: live.index,
+        vramBytes: live.vramTotalBytes ?? prev.vramBytes,
+        vramTotalBytes: live.vramTotalBytes ?? prev.vramTotalBytes,
+        vramUsedBytes: live.vramUsedBytes ?? prev.vramUsedBytes,
+        vramFreeBytes: live.vramFreeBytes ?? prev.vramFreeBytes
+      };
+    } else {
+      out.push({ ...live, id: `nvidia${live.index}`, cudaIndex: live.index });
+    }
+  }
+  return out.map((g, i) => ({ ...g, index: Number.isInteger(g.index) ? g.index : i }));
+}
+
+function fmtGpuBytes(b) {
+  const n = Number(b);
+  if (!Number.isFinite(n)) return 'n/a';
+  return (n / (1024 ** 3)).toFixed(1) + ' GB';
+}
+
+/** Evaluate VRAM and thermal threshold warnings from per-device telemetry. */
+function evaluateGpuWarnings(devices, opts = {}) {
+  const vramWarnPct = Number.isFinite(Number(opts.vramWarnPct)) ? Number(opts.vramWarnPct) : 90;
+  const tempWarnC = Number.isFinite(Number(opts.tempWarnC)) ? Number(opts.tempWarnC) : 80;
+  const out = [];
+  for (const [i, g] of (devices || []).entries()) {
+    const totalRaw = g.vramTotalBytes ?? g.vramBytes;
+    const usedRaw = g.vramUsedBytes;
+    const freeRaw = g.vramFreeBytes;
+    const total = totalRaw == null ? null : Number(totalRaw);
+    const used = usedRaw == null ? null : Number(usedRaw);
+    const free = freeRaw == null ? null : Number(freeRaw);
+    let usedPct = null;
+    let usedForMessage = used;
+    if (Number.isFinite(total) && total > 0) {
+      if (Number.isFinite(used)) usedPct = Math.min(100, Math.max(0, (used / total) * 100));
+      else if (Number.isFinite(free)) {
+        usedForMessage = Math.max(0, total - free);
+        usedPct = Math.min(100, Math.max(0, (usedForMessage / total) * 100));
+      }
+    }
+    const label = g.name || `${g.vendor || 'GPU'} ${g.index ?? i}`;
+    if (usedPct != null && usedPct >= vramWarnPct) {
+      out.push({
+        type: 'vram', severity: usedPct >= Math.min(99, vramWarnPct + 5) ? 'danger' : 'warning',
+        device: label, value: Number(usedPct.toFixed(1)), threshold: vramWarnPct,
+        message: `${label}: VRAM ${usedPct.toFixed(0)}% used (${fmtGpuBytes(usedForMessage)} of ${fmtGpuBytes(total)}) — threshold ${vramWarnPct}%`
+      });
+    }
+    const temp = Number(g.temperatureC);
+    if (g.temperatureC != null && Number.isFinite(temp) && temp >= tempWarnC) {
+      out.push({
+        type: 'thermal', severity: temp >= tempWarnC + 5 ? 'danger' : 'warning',
+        device: label, value: temp, threshold: tempWarnC,
+        message: `${label}: ${temp.toFixed(0)}°C — thermal threshold ${tempWarnC}°C`
+      });
+    }
+  }
+  return out;
+}
+
 /** Linux helpers (dev environment). */
 function readMemInfo() {
   try {
@@ -315,4 +474,7 @@ function readTopProcesses() {
   } catch (_) { return []; }
 }
 
-module.exports = { Monitor, readMemInfo, readPidRss, readTopProcesses, queryNvidiaLive, nvidiaTelemetryState, resetNvidiaTelemetry };
+module.exports = {
+  Monitor, readMemInfo, readPidRss, readTopProcesses, queryNvidiaLive, queryNvidiaAll,
+  mergeGpuDevices, evaluateGpuWarnings, nvidiaTelemetryState, resetNvidiaTelemetry
+};

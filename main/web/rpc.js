@@ -52,10 +52,11 @@ function getCore() {
   });
   const controller = new ServerController(registry, logger, {
     dataDir: dd,
+    oomGuardrails: config.get('guardrails', {}),
     onEvent: e => {
       push('server-event', e);
       if (e.event === 'server-log') push('server-log', e);
-      if (e.event === 'server-ready' || e.event === 'server-exit') push('server-state', controller.list());
+      if (e.event === 'server-ready' || e.event === 'server-exit' || e.event === 'server-oom' || e.event === 'server-oom-retry') push('server-state', controller.list());
     }
   });
   let lastMonitorSample = null;
@@ -63,6 +64,7 @@ function getCore() {
     intervalMs: config.get('monitor.intervalMs', 2000),
     getManagedPids: () => controller.list().filter(p => p.pid).map(p => p.pid),
     serverStartTimes: () => Object.fromEntries(controller.list().filter(p => p.startedAt).map(p => [p.id, p.startedAt])),
+    getGuardrails: () => config.get('guardrails', {}),
     onSample: s => { lastMonitorSample = s; push('monitor-sample', s); }
   });
   const benchStore = new JsonStore(path.join(dd, 'benchmarks.json'), { results: [] });
@@ -121,14 +123,16 @@ async function dispatch(c, method, args) {
     case 'library:assess': {
       const model = c.library.get(args[0]);
       if (!model || model.invalid) throw new Error('Model not indexed or invalid');
-      const est = c.library.estimate(args[0], { contextLength: args[1], kvCacheType: 'f16' });
+      const opts = args[3] || {};
+      const kvCacheType = opts.kvCacheType || c.config.get('params.kvCacheType', 'f16');
+      const est = c.library.estimate(args[0], { contextLength: args[1], kvCacheType });
       const { assess } = require('../models/estimate');
       const sample = c.lastMonitorSample;
       const verdict = assess(model, est, {
         freeBytes: os.freemem(),
         totalBytes: os.totalmem(),
         commitFreeBytes: sample ? sample.memory.committedFreeBytes : null
-      }, args[1], args[2]);
+      }, args[1], args[2], { kvCacheType });
       return { estimate: est, verdict };
     }
     case 'engines:status': return c.registry.status();
@@ -156,9 +160,10 @@ async function dispatch(c, method, args) {
     }
     case 'servers:list': return c.controller.list();
     case 'servers:external': return c.controller.listExternal();
-    case 'servers:start': return c.controller.start(args[0]);
+    case 'servers:start': return c.controller.start({ autoRetryOnOOM: c.config.get('guardrails.autoRetryOOM', true), ...(args[0] || {}) });
     case 'servers:stop': return c.controller.stop(args[0]);
     case 'servers:restart': return c.controller.restart(args[0]);
+    case 'servers:retryLowerNgl': return c.controller.retryWithLowerNgl(args[0], args[1] || {});
     case 'servers:logs': {
       const p = c.controller._resolve(args[0]);
       return p ? p.logs.slice(-400) : [];
@@ -185,6 +190,8 @@ async function dispatch(c, method, args) {
     case 'gateway:rotateKey': return c.gateway.rotateApiKey();
     case 'gateway:clearKey': return c.gateway.clearApiKey();
     case 'monitor:sample': return c.lastMonitorSample || c.monitor.sample();
+    case 'gpu:inventory': return c.monitor.gpuInventory();
+    case 'gpu:autoBalance': return c.monitor.autoBalanceGpus(args[0] || {});
     case 'lab:assess': {
       const opts = args[0] || {};
       const model = c.library.get(opts.modelPath);
