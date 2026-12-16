@@ -93,13 +93,13 @@ function parseDevices(text) {
 function summarize(descriptor, caps) {
   const fam = descriptor.family;
   if (fam === 'ollama') {
-    return { probed: true, thinking: 'request-flag', images: true, reasoningSeparation: 'delta.reasoning', note: 'Capabilities from Ollama API (fixed surface).' };
+    return { probed: true, thinking: 'request-flag', toolCalling: true, images: true, reasoningSeparation: 'delta.reasoning', note: 'Capabilities from Ollama API (fixed surface).' };
   }
   if (fam === 'lemonade') {
-    return { probed: true, thinking: 'model-dependent', images: false, reasoningSeparation: null, note: 'Capabilities depend on the selected Lemonade model/backend.' };
+    return { probed: true, thinking: 'model-dependent', toolCalling: null, images: false, reasoningSeparation: null, note: 'Capabilities depend on the selected Lemonade model/backend.' };
   }
   if (!caps || !caps.probed) {
-    return { probed: false, thinking: null, images: null, note: caps && caps.probeError ? `binary probe failed: ${caps.probeError}` : 'binary not probeable' };
+    return { probed: false, thinking: null, toolCalling: null, images: null, note: caps && caps.probeError ? `binary probe failed: ${caps.probeError}` : 'binary not probeable' };
   }
   return {
     probed: true,
@@ -107,6 +107,7 @@ function summarize(descriptor, caps) {
       ? (caps.helpFlags.reasoningSwitch ? 'reasoning-switch' : 'reasoning-format')
       : 'unknown',
     chatTemplate: caps.helpFlags.jinja ? 'jinja' : 'builtin',
+    toolCalling: !!caps.helpFlags.jinja,
     reasoningBudget: !!caps.helpFlags.reasoningBudget,
     reasoningSwitch: !!caps.helpFlags.reasoningSwitch,
     images: caps.helpFlags.mmproj ? 'mmproj-supported' : false,

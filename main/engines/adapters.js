@@ -59,6 +59,7 @@ const PARAM_SCHEMA = [
   { id: 'useMmap', label: 'Memory-map model file', type: 'bool', default: true },
   { id: 'flashAttention', label: 'Flash attention', type: 'bool', default: false },
   { id: 'thinkingMode', label: 'Thinking mode', type: 'enum', options: ['auto', 'on', 'off'], default: 'auto' },
+  { id: 'toolCalling', label: 'Tool calling (--jinja)', type: 'bool', default: true },
   { id: 'cpuMoeLayers', label: 'CPU expert offload (MoE layers, 0=off)', type: 'int', min: 0, max: 999, step: 1, default: 0 },
   { id: 'mainGpu', label: 'Main GPU index (--main-gpu, -1 = engine default)', type: 'int', min: -1, max: 16, step: 1, default: -1 },
   { id: 'tensorSplit', label: 'Tensor split (comma ratios, e.g. 3,1)', type: 'string', default: '' },
@@ -164,7 +165,11 @@ class LlamaCppAdapter {
     if (this.installed && this.installed.customDefaultFlags) {
       args.push(...splitArgs(this.installed.customDefaultFlags));
     }
-    const jinja = this._flag('jinja', '--jinja');
+    // Tool calling needs llama.cpp's Jinja chat-template path so the model
+    // receives tool definitions and emits OpenAI-format tool_calls. Enabled
+    // by default; an explicit toolCalling:false keeps the legacy template.
+    const toolCalling = p.toolCalling !== false;
+    const jinja = toolCalling ? this._flag('jinja', '--jinja') : null;
     if (jinja) args.push(...jinja);
 
     args.push('--ctx-size', String(num(p.contextLength, 8192)));
@@ -205,8 +210,8 @@ class LlamaCppAdapter {
       if (rs) args.push(...rs);
       const rb = this._flag('reasoningBudget', '--reasoning-budget', 0);
       if (rb) args.push(...rb);
-      // Always keep jinja so chat_template_kwargs / budget interact with templates.
-      if (!args.includes('--jinja')) {
+      // Keep jinja for chat_template_kwargs / budget when tool calling is on.
+      if (toolCalling && !args.includes('--jinja')) {
         const jinjaOff = this._flag('jinja', '--jinja');
         if (jinjaOff) args.push(...jinjaOff);
       }
