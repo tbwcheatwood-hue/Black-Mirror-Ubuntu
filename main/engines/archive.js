@@ -1,11 +1,15 @@
 'use strict';
 /**
  * Bounded, pre-extraction validation for engine release archives.
- * Rejects traversal/absolute paths, symlinks, special files, corrupt central
- * directories, oversized entry counts and oversized extracted trees.
+ * Rejects traversal/absolute paths, escaping links, special files, corrupt
+ * central directories, oversized entry counts and oversized extracted trees.
+ * Safe relative tar symlinks inside the archive root are allowed so official
+ * Linux engine bundles with versioned shared-library links can be installed.
  */
 const fs = require('fs');
 const zlib = require('zlib');
+const { spawn } = require('child_process');
+const { PassThrough } = require('stream');
 const { EngineError } = require('./adapters');
 
 const DEFAULT_MAX_ENTRIES = 20000;
@@ -30,6 +34,32 @@ function safeEntryPath(name) {
   const clean = parts.filter(part => part && part !== '.').join('/');
   if (!clean) throw invalid(`empty entry name "${raw}"`);
   return clean;
+}
+
+/** Resolve a relative symlink target and reject any target outside the archive. */
+function safeSymlinkTarget(entryName, linkname) {
+  const raw = String(linkname == null ? '' : linkname);
+  if (!raw) throw invalid(`link entry "${entryName}" has no target`);
+  if (/[\u0000-\u001f\u007f]/.test(raw)) throw invalid(`control character in link target for "${entryName}"`);
+  const normalized = raw.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) {
+    throw invalid(`link entry "${entryName}" -> "${raw}" is not allowed`);
+  }
+  const parts = entryName.split('/');
+  parts.pop();
+  for (const part of normalized.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!parts.length) throw invalid(`link entry "${entryName}" -> "${raw}" escapes the archive root`);
+      parts.pop();
+    } else {
+      parts.push(part);
+    }
+  }
+  const target = parts.join('/');
+  if (!target) throw invalid(`link entry "${entryName}" -> "${raw}" has no safe target`);
+  if (target === entryName) throw invalid(`link entry "${entryName}" points to itself`);
+  return target;
 }
 
 function readExact(fd, length, position) {
@@ -216,13 +246,46 @@ function parsePaxRecords(buf) {
   return out;
 }
 
-async function inspectTarGz(file, opts = {}) {
+function openDecompressedStream(file, codec) {
+  if (codec === 'zst') {
+    if (typeof zlib.createZstdDecompress === 'function') {
+      const src = fs.createReadStream(file);
+      const dec = zlib.createZstdDecompress();
+      src.on('error', err => dec.destroy(err));
+      src.pipe(dec);
+      return { stream: dec, close() { src.destroy(); dec.destroy(); } };
+    }
+    const child = spawn('zstd', ['-dc', file], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const out = new PassThrough();
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += String(chunk); });
+    child.stdout.on('error', err => { if (!out.destroyed) out.destroy(err); });
+    child.stdout.pipe(out, { end: false });
+    child.on('error', err => { if (!out.destroyed) out.destroy(err); });
+    child.on('close', (code, signal) => {
+      if (out.destroyed) return;
+      if (code === 0) out.end();
+      else out.destroy(new Error(stderr.trim() || `zstd exited ${code != null ? code : signal}`));
+    });
+    return {
+      stream: out,
+      close() {
+        try { child.kill(); } catch (_) { /* already gone */ }
+        if (!out.destroyed) out.destroy();
+      }
+    };
+  }
+  const src = fs.createReadStream(file);
+  const gunzip = zlib.createGunzip();
+  src.on('error', err => gunzip.destroy(err));
+  src.pipe(gunzip);
+  return { stream: gunzip, close() { src.destroy(); gunzip.destroy(); } };
+}
+
+async function inspectTar(file, opts = {}, codec = 'gz') {
   const maxEntries = opts.maxEntries || DEFAULT_MAX_ENTRIES;
   const maxBytes = opts.maxExtractBytes || DEFAULT_MAX_EXTRACT_BYTES;
-  const stream = fs.createReadStream(file);
-  const gunzip = zlib.createGunzip();
-  stream.on('error', err => gunzip.destroy(err));
-  stream.pipe(gunzip);
+  const { stream, close } = openDecompressedStream(file, codec);
   let header = Buffer.alloc(0);
   let mode = 'header';
   let skipBytes = 0;
@@ -235,8 +298,18 @@ async function inspectTarGz(file, opts = {}) {
   let entries = 0;
   let total = 0;
   let ended = false;
+  const symlinks = new Map();
+  const symlinkAncestor = p => {
+    const parts = p.split('/');
+    let acc = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      acc = acc ? `${acc}/${parts[i]}` : parts[i];
+      if (symlinks.has(acc)) return acc;
+    }
+    return null;
+  };
   try {
-    for await (const chunk of gunzip) {
+    for await (const chunk of stream) {
       let offset = 0;
       while (offset < chunk.length && !ended) {
         if (skipBytes > 0) {
@@ -273,12 +346,19 @@ async function inspectTarGz(file, opts = {}) {
           const effectiveName = pendingLongName || pendingPaxPath || parsed.name;
           pendingLongName = null;
           pendingPaxPath = null;
-          safeEntryPath(effectiveName);
-          if (parsed.type === '1' || parsed.type === '2') {
-            throw invalid(`link entry "${effectiveName}" is not allowed`);
+          const cleanName = safeEntryPath(effectiveName);
+          const parentLink = symlinkAncestor(cleanName);
+          if (parentLink) {
+            throw invalid(`entry "${cleanName}" is inside symbolic link "${parentLink}"`);
           }
-          if (!['0', '5', '7'].includes(parsed.type)) {
-            throw invalid(`unsupported tar entry type "${parsed.type}" for "${effectiveName}"`);
+          if (parsed.type === '2') {
+            if (symlinks.has(cleanName)) throw invalid(`duplicate symbolic link entry "${cleanName}"`);
+            const target = safeSymlinkTarget(cleanName, parsed.linkname);
+            symlinks.set(cleanName, target);
+          } else if (parsed.type === '1') {
+            throw invalid(`link entry "${cleanName}" is not allowed`);
+          } else if (!['0', '5', '7'].includes(parsed.type)) {
+            throw invalid(`unsupported tar entry type "${parsed.type}" for "${cleanName}"`);
           }
           entries++;
           if (entries > maxEntries) throw invalid(`too many archive entries (${entries})`);
@@ -298,7 +378,7 @@ async function inspectTarGz(file, opts = {}) {
           if (metaReceived < metaSize) break;
           const data = Buffer.concat(metaParts);
           if (metaType === 'L') pendingLongName = data.toString('utf8').replace(/\0+$/, '');
-          else if (metaType === 'K') { /* link targets are rejected on the real entry */ }
+          else if (metaType === 'K') { /* link targets are validated on the real entry */ }
           else {
             const records = parsePaxRecords(data);
             if (records.path) pendingPaxPath = records.path;
@@ -316,25 +396,44 @@ async function inspectTarGz(file, opts = {}) {
     }
   } catch (e) {
     if (e && e.code === 'invalid-archive') throw e;
-    throw invalid(`tar.gz could not be read: ${e.message}`);
+    throw invalid(`tar archive could not be read: ${e.message}`);
   } finally {
-    stream.destroy();
-    gunzip.destroy();
+    close();
   }
   if (!ended) throw invalid('truncated tar archive');
   if (entries === 0) throw invalid('archive has no entries');
-  return { kind: 'tar.gz', entries, totalUncompressed: total };
+  for (const [from, target] of symlinks) {
+    let cur = target;
+    const visited = new Set([from]);
+    let depth = 0;
+    while (symlinks.has(cur)) {
+      if (visited.has(cur) || depth++ > 40) throw invalid(`symbolic link cycle involving "${from}"`);
+      visited.add(cur);
+      cur = symlinks.get(cur);
+    }
+  }
+  return { kind: codec === 'zst' ? 'tar.zst' : 'tar.gz', entries, totalUncompressed: total };
+}
+
+async function inspectTarGz(file, opts = {}) {
+  return inspectTar(file, opts, 'gz');
+}
+
+async function inspectTarZst(file, opts = {}) {
+  return inspectTar(file, opts, 'zst');
 }
 
 async function validateArchive(file, opts = {}) {
   const lower = String(file || '').toLowerCase();
   if (lower.endsWith('.zip')) return inspectZip(file, opts);
+  if (lower.endsWith('.tar.zst') || lower.endsWith('.tzst')) return inspectTarZst(file, opts);
   if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) return inspectTarGz(file, opts);
   const fd = fs.openSync(file, 'r');
   try {
     const head = Buffer.alloc(4);
     const n = fs.readSync(fd, head, 0, 4, 0);
     if (n >= 4 && head[0] === 0x50 && head[1] === 0x4b) return inspectZip(file, opts);
+    if (n >= 4 && head[0] === 0x28 && head[1] === 0xb5 && head[2] === 0x2f && head[3] === 0xfd) return inspectTarZst(file, opts);
     if (n >= 2 && head[0] === 0x1f && head[1] === 0x8b) return inspectTarGz(file, opts);
   } finally {
     fs.closeSync(fd);
@@ -342,4 +441,4 @@ async function validateArchive(file, opts = {}) {
   throw invalid('unsupported archive format');
 }
 
-module.exports = { validateArchive, inspectZip, inspectTarGz, safeEntryPath };
+module.exports = { validateArchive, inspectZip, inspectTarGz, inspectTarZst, safeEntryPath, safeSymlinkTarget };

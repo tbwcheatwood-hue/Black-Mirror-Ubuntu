@@ -12,6 +12,7 @@
  * or alter them.
  */
 const crypto = require('crypto');
+const path = require('path');
 const { findExecutable, findInstalledBinary } = require('../core/util');
 const { parseRpcWorkerList } = require('../cluster/rpc');
 
@@ -629,25 +630,56 @@ class LemonadeAdapter {
     this.installed = installed || {};
   }
 
-  executablePath() {
-    const exe = process.platform === 'win32' ? 'lemonade-server.exe' : 'lemonade-server';
-    if (this.installed.customPath) {
-      const p = findExecutable(this.installed.customPath);
-      if (p) return p;
-      throw new EngineError(`Configured lemonade executable not found: ${this.installed.customPath}`, 'binary-missing');
+  _binaryNames() {
+    const bases = [this.d && this.d.serverBinary, 'lemond', 'lemonade-server'].filter(Boolean);
+    const names = [];
+    for (const base of bases) {
+      const exe = process.platform === 'win32'
+        ? (base.endsWith('.exe') ? base : `${base}.exe`)
+        : base;
+      if (!names.includes(exe)) names.push(exe);
     }
+    return names;
+  }
+
+  _resolveExecutable() {
+    const names = this._binaryNames();
+    if (this.installed.customPath) return findExecutable(this.installed.customPath);
     const active = this.installed.activeVersionDir;
     if (active) {
-      const p = findInstalledBinary(active, exe);
-      if (p) return p;
+      for (const exe of names) {
+        const p = findInstalledBinary(active, exe);
+        if (p) return p;
+      }
     }
-    const onPath = findExecutable(exe);
-    if (onPath) return onPath;
+    for (const exe of names) {
+      const onPath = findExecutable(exe);
+      if (onPath) return onPath;
+    }
+    return null;
+  }
+
+  _usesLegacyServer() {
+    const resolved = this._resolveExecutable();
+    if (resolved) return path.basename(resolved).toLowerCase().startsWith('lemonade-server');
+    // Keep argument selection testable when a configured path is not present.
+    return Boolean(this.installed.customPath
+      && path.basename(String(this.installed.customPath)).toLowerCase().startsWith('lemonade-server'));
+  }
+
+  executablePath() {
+    const resolved = this._resolveExecutable();
+    if (resolved) return resolved;
+    if (this.installed.customPath) {
+      throw new EngineError(`Configured lemonade executable not found: ${this.installed.customPath}`, 'binary-missing');
+    }
     throw new EngineError('Lemonade Server not found. Install it from Inference Engines.', 'binary-missing');
   }
 
   buildServerArgs(modelName, params, network) {
-    const args = ['serve'];
+    // Legacy lemonade-server used a `serve` subcommand; current embeddable
+    // builds ship the standalone lemond daemon, which takes flags directly.
+    const args = this._usesLegacyServer() ? ['serve'] : [];
     if (network && network.port) args.push('--port', String(network.port));
     if (this.installed && this.installed.customDefaultFlags) args.push(...splitArgs(this.installed.customDefaultFlags));
     if (network && network.bind && network.bind !== '127.0.0.1') args.push('--host', network.bind);

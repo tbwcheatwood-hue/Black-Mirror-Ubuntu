@@ -1,5 +1,6 @@
 'use strict';
 const zlib = require('zlib');
+const { spawnSync } = require('child_process');
 
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -93,8 +94,8 @@ function tarHeader(entry) {
   return { header: buf, data };
 }
 
-/** Build a gzipped tar buffer from entries ({name, data, type, linkname, mode}). */
-function buildTarGz(entries) {
+/** Build an uncompressed tar buffer from entries ({name, data, type, linkname, mode}). */
+function buildTar(entries) {
   const parts = [];
   for (const entry of entries) {
     const { header, data } = tarHeader(entry);
@@ -103,7 +104,21 @@ function buildTarGz(entries) {
     if (pad) parts.push(Buffer.alloc(pad));
   }
   parts.push(Buffer.alloc(1024));
-  return zlib.gzipSync(Buffer.concat(parts));
+  return Buffer.concat(parts);
 }
 
-module.exports = { buildZip, buildTarGz };
+/** Build a gzipped tar buffer from entries. */
+function buildTarGz(entries) {
+  return zlib.gzipSync(buildTar(entries));
+}
+
+/** Build a zstd-compressed tar buffer from entries. */
+function buildTarZst(entries) {
+  const raw = buildTar(entries);
+  if (typeof zlib.zstdCompressSync === 'function') return zlib.zstdCompressSync(raw);
+  const r = spawnSync('zstd', ['-q', '-c'], { input: raw });
+  if (r.status === 0) return r.stdout;
+  throw new Error(`zstd compression unavailable: ${r.stderr || r.error?.message || r.status}`);
+}
+
+module.exports = { buildZip, buildTar, buildTarGz, buildTarZst };

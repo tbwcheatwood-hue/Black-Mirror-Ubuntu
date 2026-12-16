@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const { AgentUI } = require('../renderer/js/views/chat');
+const { AgentUI, buildChatApiMessages } = require('../renderer/js/views/chat');
 const ContextBudget = require('../renderer/js/contextbudget');
 const { applyAgenticCodingPreset } = require('../renderer/js/views/servers');
 const {
@@ -265,6 +265,73 @@ describe('Renderer audit regressions', () => {
     await bridge.setConfig('mcp.maxAgentSteps', 15);
     const config = await bridge.getConfig();
     assert.equal(config.mcp.maxAgentSteps, 15);
+  });
+
+  test('chat payload ignores display-only toolCalls traces from saved assistant messages', () => {
+    const out = buildChatApiMessages([
+      { role: 'user', content: 'check status' },
+      {
+        role: 'assistant',
+        content: 'The bridge is live.',
+        toolCalls: [{
+          id: 'call_trace_1', name: 'bridge_health', args: {},
+          approved: true, decision: 'once', result: '{"ok":true}', isError: false
+        }]
+      },
+      { role: 'user', content: 'next' }
+    ]);
+    const assistant = out.find(m => m.role === 'assistant');
+    assert.ok(assistant);
+    assert.equal('tool_calls' in assistant, false, 'trace entries are not sent as OpenAI tool_calls');
+    assert.equal(assistant.content, 'The bridge is live.');
+  });
+
+  test('chat payload normalizes valid OpenAI tool_calls and drops invalid tool messages', () => {
+    const out = buildChatApiMessages([
+      { role: 'user', content: 'go' },
+      {
+        role: 'assistant', content: null,
+        tool_calls: [
+          { id: 'call_1', type: 'function', function: { name: 'read_file', arguments: { path: '/tmp/x' } } },
+          { id: 'bad', type: 'function', function: { name: '' } },
+          { id: 'trace', name: 'not_openai', args: {}, result: 'x' }
+        ]
+      },
+      { role: 'tool', tool_call_id: 'call_1', name: 'read_file', content: 'contents' },
+      { role: 'tool', tool_call_id: null, name: null, content: 'orphan' }
+    ]);
+    const assistant = out.find(m => m.role === 'assistant');
+    assert.equal(assistant.tool_calls.length, 1);
+    assert.deepEqual(assistant.tool_calls[0], {
+      id: 'call_1', type: 'function',
+      function: { name: 'read_file', arguments: '{"path":"/tmp/x"}' }
+    });
+    const toolMsgs = out.filter(m => m.role === 'tool');
+    assert.equal(toolMsgs.length, 1);
+    assert.deepEqual(toolMsgs[0], { role: 'tool', tool_call_id: 'call_1', content: 'contents' });
+  });
+
+  test('chat payload drops orphan tool messages and unmatched assistant tool calls', () => {
+    const out = buildChatApiMessages([
+      { role: 'user', content: 'go' },
+      { role: 'assistant', content: 'Trace only.', tool_calls: [{ id: 'bad', name: 'trace', args: {} }] },
+      { role: 'tool', tool_call_id: 'bad', content: 'orphan' },
+      {
+        role: 'assistant', content: 'I checked.',
+        tool_calls: [
+          { id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{}' } },
+          { id: 'call_2', type: 'function', function: { name: 'write_file', arguments: '{}' } }
+        ]
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'result' }
+    ]);
+    assert.deepEqual(out.map(m => m.role), ['user', 'assistant', 'assistant', 'tool']);
+    assert.equal(out[1].content, 'Trace only.');
+    assert.equal('tool_calls' in out[1], false);
+    assert.equal(out[2].content, 'I checked.');
+    assert.equal(out[2].tool_calls.length, 1);
+    assert.equal(out[2].tool_calls[0].id, 'call_1');
+    assert.equal(out[3].tool_call_id, 'call_1');
   });
 
   test('formatTps keeps a measured zero value', () => {

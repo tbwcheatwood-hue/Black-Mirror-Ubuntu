@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
+const { pipeline } = require('stream');
 const { EngineError } = require('./adapters');
 const { isWindows, findInstalledBinary } = require('../core/util');
 const { validateArchive } = require('./archive');
@@ -216,8 +217,10 @@ class EngineInstaller {
       maxEntries: this.maxArchiveEntries
     });
     fs.mkdirSync(destDir, { recursive: true });
-    const isTarGz = archiveFile.toLowerCase().endsWith('.tar.gz') || archiveFile.toLowerCase().endsWith('.tgz');
-    if (isWindows() && !isTarGz) {
+    const lower = archiveFile.toLowerCase();
+    const isTarZst = lower.endsWith('.tar.zst') || lower.endsWith('.tzst');
+    const isTarGz = lower.endsWith('.tar.gz') || lower.endsWith('.tgz');
+    if (isWindows() && !isTarGz && !isTarZst) {
       await new Promise((resolve, reject) => {
         const p = spawn('powershell.exe', [
           '-NoProfile', '-NonInteractive', '-Command',
@@ -226,6 +229,8 @@ class EngineInstaller {
         p.on('close', (c, signal) => c === 0 ? resolve() : reject(new EngineError(`Expand-Archive exited ${c}${signal ? ' (' + signal + ')' : ''}`, 'extract')));
         p.on('error', reject);
       });
+    } else if (isTarZst) {
+      await extractTarZst(archiveFile, destDir);
     } else if (isTarGz) {
       const r = spawnSync('tar', ['--no-same-owner', '-xzf', archiveFile, '-C', destDir], { timeout: 15 * 60 * 1000, encoding: 'utf8', windowsHide: true, shell: false });
       if (r.status !== 0) throw new EngineError(`tar extraction failed: ${r.stderr || r.error?.message || 'unknown error'}`, 'extract');
@@ -247,7 +252,7 @@ class EngineInstaller {
     const resolved = await this.resolveTag(d, tag);
     const resolvedTag = safeSegment(resolved.tag, 'version tag');
     const existing = this.registry.state(engineId).versions.find(v => v.tag === resolvedTag);
-    if (existing && !d.install.url) {
+    if (existing && d.install.type !== 'download-run-installer') {
       if (this.logger) this.logger.info('installer', `${engineId} ${resolvedTag} already installed`);
       return { tag: resolvedTag, via: resolved.via, dir: existing.dir, alreadyInstalled: true };
     }
@@ -495,6 +500,44 @@ class EngineInstaller {
   }
 }
 
+async function extractTarZst(archiveFile, destDir) {
+  const zlib = require('zlib');
+  if (typeof zlib.createZstdDecompress === 'function') {
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = err => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err); else resolve();
+      };
+      const child = spawn('tar', ['--no-same-owner', '-xf', '-', '-C', destDir], {
+        windowsHide: true, shell: false, stdio: ['pipe', 'ignore', 'pipe']
+      });
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += String(chunk); });
+      child.on('error', err => done(new EngineError(`tar extraction failed: ${err.message}`, 'extract')));
+      child.on('close', code => {
+        if (code === 0) done();
+        else done(new EngineError(`tar extraction failed: ${(stderr.trim() || `exit ${code}`)}`, 'extract'));
+      });
+      const src = fs.createReadStream(archiveFile);
+      const dec = zlib.createZstdDecompress();
+      pipeline(src, dec, child.stdin, err => {
+        if (err) {
+          try { child.kill(); } catch (_) { /* already gone */ }
+          done(new EngineError(`tar extraction failed: ${err.message}`, 'extract'));
+        }
+      });
+    });
+    return destDir;
+  }
+  const r = spawnSync('tar', ['--no-same-owner', '--zstd', '-xf', archiveFile, '-C', destDir], {
+    timeout: 15 * 60 * 1000, encoding: 'utf8', windowsHide: true, shell: false
+  });
+  if (r.status !== 0) throw new EngineError(`tar extraction failed: ${r.stderr || r.error?.message || 'unknown error'}`, 'extract');
+  return destDir;
+}
+
 function timeoutOpts(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return {};
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
@@ -517,7 +560,7 @@ function safeSegment(value, label) {
 
 function archiveName(url, tag) {
   const base = String(url || '').split('?')[0].split('/').pop() || '';
-  if (/\.(zip|tar\.gz|tgz|tar\.xz)$/i.test(base)) return base;
+  if (/\.(zip|tar\.gz|tgz|tar\.zst|tzst|tar\.xz)$/i.test(base)) return base;
   return `${tag || 'engine'}.zip`;
 }
 

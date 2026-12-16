@@ -3,7 +3,7 @@
   "family": "lemonade",
   "displayName": "Lemonade Server",
   "api": "openai",
-  "serverBinary": "lemonade-server",
+  "serverBinary": "lemond",
   "acceleration": "engine-managed",
   "os": ["win32", "linux"],
   "arch": ["x64", "arm64"],
@@ -15,7 +15,7 @@
   },
   "hardware": {
     "requirements": ["AMD Ryzen AI (XDNA NPU) or Intel/AMD GPU for accelerated paths; CPU fallback"],
-    "notes": "Lemonade serves an OpenAI-compatible API. Ubuntu embeddable tarballs are installed into Black Mirror's data directory only. An existing system Lemonade is never upgraded or stopped unless Black Mirror started that process."
+    "notes": "Lemonade serves an OpenAI-compatible API using the lemond server binary. Ubuntu embeddable tarballs are installed into Black Mirror's data directory only. An existing system Lemonade is never upgraded or stopped unless Black Mirror started that process."
   },
   "install": {
     "type": "github-release-zip",

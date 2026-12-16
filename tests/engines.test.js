@@ -616,10 +616,45 @@ describe('Ollama adapter', () => {
 
 describe('Lemonade adapter', () => {
   const d = { id: 'lemonade', family: 'lemonade', versionProbe: { args: ['-v'], regex: '([0-9]+\\.[0-9]+\\.[0-9]+)' } };
-  test('serve args with port', () => {
+  test('lemond server args with port (no legacy serve subcommand)', () => {
     const a = new LemonadeAdapter(d, {});
     const args = a.buildServerArgs(null, {}, { port: 8000, bind: '127.0.0.1' });
-    assert.ok(args.includes('serve') && args.includes('--port'));
+    assert.equal(args.includes('serve'), false);
+    assert.deepEqual(args.slice(0, 2), ['--port', '8000']);
+  });
+  test('legacy lemonade-server binary keeps the serve subcommand', () => {
+    const a = new LemonadeAdapter(d, { customPath: '/tmp/lemonade-server' });
+    const args = a.buildServerArgs(null, {}, { port: 8000, bind: '127.0.0.1' });
+    assert.equal(args[0], 'serve');
+    assert.ok(args.includes('--port') && args.includes('8000'));
+  });
+  test('launch mode follows the binary executablePath selects, not PATH fallback', () => {
+    const dir = tmpdir('lemonade-resolve');
+    const active = path.join(dir, 'active');
+    const pathDir = path.join(dir, 'path');
+    fs.mkdirSync(active);
+    fs.mkdirSync(pathDir);
+    const suffix = process.platform === 'win32' ? '.exe' : '';
+    const activeLemond = path.join(active, 'lemond' + suffix);
+    const pathLegacy = path.join(pathDir, 'lemonade-server' + suffix);
+    fs.writeFileSync(activeLemond, 'x');
+    fs.writeFileSync(pathLegacy, 'x');
+    if (process.platform !== 'win32') {
+      fs.chmodSync(activeLemond, 0o755);
+      fs.chmodSync(pathLegacy, 0o755);
+    }
+    const oldPath = process.env.PATH;
+    process.env.PATH = pathDir;
+    try {
+      const a = new LemonadeAdapter({ ...d, serverBinary: 'lemond' }, { activeVersionDir: active });
+      assert.equal(a.executablePath(), activeLemond);
+      const args = a.buildServerArgs(null, {}, { port: 8000, bind: '127.0.0.1' });
+      assert.deepEqual(args.slice(0, 2), ['--port', '8000']);
+      assert.equal(args.includes('serve'), false);
+    } finally {
+      process.env.PATH = oldPath;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
   test('listModels handles array and wrapped shapes', async () => {
     const a = new LemonadeAdapter(d, {});

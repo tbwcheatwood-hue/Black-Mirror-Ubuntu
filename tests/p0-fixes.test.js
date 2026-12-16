@@ -13,7 +13,7 @@ const { checkPort, findFreePort } = require('../main/server/ports');
 const ownership = require('../main/server/ownership');
 const { EngineRegistry } = require('../main/engines/registry');
 const { EngineInstaller } = require('../main/engines/installer');
-const { buildZip, buildTarGz } = require('./helpers/archive-builder');
+const { buildZip, buildTarGz, buildTarZst } = require('./helpers/archive-builder');
 const { fakeExecutable } = require('./helpers/fakebin');
 
 const ROOT = path.join(__dirname, '..');
@@ -388,6 +388,53 @@ describe('Installer checksum and archive verification (regression)', () => {
     ]));
     const dest = path.join(dir, 'staging-good');
     await installer.extractZip(good, dest);
+    const ok = installer._validateStaged({ id: 'llamacpp-cpu', serverBinary: 'llama-server' }, dest);
+    assert.equal(ok.ok, true);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('accepts safe relative tar symlinks and rejects escaping or symlink-parent entries', async () => {
+    const dir = tmpDir('tar-links');
+    const { installer } = makeInstaller(dir, async () => ({ ok: true }));
+    const entries = [
+      { name: 'llama-b12359/libfoo.so.1.0.0', data: 'libdata' },
+      { name: 'llama-b12359/libfoo.so.1', type: '2', linkname: 'libfoo.so.1.0.0' },
+      { name: 'llama-b12359/llama-server', data: fakeExecutable({ platform: 'linux' }) },
+      { name: 'llama-b12359/llama-server.exe', data: fakeExecutable({ platform: 'win32' }) }
+    ];
+    const good = path.join(dir, 'safe-links.tar.gz');
+    fs.writeFileSync(good, buildTarGz(entries));
+    const dest = path.join(dir, 'staging-links');
+    await installer.extractZip(good, dest);
+    const linkPath = path.join(dest, 'llama-b12359', 'libfoo.so.1');
+    assert.equal(fs.lstatSync(linkPath).isSymbolicLink(), true);
+    assert.equal(fs.readlinkSync(linkPath), 'libfoo.so.1.0.0');
+    const ok = installer._validateStaged({ id: 'llamacpp-cpu', serverBinary: 'llama-server' }, dest);
+    assert.equal(ok.ok, true);
+
+    const escape = path.join(dir, 'escape-link.tar.gz');
+    fs.writeFileSync(escape, buildTarGz([{ name: 'llama-b12359/lib.so', type: '2', linkname: '../../etc/passwd' }]));
+    await assert.rejects(() => installer.extractZip(escape, path.join(dir, 'staging-escape')), /link entry|escapes/);
+
+    const parent = path.join(dir, 'symlink-parent.tar.gz');
+    fs.writeFileSync(parent, buildTarGz([
+      { name: 'root/link', type: '2', linkname: 'other' },
+      { name: 'root/link/file', data: 'x' }
+    ]));
+    await assert.rejects(() => installer.extractZip(parent, path.join(dir, 'staging-parent')), /inside symbolic link/);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('validates and extracts zstd-compressed tar archives', async () => {
+    const dir = tmpDir('tar-zst');
+    const { installer } = makeInstaller(dir, async () => ({ ok: true }));
+    const archive = path.join(dir, 'llama-b12359-bin-ubuntu-x64.tar.zst');
+    fs.writeFileSync(archive, buildTarZst([
+      { name: 'llama-b12359/llama-server', data: fakeExecutable({ platform: 'linux' }) },
+      { name: 'llama-b12359/llama-server.exe', data: fakeExecutable({ platform: 'win32' }) }
+    ]));
+    const dest = path.join(dir, 'staging-zst');
+    await installer.extractZip(archive, dest);
     const ok = installer._validateStaged({ id: 'llamacpp-cpu', serverBinary: 'llama-server' }, dest);
     assert.equal(ok.ok, true);
     fs.rmSync(dir, { recursive: true, force: true });

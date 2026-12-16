@@ -54,6 +54,7 @@ class StreamClient {
     const thinking = opts.thinking
       || (opts.params && opts.params.thinkingMode)
       || 'auto';
+    const family = opts.engineFamily || null;
     const body = {
       model: opts.model || 'default',
       messages: opts.messages || [],
@@ -62,11 +63,11 @@ class StreamClient {
     };
     Object.assign(body, buildStructuredOutput(opts));
     // Thinking tri-state: 'on' requests reasoning; 'off' EXPLICITLY disables
-    // it (required for Ollama models that think by default, and for llama.cpp
-    // chat templates that accept enable_thinking). 'auto'/undefined leaves
-    // the engine default untouched.
+    // it. Only send fields the selected engine family understands: strict
+    // OpenAI-compatible servers (LM Studio, Lemonade) reject unknown fields
+    // such as chat_template_kwargs or reasoning_budget with HTTP 400.
     // llama.cpp streams include usage only when explicitly requested.
-    if (opts.engineFamily === 'llama.cpp') body.stream_options = { include_usage: true };
+    if (family === 'llama.cpp') body.stream_options = { include_usage: true };
     if (Array.isArray(opts.tools) && opts.tools.length) {
       body.tools = opts.tools;
       if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
@@ -74,14 +75,22 @@ class StreamClient {
       body.tool_choice = opts.toolChoice;
     }
     if (thinking === 'on') {
-      body.think = true;
-      body.chat_template_kwargs = { enable_thinking: true };
+      if (family === 'llama.cpp') {
+        body.think = true;
+        body.chat_template_kwargs = { enable_thinking: true };
+      } else if (family === 'ollama') {
+        body.think = true;
+      }
     } else if (thinking === 'off') {
-      body.think = false;
-      body.chat_template_kwargs = { enable_thinking: false };
-      // llama.cpp: zero reasoning budget forces end-thinking for templates
-      // that still open a think block when kwargs are ignored.
-      body.reasoning_budget = 0;
+      if (family === 'llama.cpp') {
+        body.think = false;
+        body.chat_template_kwargs = { enable_thinking: false };
+        // llama.cpp: zero reasoning budget forces end-thinking for templates
+        // that still open a think block when kwargs are ignored.
+        body.reasoning_budget = 0;
+      } else if (family === 'ollama') {
+        body.think = false;
+      }
     }
 
     const res = await fetchImpl(`${opts.baseUrl}/v1/chat/completions`, {

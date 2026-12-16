@@ -26,10 +26,10 @@
         "type": "github-release-zip",
         "repo": "ollama/ollama",
         "tagStyle": "semver",
-        "assetTemplate": "ollama-linux-amd64.tgz",
+        "assetTemplate": "ollama-linux-amd64.tar.zst",
         "assets": {
-          "linux-x64": "ollama-linux-amd64.tgz",
-          "linux-arm64": "ollama-linux-arm64.tgz"
+          "linux-x64": ["ollama-linux-amd64.tar.zst", "ollama-linux-amd64.tgz"],
+          "linux-arm64": ["ollama-linux-arm64.tar.zst", "ollama-linux-arm64.tgz"]
         },
         "stableTagPointer": "https://api.github.com/repos/ollama/ollama/releases/latest",
         "fallbackTagStrategy": "github-api-latest"

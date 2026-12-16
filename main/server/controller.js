@@ -1008,7 +1008,7 @@ class ServerController {
 
   /** Externally running inference processes (read-only listing, never killed). */
   async listExternal() {
-    const names = ['llama-server', 'ollama', 'lemonade-server'];
+    const names = ['llama-server', 'ollama', 'lemond', 'lemonade-server'];
     const found = [];
     if (isWindows()) {
       const { spawnSync } = require('child_process');
@@ -1028,7 +1028,7 @@ class ServerController {
         }
       } catch (_) { /* PowerShell unavailable */ }
     } else {
-      const names = new Set(['llama-server', 'ollama', 'lemonade-server']);
+      const names = new Set(['llama-server', 'ollama', 'lemond', 'lemonade-server']);
       try {
         for (const ent of fs.readdirSync('/proc')) {
           if (!/^\d+$/.test(ent)) continue;

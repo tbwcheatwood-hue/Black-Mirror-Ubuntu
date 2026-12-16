@@ -1,6 +1,83 @@
 'use strict';
 /* Chat view: streaming, branching conversations, thinking, attachments, MCP tools. */
 
+/** Keep only valid OpenAI tool_calls; display traces ({name,args,result}) are not API data. */
+function normalizeOpenAIToolCalls(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const tc of raw) {
+    if (!tc || typeof tc !== 'object') continue;
+    const fn = tc.function && typeof tc.function === 'object' ? tc.function : null;
+    if (!fn) continue;
+    const name = typeof fn.name === 'string' ? fn.name.trim() : '';
+    const id = typeof tc.id === 'string' && tc.id.trim() ? tc.id : '';
+    if (!name || !id) continue;
+    let args = fn.arguments;
+    if (typeof args !== 'string') args = args != null ? JSON.stringify(args) : '{}';
+    out.push({ id, type: 'function', function: { name, arguments: args } });
+  }
+  return out;
+}
+
+/** Build an OpenAI-compatible message list from saved conversation messages. */
+function buildChatApiMessages(messages = [], systemPrompt = '') {
+  const out = [];
+  if (systemPrompt) out.push({ role: 'system', content: String(systemPrompt) });
+  const list = Array.isArray(messages) ? messages : [];
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (!m || typeof m !== 'object') continue;
+    if (m.role === 'user') {
+      const content = typeof m.content === 'string' ? m.content : String(m.content == null ? '' : m.content);
+      const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+      const images = attachments.filter(a => a && a.kind === 'image' && a.dataUrl);
+      if (images.length) {
+        const parts = [{ type: 'text', text: content }];
+        for (const a of images) parts.push({ type: 'image_url', image_url: { url: a.dataUrl } });
+        out.push({ role: 'user', content: parts });
+      } else {
+        let full = content;
+        for (const a of attachments.filter(a => a && a.kind === 'text')) {
+          const name = a.name || 'file';
+          full += `\n\n--- attached: ${name} ---\n${a.content != null ? a.content : ''}\n--- end of ${name} ---`;
+        }
+        out.push({ role: 'user', content: full });
+      }
+    } else if (m.role === 'assistant') {
+      const content = typeof m.content === 'string' ? m.content : (m.content == null ? null : String(m.content));
+      const toolCalls = normalizeOpenAIToolCalls(m.tool_calls);
+      if (!toolCalls.length) {
+        if (content) out.push({ role: 'assistant', content });
+        continue;
+      }
+      // Tool results only make sense directly after their matching assistant call.
+      const results = new Map();
+      let j = i + 1;
+      while (j < list.length && list[j] && list[j].role === 'tool') {
+        const tm = list[j];
+        const id = tm.tool_call_id || tm.toolCallId;
+        if (typeof id === 'string' && id.trim() && !results.has(id)) {
+          results.set(id, {
+            role: 'tool',
+            tool_call_id: id,
+            content: typeof tm.content === 'string' ? tm.content : String(tm.content == null ? '' : tm.content)
+          });
+        }
+        j++;
+      }
+      const matchedCalls = toolCalls.filter(tc => results.has(tc.id));
+      if (matchedCalls.length) {
+        out.push({ role: 'assistant', content: content || null, tool_calls: matchedCalls });
+        for (const tc of matchedCalls) out.push(results.get(tc.id));
+      } else if (content) {
+        out.push({ role: 'assistant', content });
+      }
+      i = j - 1;
+    }
+  }
+  return out;
+}
+
 /** Pure Agent Mode helpers (also exported for Node tests). */
 const AgentUI = (() => {
   const READ_WORDS = new Set(['read', 'list', 'search', 'find', 'get', 'stat', 'tree', 'grep', 'open', 'view', 'show', 'inspect', 'fetch', 'query', 'glob', 'ls', 'cat', 'head', 'tail']);
@@ -1865,41 +1942,7 @@ const ChatView = (() => {
   }
 
   function buildApiMessages(messages = state.convMessages) {
-    const out = [];
-    if (state.current && state.current.systemPrompt) {
-      out.push({ role: 'system', content: state.current.systemPrompt });
-    }
-    for (const m of messages) {
-      if (m.role === 'user') {
-        const content = m.content || '';
-        if (m.attachments && m.attachments.some(a => a.kind === 'image')) {
-          const parts = [{ type: 'text', text: content }];
-          for (const a of m.attachments.filter(a => a.kind === 'image')) {
-            parts.push({ type: 'image_url', image_url: { url: a.dataUrl } });
-          }
-          out.push({ role: 'user', content: parts });
-        } else {
-          let full = content;
-          for (const a of (m.attachments || []).filter(a => a.kind === 'text')) {
-            full += `\n\n--- attached: ${a.name} ---\n${a.content}\n--- end of ${a.name} ---`;
-          }
-          out.push({ role: 'user', content: full });
-        }
-      } else if (m.role === 'assistant') {
-        const msg = { role: 'assistant', content: m.content || null };
-        const calls = m.tool_calls || m.toolCalls;
-        if (Array.isArray(calls) && calls.length) msg.tool_calls = calls;
-        if (msg.content || msg.tool_calls) out.push(msg);
-      } else if (m.role === 'tool') {
-        out.push({
-          role: 'tool',
-          tool_call_id: m.tool_call_id || m.toolCallId || m.id || null,
-          name: m.name || null,
-          content: m.content || ''
-        });
-      }
-    }
-    return out;
+    return buildChatApiMessages(messages, state.current && state.current.systemPrompt);
   }
 
   async function generate(opts = {}) {
@@ -2339,5 +2382,5 @@ const ChatView = (() => {
 })();
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { ChatView, AgentUI, VoiceUI, StructuredOutput };
+  module.exports = { ChatView, AgentUI, VoiceUI, StructuredOutput, buildChatApiMessages };
 }
