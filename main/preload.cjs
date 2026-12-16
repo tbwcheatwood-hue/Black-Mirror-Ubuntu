@@ -156,7 +156,11 @@ contextBridge.exposeInMainWorld('blackMirror', {
     list: () => invoke('mcp:list'),
     refresh: () => invoke('mcp:refresh'),
     tools: () => invoke('mcp:tools'),
-    callTool: (name, args) => invoke('mcp:callTool', name, args),
+    status: () => invoke('mcp:status'),
+    connect: (url) => invoke('mcp:connect', url),
+    disconnect: () => invoke('mcp:disconnect'),
+    listTools: () => invoke('mcp:listTools'),
+    callTool: (name, args, opts) => invoke('mcp:callTool', name, args, opts),
     setServers: (servers) => invoke('mcp:setServers', servers),
     setApproval: (name, allowed) => invoke('mcp:setApproval', name, allowed)
   },

@@ -11,10 +11,13 @@ const fs = require('fs');
 
 const { defaultAppDataDir } = require('./core/util');
 const { Logger } = require('./core/log');
+const { Config } = require('./core/config');
 const { createBackend } = require('./core/backend');
 const { dispatch } = require('./core/rpc-dispatch');
 const { DaemonClient } = require('./daemon-client');
 const { CompatibilityLab } = require('./compatlab/lab');
+const { McpBridgeClient } = require('./mcp/client');
+const { translateTools } = require('./mcp/schema');
 
 // Prevent a second app instance (duplicate managed inference processes).
 const gotLock = app.requestSingleInstanceLock();
@@ -26,6 +29,7 @@ let win = null;
 let backend = null;
 let daemonClient = null;
 let daemonEventsStop = null;
+let bridgeMcp = null;
 let logger = null;
 let rendererReady = false;
 const pendingEvents = [];
@@ -220,7 +224,29 @@ function registerIpc() {
   rpcHandle('mcp:list', 'mcp:list');
   rpcHandle('mcp:refresh', 'mcp:refresh');
   rpcHandle('mcp:tools', 'mcp:tools');
-  handle('mcp:callTool', (name, args) => rpc('mcp:callTool', [name, args]));
+  handle('mcp:status', () => bridgeMcp.getStatus());
+  handle('mcp:connect', url => bridgeMcp.connect(url));
+  handle('mcp:disconnect', () => bridgeMcp.disconnect());
+  handle('mcp:listTools', async () => {
+    const tools = await bridgeMcp.listTools();
+    return { tools, openAITools: translateTools(tools), status: bridgeMcp.getStatus() };
+  });
+  handle('mcp:callTool', async (name, args, opts) => {
+    // Bridge tools use their own names; legacy configured servers keep the
+    // existing `server__tool` namespace and are still served by McpManager.
+    if (bridgeMcp.hasTool(name)) return bridgeMcp.callTool(name, args, opts || {});
+    try {
+      return await rpc('mcp:callTool', [name, args]);
+    } catch (legacyError) {
+      try {
+        await bridgeMcp.connect();
+        return await bridgeMcp.callTool(name, args, opts || {});
+      } catch (bridgeError) {
+        if (/unknown mcp tool/i.test(String(legacyError.message || ''))) throw bridgeError;
+        throw legacyError;
+      }
+    }
+  });
   handle('mcp:setServers', servers => rpc('mcp:setServers', [servers]));
   handle('mcp:setApproval', (name, allowed) => rpc('mcp:setApproval', [name, allowed]));
 
@@ -297,6 +323,15 @@ function registerAppLifecycle() {
       logger.info('app', `Black Mirror starting; data dir ${dd}`);
     }
 
+    // The bridge is an external service. This client only connects to it; it
+    // never spawns or stops the tim-mcp-bridge process.
+    const bridgeConfig = backend ? backend.config : new Config(dd);
+    bridgeMcp = new McpBridgeClient({
+      config: bridgeConfig,
+      logger,
+      onEvent: event => send('mcp-event', event)
+    });
+
     registerIpc();
     createWindow();
 
@@ -323,6 +358,9 @@ function registerAppLifecycle() {
     event.preventDefault();
     try {
       if (daemonEventsStop) { try { daemonEventsStop(); } catch (_) { /* ignore */ } daemonEventsStop = null; }
+      if (bridgeMcp) {
+        try { await bridgeMcp.disconnect(); } catch (_) { /* bridge is external; ignore close errors */ }
+      }
       if (daemonClient) {
         logger.info('app', 'shutdown: detaching from daemon (daemon left running)');
         daemonClient.close();
