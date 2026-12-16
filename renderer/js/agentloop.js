@@ -139,7 +139,7 @@ const BMAgentLoop = (() => {
    * @param {Function} opts.requestFn async (messages, tools) => {content, reasoning, toolCalls, usage, tps, stopped}
    * @param {Function} opts.callTool async (name, args) => result
    * @param {Function} [opts.approve] async ({id,name,args,toolCall}) => 'once'|'always'|'deny'|boolean
-   * @param {number} [opts.maxSteps=12]
+   * @param {number} [opts.maxSteps=15]
    * @param {AbortSignal} [opts.signal]
    * @param {boolean} [opts.autoApprove=false]
    * @param {Function} [opts.onRound]
@@ -153,7 +153,7 @@ const BMAgentLoop = (() => {
       requestFn,
       callTool,
       approve,
-      maxSteps = 12,
+      maxSteps = 15,
       signal,
       autoApprove = false,
       onRound,
@@ -161,7 +161,7 @@ const BMAgentLoop = (() => {
       onToolResult
     } = opts;
     if (typeof requestFn !== 'function') throw new Error('runAgentLoop requires requestFn');
-    const cap = Math.max(1, Number.isFinite(Number(maxSteps)) ? Math.trunc(Number(maxSteps)) : 12);
+    const cap = Math.max(1, Number.isFinite(Number(maxSteps)) ? Math.trunc(Number(maxSteps)) : 15);
     const working = messages.map(m => ({ ...(m || {}) }));
     const contentParts = [];
     const reasoningParts = [];
