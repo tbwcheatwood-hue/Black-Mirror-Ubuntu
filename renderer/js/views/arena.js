@@ -305,7 +305,8 @@ const ArenaView = (() => {
       id,
       label: ArenaUI.serverLabel(server),
       baseUrl: server.baseUrl,
-      model: ArenaUI.modelLabel(server),
+      model: server.model || ArenaUI.modelLabel(server),
+      apiKey: server.params && server.params.apiKey ? server.params.apiKey : undefined,
       messages: [{ role: 'user', content: prompt }],
       params: { ...(server.params || {}) },
       thinking: (server.params && server.params.thinkingMode) || 'auto',
@@ -380,10 +381,7 @@ const ArenaView = (() => {
         [makeTarget('a', serverA, prompt), makeTarget('b', serverB, prompt)],
         {
           onUpdate: (id, metrics) => setPaneMetrics(id, metrics),
-          onDone: (id, entry) => finishPane(id, entry),
-          onError: (id, err) => {
-            if (!state.content[id]) renderPaneContent(id, '✕ ' + (err && err.message ? err.message : String(err)), false);
-          }
+          onDone: (id, entry) => finishPane(id, entry)
         }
       );
       state.coordinator = coordinator;

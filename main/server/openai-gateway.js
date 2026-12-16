@@ -70,6 +70,11 @@ function joinUpstream(baseUrl, endpointPath) {
   return base + p;
 }
 
+function authHeaders(apiKey) {
+  const key = String(apiKey == null ? '' : apiKey).trim();
+  return key ? { authorization: `Bearer ${key}` } : {};
+}
+
 function withTimeout(promise, ms, makeError) {
   if (!Number.isFinite(ms) || ms <= 0) return promise;
   let timer = null;
@@ -675,10 +680,11 @@ class OpenAIGateway {
       'server_error', 'gateway_timeout');
   }
 
-  async _fetchUpstreamModels(baseUrl) {
+  async _fetchUpstreamModels(baseUrl, apiKey = null) {
     if (!baseUrl) return [];
+    const headers = authHeaders(apiKey);
     try {
-      const res = await this.fetchImpl(joinUpstream(baseUrl, '/v1/models'), { signal: AbortSignal.timeout(4000) });
+      const res = await this.fetchImpl(joinUpstream(baseUrl, '/v1/models'), { headers, signal: AbortSignal.timeout(4000) });
       if (res && res.ok) {
         const j = await res.json();
         const arr = (j && (j.data || j.models)) || (Array.isArray(j) ? j : []);
@@ -686,7 +692,7 @@ class OpenAIGateway {
       }
     } catch (_) { /* try Ollama native endpoint */ }
     try {
-      const res = await this.fetchImpl(joinUpstream(baseUrl, '/api/tags'), { signal: AbortSignal.timeout(4000) });
+      const res = await this.fetchImpl(joinUpstream(baseUrl, '/api/tags'), { headers, signal: AbortSignal.timeout(4000) });
       if (res && res.ok) {
         const j = await res.json();
         return ((j && j.models) || []).map(m => m.name || m.model || m.id).filter(Boolean);
@@ -706,7 +712,7 @@ class OpenAIGateway {
         }
       }
     } catch (_) { /* fall back to HTTP */ }
-    return this._fetchUpstreamModels(s.baseUrl);
+    return this._fetchUpstreamModels(s.baseUrl, s.params && s.params.apiKey);
   }
 
   async _matchEngineManaged(requested) {
@@ -730,7 +736,7 @@ class OpenAIGateway {
           }
         }
       } catch (_) { /* probe via HTTP next */ }
-      if (!ids.length) ids = await this._fetchUpstreamModels(s.baseUrl);
+      if (!ids.length) ids = await this._fetchUpstreamModels(s.baseUrl, s.params && s.params.apiKey);
       if (ids.some(id => normText(id) === normText(requested))) return s;
     }
     return fallback.length === 1 ? fallback[0] : null;
@@ -1005,6 +1011,7 @@ class OpenAIGateway {
       const upstreamBody = { ...(body || {}), model: target.upstreamModel || (body && body.model) || 'default' };
       const headers = { 'content-type': 'application/json' };
       if (req.headers && req.headers.accept) headers.accept = req.headers.accept;
+      if (isServer) Object.assign(headers, authHeaders(server.params && server.params.apiKey));
       let upstream;
       try {
         upstream = await this.fetchImpl(url, {

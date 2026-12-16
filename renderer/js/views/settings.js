@@ -409,6 +409,18 @@ const SettingsView = (() => {
       sttLanguage.value = saved.sttLanguage;
       pttHotkey.value = saved.pttHotkey;
     };
+    // Keep the settings form in sync when chat toggles Auto-Speak.
+    if (box._voiceSettingsListener) window.removeEventListener('bm:voice-settings', box._voiceSettingsListener);
+    box._voiceSettingsListener = (e) => {
+      if (!e || !e.detail) return;
+      try {
+        const next = normalizeVoiceSettings(e.detail);
+        state.config = state.config || {};
+        state.config.voice = next;
+        syncInputs(next);
+      } catch (_) { /* ignore invalid event detail */ }
+    };
+    window.addEventListener('bm:voice-settings', box._voiceSettingsListener);
 
     const saveBtn = BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save voice settings', onclick: async () => {
       try {

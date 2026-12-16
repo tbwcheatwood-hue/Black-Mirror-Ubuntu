@@ -763,7 +763,7 @@ const ChatView = (() => {
       wrap.appendChild(renderThinking(parsed.reasoning, m));
     }
     if (m.role === 'assistant' && !live) {
-      const schema = structuredSchemaForValidation();
+      const schema = structuredSchemaForMessage(m);
       if (schema) {
         const badge = structuredValidationElement(parsed.content, schema);
         if (badge) wrap.appendChild(badge);
@@ -967,15 +967,12 @@ const ChatView = (() => {
   }
 
   /* ---------- structured output drawer ---------- */
-  function structuredSchemaForValidation() {
-    const s = state.structured;
-    if (!s || !s.enabled || s.mode !== 'json_schema') return null;
-    const text = String(s.schemaText || '').trim();
-    if (!text) return null;
-    try {
-      const schema = JSON.parse(text);
-      return schema && typeof schema === 'object' && !Array.isArray(schema) ? schema : null;
-    } catch (_) { return null; }
+  /** Validate only messages generated with a JSON Schema, not the whole history. */
+  function structuredSchemaForMessage(m) {
+    const meta = m && m.structured;
+    if (!meta || meta.mode !== 'json_schema' || !meta.schema) return null;
+    const schema = meta.schema;
+    return typeof schema === 'object' && !Array.isArray(schema) ? schema : null;
   }
 
   function structuredValidationElement(text, schema) {
@@ -1211,6 +1208,7 @@ const ChatView = (() => {
           if (window.Bridge && typeof window.Bridge.setConfig === 'function') {
             await window.Bridge.setConfig('voice.autoSpeak', state.voice.settings.autoSpeak);
           }
+          try { window.dispatchEvent(new CustomEvent('bm:voice-settings', { detail: state.voice.settings })); } catch (_) { /* optional sync */ }
         } catch (e) { toast('Could not save Auto-Speak setting: ' + e.message, 'warn'); }
         toast(state.voice.settings.autoSpeak ? 'Auto-Speak on' : 'Auto-Speak off', 'ok');
       });
@@ -1263,7 +1261,16 @@ const ChatView = (() => {
   function onVoiceKeyUp(e) {
     const v = state.voice;
     if (!v.holdActive) return;
-    if (!VoiceUI.matchesHotkey(e, v.settings.pttHotkey)) return;
+    const parsed = VoiceUI.parseHotkey(v.settings.pttHotkey);
+    if (!parsed) return;
+    const key = String(e.key || '').toLowerCase();
+    const keyMatch = key === parsed.key
+      || (parsed.key === 'space' && (key === ' ' || String(e.code || '').toLowerCase() === 'space'))
+      || (parsed.key === 'escape' && key === 'esc');
+    const modReleased = (parsed.ctrl && !e.ctrlKey) || (parsed.shift && !e.shiftKey)
+      || (parsed.alt && !e.altKey) || (parsed.meta && !e.metaKey);
+    // Releasing the hotkey key or any held modifier ends push-to-talk.
+    if (!keyMatch && !modReleased) return;
     e.preventDefault();
     v.holdActive = false;
     stopRecording();
@@ -1905,6 +1912,9 @@ const ChatView = (() => {
       structuredOpts = req.opts;
     }
     const structuredSchema = structuredOpts && structuredOpts.jsonSchema ? structuredOpts.jsonSchema : null;
+    const structuredMeta = structuredSchema
+      ? { mode: 'json_schema', name: structuredOpts.jsonSchemaName || null, schema: structuredSchema }
+      : (structuredOpts && structuredOpts.grammar ? { mode: 'grammar' } : null);
     const baseMessages = Array.isArray(opts.baseMessages) ? opts.baseMessages : state.convMessages;
     const modelLabel = serverModelLabel(server);
     const messages = buildApiMessages(baseMessages);
@@ -2025,6 +2035,7 @@ const ChatView = (() => {
       return StreamClient.chat({
         baseUrl: server.baseUrl,
         model: modelLabel || 'default',
+        apiKey: server.params && server.params.apiKey ? server.params.apiKey : undefined,
         messages: roundMessages,
         params,
         thinking: thinkingMode,
@@ -2104,6 +2115,7 @@ const ChatView = (() => {
         engineId: server.engineId || null,
         stopped: result.stopped,
         thinkingMs,
+        structured: structuredMeta,
         toolCalls: result.toolCalls && result.toolCalls.length ? result.toolCalls : null
       }, opts.variantOf ? { variantOf: opts.variantOf } : {});
       if (opts.variantOf) {
@@ -2135,6 +2147,7 @@ const ChatView = (() => {
             engineId: server.engineId || null,
             stopped: true,
             thinkingMs: firstReasoningAt ? Math.max(0, Date.now() - firstReasoningAt) : null,
+            structured: structuredMeta,
             usage: state.lastPromptTokens != null
               ? { prompt_tokens: state.lastPromptTokens, completion_tokens: null }
               : null

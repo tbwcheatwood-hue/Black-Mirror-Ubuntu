@@ -444,7 +444,12 @@ class RpcCluster {
     try {
       if (typeof this._connect !== 'function') throw new Error('TCP connect function is unavailable');
       const result = await this._connect(target.host, target.port, timeoutMs);
-      ok = result === undefined ? false : (typeof result === 'object' ? !!result.ok : !!result);
+      if (result && typeof result === 'object') {
+        ok = !!result.ok;
+        if (!ok && result.error) error = String(result.error);
+      } else {
+        ok = !!result;
+      }
     } catch (e) {
       ok = false;
       error = e && e.message ? e.message : String(e);

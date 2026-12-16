@@ -321,7 +321,7 @@ describe('Server controller', () => {
       req.on('end', () => {
         let parsed = null;
         try { parsed = body ? JSON.parse(body) : null; } catch (_) { parsed = body; }
-        requests.push({ method: req.method, url: req.url, body: parsed });
+        requests.push({ method: req.method, url: req.url, body: parsed, auth: req.headers.authorization || null });
         if (req.method === 'GET' && req.url === '/slots') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify([{ id: 0, state: 1, n_ctx: 4096, is_processing: false }]));
@@ -346,11 +346,12 @@ describe('Server controller', () => {
     const port = server.address().port;
     ctl.processes.set('srv-slots', {
       id: 'srv-slots', engineId: 'llamacpp-cpu', model: '/m/slots.gguf', family: 'llama.cpp',
-      port, bind: '127.0.0.1', params: { slotSavePath: path.join(dir, 'slot-cache') },
+      port, bind: '127.0.0.1', params: { slotSavePath: path.join(dir, 'slot-cache'), apiKey: 'slot-secret' },
       status: 'running', mode: 'managed', logs: [], logFile: path.join(dir, 'slots.log'), displayName: 'slots'
     });
     try {
       const slots = await ctl.listSlots('srv-slots');
+      assert.equal(requests[0].auth, 'Bearer slot-secret', 'slot requests send the server API key');
       assert.deepEqual(slots, [{ id: 0, state: 1, n_ctx: 4096, is_processing: false }]);
       const saved = await ctl.saveSlot('srv-slots', 0, 'agent-prompt.bin');
       assert.equal(saved.action, 'save');
@@ -358,7 +359,7 @@ describe('Server controller', () => {
       const restored = await ctl.restoreSlot('srv-slots', '0', 'agent-prompt.bin');
       assert.equal(restored.action, 'restore');
       assert.equal(restored.filename, 'agent-prompt.bin');
-      assert.deepEqual(requests.slice(1), [
+      assert.deepEqual(requests.slice(1).map(({ auth: _auth, ...rest }) => rest), [
         { method: 'POST', url: '/slots/0?action=save', body: { filename: 'agent-prompt.bin' } },
         { method: 'POST', url: '/slots/0?action=restore', body: { filename: 'agent-prompt.bin' } }
       ]);
@@ -390,6 +391,24 @@ describe('Server controller', () => {
       const slotDir = path.join(dir, 'slot-cache');
       assert.equal(started.params.slotSavePath, slotDir);
       assert.ok(fs.statSync(slotDir).isDirectory(), 'default slot-cache directory was created');
+    } finally {
+      if (started) await ctl.stop(started.id).catch(() => {});
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('slot saving disabled ignores a custom slot path consistently', async () => {
+    const { dir, ctl } = makeController('slot-disabled');
+    const port = await freePort();
+    const custom = path.join(dir, 'custom-slots');
+    let started = null;
+    try {
+      started = await ctl.start({
+        engineId: 'llamacpp-cpu', modelPath: '/m/slots-off.gguf', port, bind: '127.0.0.1',
+        params: { slotSaveEnabled: false, slotSavePath: custom }
+      });
+      assert.equal(started.params.slotSavePath, undefined);
+      assert.equal(fs.existsSync(custom), false, 'disabled slot saving must not create a cache directory');
     } finally {
       if (started) await ctl.stop(started.id).catch(() => {});
       fs.rmSync(dir, { recursive: true, force: true });

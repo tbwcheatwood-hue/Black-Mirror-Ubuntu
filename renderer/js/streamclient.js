@@ -86,7 +86,7 @@ class StreamClient {
 
     const res = await fetchImpl(`${opts.baseUrl}/v1/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders(opts.apiKey) },
       body: JSON.stringify(body),
       signal: opts.signal
     });
@@ -245,13 +245,18 @@ class StreamClient {
     }
     const res = await fetchImpl(`${opts.baseUrl}/v1/chat/completions`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders(opts.apiKey) },
       body: JSON.stringify(body),
       signal: opts.signal
     });
     if (!res.ok) throw new Error(`Request failed: HTTP ${res.status}`);
     return res.json();
   }
+}
+
+function authHeaders(apiKey) {
+  const key = String(apiKey == null ? '' : apiKey).trim();
+  return key ? { Authorization: `Bearer ${key}` } : {};
 }
 
 function buildSampling(p) {
@@ -420,14 +425,17 @@ function createArenaCoordinator(targets = [], opts = {}) {
       controllers.set(id, controller);
       const startedAt = now();
       let firstTokenAt = null;
-      let chunkCount = 0;
+      let liveChars = 0;
       const baseMetrics = () => {
         const elapsedMs = Math.max(0, now() - startedAt);
         const genMs = firstTokenAt != null ? Math.max(1, now() - firstTokenAt) : null;
+        // Live rate is an estimate from streamed text (~4 chars per token);
+        // final metrics use measured usage from the server.
+        const approxTokens = liveChars > 0 ? Math.max(1, Math.round(liveChars / 4)) : 0;
         return {
           ttftMs: firstTokenAt != null ? firstTokenAt - startedAt : null,
           tps: null,
-          liveTps: genMs != null && chunkCount > 0 ? chunkCount / (genMs / 1000) : null,
+          liveTps: genMs != null && approxTokens > 0 ? approxTokens / (genMs / 1000) : null,
           totalTokens: null,
           promptTokens: null,
           completionTokens: null,
@@ -436,8 +444,8 @@ function createArenaCoordinator(targets = [], opts = {}) {
           stopped: controller.signal.aborted
         };
       };
-      const noteChunk = () => {
-        chunkCount++;
+      const noteChunk = (text) => {
+        liveChars += String(text == null ? '' : text).length;
         if (firstTokenAt == null) firstTokenAt = now();
       };
       const emitUpdate = () => {
@@ -455,12 +463,12 @@ function createArenaCoordinator(targets = [], opts = {}) {
             id,
             signal: controller.signal,
             onDelta: d => {
-              noteChunk();
+              noteChunk(d);
               emitUpdate();
               if (userOnDelta) userOnDelta(d);
             },
             onReasoning: d => {
-              noteChunk();
+              noteChunk(d);
               emitUpdate();
               if (userOnReasoning) userOnReasoning(d);
             }
@@ -492,7 +500,8 @@ function createArenaCoordinator(targets = [], opts = {}) {
           };
           entries.set(id, entry);
           if (opts.onError && !aborted) opts.onError(id, e, entry);
-          else if (opts.onDone) opts.onDone(id, entry);
+          // Always signal completion so UIs finalize failed/stopped panes.
+          if (opts.onDone) opts.onDone(id, entry);
           return entry;
         }
       })();

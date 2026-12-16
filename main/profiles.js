@@ -16,6 +16,12 @@
  *    an existing profile or user-selected values.
  */
 
+const {
+  normalizeLoraAdapters,
+  clampLoraScale: normalizeLoraScale,
+  normalizeDraftMax: clampDraftMax
+} = require('./engines/adapters');
+
 const AGENT_TOOL_DIRECTIVE = "You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code. Never claim you cannot create files, run code, or build applications—inspect the workspace, write files, execute build/test commands, read errors, and iterate until the task passes.";
 
 const GOALS = [
@@ -46,9 +52,8 @@ const LORA_SCALE_MAX = 2;
 
 function normalizeDraftMax(value, fallback = DRAFT_MAX_DEFAULT) {
   if (value === undefined || value === null || value === '') return fallback;
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(DRAFT_MAX_MAX, Math.max(DRAFT_MAX_MIN, Math.round(n)));
+  const clamped = clampDraftMax(value);
+  return clamped == null ? fallback : clamped;
 }
 
 /** Normalize draft-model pairing fields stored in a launch profile. */
@@ -59,32 +64,6 @@ function normalizeDraftParams(params = {}) {
   if (rawId && p.draftMax !== undefined && p.draftMax !== null && p.draftMax !== '') {
     const n = Number(p.draftMax);
     if (Number.isFinite(n)) out.draftMax = normalizeDraftMax(n);
-  }
-  return out;
-}
-
-function normalizeLoraScale(value, fallback = 1) {
-  if (value === undefined || value === null || value === '') return fallback;
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(LORA_SCALE_MAX, Math.max(LORA_SCALE_MIN, Math.round(n * 1000) / 1000));
-}
-
-/** Normalize LoRA attachments stored in a launch profile. */
-function normalizeLoraAdapters(adapters) {
-  if (!Array.isArray(adapters)) return [];
-  const out = [];
-  for (const entry of adapters) {
-    let rawPath = null;
-    let rawScale = 1;
-    if (typeof entry === 'string') rawPath = entry;
-    else if (entry && typeof entry === 'object') {
-      rawPath = entry.path || entry.filePath || entry.file || entry.adapter || null;
-      rawScale = entry.scale;
-    }
-    const p = rawPath == null ? '' : String(rawPath).trim();
-    if (!p) continue;
-    out.push({ path: p, scale: normalizeLoraScale(rawScale) });
   }
   return out;
 }
@@ -344,7 +323,7 @@ const BLOCKED_ASSESSMENT_STATUSES = ['unsupported', 'insufficient-information', 
 const OPTIONAL_PARAM_KEYS = [
   'threadsBatch', 'cpuMoeLayers', 'cpuMoe', 'moeCacheMib', 'moeCacheCpuShare',
   'thinkingMode', 'toolCalling', 'gpuDevices', 'mmprojPath', 'extraArgs',
-  'draftModelId', 'draftMax', 'loras', 'slotSaveEnabled', 'slotSavePath'
+  'slotSaveEnabled', 'slotSavePath'
 ];
 
 function toFiniteNumber(value, fallback) {
@@ -382,8 +361,9 @@ function copyOptionalParams(target, source) {
   if (draft.draftModelId) {
     target.draftModelId = draft.draftModelId;
     if (draft.draftMax != null) target.draftMax = draft.draftMax;
+    else delete target.draftMax;
   } else {
-    if ('draftModelId' in target) target.draftModelId = null;
+    delete target.draftModelId;
     delete target.draftMax;
   }
   if (Array.isArray(source.loras)) target.loras = normalizeLoraAdapters(source.loras);

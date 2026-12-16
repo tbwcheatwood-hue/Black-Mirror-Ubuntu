@@ -94,7 +94,7 @@ class MockBridge {
       const total = 44e9, free = 21.4e9;
       const ctx = contextLength || 8192;
       const kvCacheType = opts.kvCacheType || 'f16';
-      const kvMul = { f16: 1, bf16: 1, q8_0: 8.5 / 16, q4_0: 4.5 / 16 }[kvCacheType] ?? 1;
+      const kvMul = { f16: 1, bf16: 1, f8_e4m3: 0.5, q8_0: 8.5 / 16, q4_0: 4.5 / 16 }[kvCacheType] ?? 1;
       const kvPerToken = (m.nLayers || 32) * 512;
       const kvBytesF16 = Math.round(kvPerToken * ctx);
       const kv = Math.round(kvBytesF16 * kvMul);
@@ -169,10 +169,15 @@ class MockBridge {
       { id: 'topK', label: 'Top K', type: 'int', min: 0, max: 200, default: 40 },
       { id: 'repeatPenalty', label: 'Repeat penalty', type: 'float', min: 1, max: 2, step: 0.01, default: 1.1 },
       { id: 'maxTokens', label: 'Max output tokens', type: 'int', min: 16, max: 131072, default: 2048 },
-      { id: 'kvCacheType', label: 'KV cache type', type: 'enum', options: ['f16', 'q8_0', 'q4_0'], default: 'f16' },
+      { id: 'kvCacheType', label: 'KV cache type', type: 'enum', options: ['f16', 'f8_e4m3', 'q8_0', 'q4_0'], default: 'f16' },
       { id: 'useMmap', label: 'Memory-map model file', type: 'bool', default: true },
       { id: 'flashAttention', label: 'Flash attention', type: 'bool', default: false },
-      { id: 'thinkingMode', label: 'Thinking mode', type: 'bool', default: false }
+      { id: 'thinkingMode', label: 'Thinking mode', type: 'enum', options: ['auto', 'on', 'off'], default: 'auto' },
+      { id: 'toolCalling', label: 'Tool calling (--jinja)', type: 'bool', default: true },
+      { id: 'cpuMoeLayers', label: 'CPU expert offload (MoE layers, 0=off)', type: 'int', min: 0, max: 999, default: 0 },
+      { id: 'cpuMoe', label: 'Keep all MoE experts on CPU (-cmoe)', type: 'bool', default: false },
+      { id: 'moeCacheMib', label: 'MoE GPU expert cache (MiB, 0=off)', type: 'int', min: 0, max: 1048576, step: 64, default: 0 },
+      { id: 'moeCacheCpuShare', label: 'MoE cache miss CPU share (0-1)', type: 'float', min: 0, max: 1, step: 0.05, default: 0 }
     ])
   };
 

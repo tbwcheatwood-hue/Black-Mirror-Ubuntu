@@ -248,6 +248,7 @@ describe('Arena stream metrics and coordination', () => {
 
   test('one pane failure does not cancel the other pane', async () => {
     const errors = [];
+    const done = [];
     const chatFn = async (opts) => {
       if (opts.id === 'a') throw new Error('pane A exploded');
       opts.onDelta('ok');
@@ -255,7 +256,11 @@ describe('Arena stream metrics and coordination', () => {
     };
     const coordinator = createArenaCoordinator(
       [{ id: 'a' }, { id: 'b' }],
-      { chatFn, onError: (id, err) => errors.push({ id, message: err.message }) }
+      {
+        chatFn,
+        onError: (id, err) => errors.push({ id, message: err.message }),
+        onDone: (id, entry) => done.push({ id, ok: entry.ok, error: entry.error })
+      }
     );
     const results = await coordinator.start();
     const byId = Object.fromEntries(results.map(r => [r.id, r]));
@@ -264,6 +269,10 @@ describe('Arena stream metrics and coordination', () => {
     assert.equal(byId.b.ok, true);
     assert.equal(byId.b.result.content, 'pane B survived');
     assert.deepEqual(errors, [{ id: 'a', message: 'pane A exploded' }]);
+    assert.deepEqual(done.sort((x, y) => x.id.localeCompare(y.id)), [
+      { id: 'a', ok: false, error: 'pane A exploded' },
+      { id: 'b', ok: true, error: null }
+    ], 'failed panes still emit onDone so the UI finalizes');
   });
 
   test('ArenaUI formats labels and metrics', () => {
@@ -272,6 +281,31 @@ describe('Arena stream metrics and coordination', () => {
     assert.match(ArenaUI.serverLabel({ displayName: 'Qwen3', model: 'qwen3-Q8_0.gguf', engineId: 'llamacpp-vulkan', port: 8082 }), /Qwen3.*Q8_0.*llamacpp-vulkan.*8082/);
     assert.match(ArenaUI.formatMetrics({ ttftMs: 123.4, tps: 19.25, totalTokens: 40 }), /TTFT 123 ms.*19\.3 tok\/s.*40 tok/);
     assert.match(ArenaUI.formatMetrics({ ttftMs: null, liveTps: 4.5, totalTokens: null }), /TTFT —.*~4\.5 tok\/s.*— tok/);
+  });
+});
+
+describe('StreamClient API-key auth header', () => {
+  test('chat and complete send Bearer Authorization only when apiKey is set', async () => {
+    const seen = [];
+    const chat = await StreamClient.chat({
+      baseUrl: 'http://127.0.0.1:9', model: 'm', messages: [], apiKey: 'secret-key',
+      fetchImpl: async (url, init) => {
+        seen.push(init.headers);
+        return sseResponse([sseLine({ choices: [{ delta: { content: 'ok' } }] }), 'data: [DONE]\n\n']);
+      }
+    });
+    assert.equal(chat.content, 'ok');
+    assert.equal(seen[0].Authorization, 'Bearer secret-key');
+    await StreamClient.complete({
+      baseUrl: 'http://127.0.0.1:9', model: 'm', messages: [], apiKey: 'secret-key',
+      fetchImpl: async (url, init) => { seen.push(init.headers); return { ok: true, json: async () => ({}) }; }
+    });
+    assert.equal(seen[1].Authorization, 'Bearer secret-key');
+    await StreamClient.complete({
+      baseUrl: 'http://127.0.0.1:9', model: 'm', messages: [],
+      fetchImpl: async (url, init) => { seen.push(init.headers); return { ok: true, json: async () => ({}) }; }
+    });
+    assert.equal('Authorization' in seen[2], false);
   });
 });
 

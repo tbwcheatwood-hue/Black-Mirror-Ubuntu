@@ -20,20 +20,24 @@ function voiceConfig(c) {
 function voiceCallOptions(c, opts = {}) {
   const cfg = voiceConfig(c);
   const o = opts && typeof opts === 'object' ? opts : {};
+  const pick = (...values) => values.find(v => v !== undefined && v !== null);
+  const ttsVoice = pick(o.voice, o.ttsVoice, cfg.ttsVoice);
+  const ttsSpeed = pick(o.speed, o.ttsSpeed, cfg.ttsSpeed);
+  const sttLanguage = pick(o.language, o.sttLanguage, cfg.sttLanguage);
   return {
     ...cfg,
     ...o,
-    ttsUrl: o.ttsUrl || cfg.ttsUrl,
-    ttsModel: o.ttsModel || cfg.ttsModel,
-    sttModel: o.sttModel || cfg.sttModel,
-    model: o.model,
-    ttsVoice: o.voice !== undefined ? o.voice : cfg.ttsVoice,
-    voice: o.voice !== undefined ? o.voice : cfg.ttsVoice,
-    ttsSpeed: o.speed !== undefined ? o.speed : cfg.ttsSpeed,
-    speed: o.speed !== undefined ? o.speed : cfg.ttsSpeed,
-    sttUrl: o.sttUrl || cfg.sttUrl,
-    sttLanguage: o.language !== undefined ? o.language : cfg.sttLanguage,
-    language: o.language !== undefined ? o.language : cfg.sttLanguage,
+    ttsUrl: pick(o.ttsUrl, cfg.ttsUrl),
+    ttsModel: pick(o.ttsModel, cfg.ttsModel),
+    sttModel: pick(o.sttModel, cfg.sttModel),
+    model: pick(o.model),
+    ttsVoice,
+    voice: ttsVoice,
+    ttsSpeed,
+    speed: ttsSpeed,
+    sttUrl: pick(o.sttUrl, cfg.sttUrl),
+    sttLanguage,
+    language: sttLanguage,
     fetchImpl: c.voiceFetchImpl || undefined
   };
 }
@@ -63,9 +67,10 @@ async function dispatch(c, method, args = []) {
       if (!model || model.invalid) throw new Error('Model not indexed or invalid');
       const opts = args[3] || {};
       const kvCacheType = opts.kvCacheType || (c.config && c.config.get('params.kvCacheType', 'f16')) || 'f16';
+      const clusterEnabled = !c.config || typeof c.config.get !== 'function' || c.config.get('cluster.enabled', true) !== false;
       const rpcVramBytes = opts.rpcVramBytes !== undefined
         ? Math.max(0, Number(opts.rpcVramBytes) || 0)
-        : (c.rpcCluster ? c.rpcCluster.totalEnabledVramBytes() : 0);
+        : (clusterEnabled && c.rpcCluster ? c.rpcCluster.totalEnabledVramBytes() : 0);
       const kvUnified = !!opts.kvUnified;
       const est = c.library.estimate(args[0], { contextLength: args[1], kvCacheType, parallelSlots: args[2], kvUnified, rpcVramBytes });
       const { assess } = require('../models/estimate');
@@ -124,15 +129,22 @@ async function dispatch(c, method, args = []) {
       };
       if (startOpts.params && typeof startOpts.params === 'object') {
         const params = { ...startOpts.params };
-        const hasSelection = params.rpcWorkers !== undefined || params.rpcWorkerIds !== undefined;
+        const clusterEnabled = !c.config || typeof c.config.get !== 'function' || c.config.get('cluster.enabled', true) !== false;
+        const hasSelection = params.rpcWorkers !== undefined || params.rpcEndpoints !== undefined || params.rpcWorkerIds !== undefined;
         if (hasSelection) {
-          const selection = params.rpcWorkers !== undefined ? params.rpcWorkers : params.rpcWorkerIds;
-          const endpoints = c.rpcCluster
-            ? c.rpcCluster.resolveEndpoints(selection)
-            : parseRpcWorkerList(selection);
+          const selection = params.rpcWorkers !== undefined
+            ? params.rpcWorkers
+            : (params.rpcEndpoints !== undefined ? params.rpcEndpoints : params.rpcWorkerIds);
+          const endpoints = clusterEnabled
+            ? (c.rpcCluster ? c.rpcCluster.resolveEndpoints(selection) : parseRpcWorkerList(selection))
+            : [];
           if (endpoints.length) params.rpcWorkers = endpoints;
           else delete params.rpcWorkers;
         }
+        // Only the resolved endpoint list may reach llama-server; raw ids or
+        // strings could otherwise re-select a disabled worker in the adapter.
+        delete params.rpcWorkerIds;
+        delete params.rpcEndpoints;
         startOpts.params = params;
       }
       const p = await c.controller.start(startOpts);

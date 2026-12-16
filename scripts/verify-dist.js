@@ -3,7 +3,7 @@
  * Distribution verifier — run after `npm run build:win`.
  * Checks the packaged Windows distribution honestly:
  *   1. the executable exists and is a PE32+ x86-64 image,
- *   2. app.asar contains the expected v1.2.2 markers,
+ *   2. app.asar contains the required app markers (including cluster, voice and arena),
  *   3. the packaged package.json reports the current version,
  *   4. required runtime assets (icon, vendor bundles) are present.
  * Exit code 1 with a plain-language list when anything is off.
@@ -44,10 +44,18 @@ if (!fs.existsSync(asar)) {
     const asarBin = path.join(ROOT, 'node_modules', '@electron', 'asar', 'bin', 'asar.js');
     const list = execFileSync(process.execPath, [asarBin, 'list', asar], { encoding: 'utf8', timeout: 60000 });
     const entries = list.split('\n');
-    for (const marker of ['/main/main.js', '/main/preload.cjs', '/main/mcp/client.js', '/main/engines/capabilities.js', '/main/compatlab/lab.js', '/main/profiles.js', '/main/diagnostics.js', '/renderer/js/app.js', '/renderer/vendor/marked.min.js', '/renderer/vendor/highlight.min.js', '/assets/icon.png']) {
+    const markers = [
+      '/main/main.js', '/main/preload.cjs', '/main/mcp/client.js',
+      '/main/engines/capabilities.js', '/main/compatlab/lab.js', '/main/profiles.js',
+      '/main/diagnostics.js', '/main/cluster/rpc.js', '/main/voice/audio.js',
+      '/renderer/js/app.js', '/renderer/js/views/arena.js',
+      '/renderer/vendor/marked.min.js', '/renderer/vendor/highlight.min.js',
+      '/assets/icon.png'
+    ];
+    for (const marker of markers) {
       const norm = marker.replace(/\\/g, '/');
       if (entries.some(e => e.trim().replace(/\\/g, '/') === norm || e.trim().replace(/\\/g, '/') === norm.slice(1))) ok.push(`asar contains ${marker}`);
-      else problems.push(`asar missing v1.2.2 asset: ${marker}`);
+      else problems.push(`asar missing required asset: ${marker}`);
     }
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'asarpkg-'));
     try {

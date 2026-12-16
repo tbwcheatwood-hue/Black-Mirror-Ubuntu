@@ -100,7 +100,7 @@ class Conversations {
     for (const k of [
       'thinkingMs', 'toolCalls', 'toolTrace', 'editedAt', 'error',
       // OpenAI-style tool-calling messages (assistant tool_calls + role:"tool" results).
-      'tool_calls', 'tool_call_id', 'name', 'function_call'
+      'tool_calls', 'tool_call_id', 'name', 'function_call', 'structured'
     ]) {
       if (m && m[k] !== undefined) node[k] = m[k];
     }
@@ -537,6 +537,7 @@ class Conversations {
     if (msg && msg.tool_call_id != null) m.tool_call_id = msg.tool_call_id;
     if (msg && msg.name != null) m.name = msg.name;
     if (msg && msg.function_call) m.function_call = msg.function_call;
+    if (msg && msg.structured) m.structured = msg.structured;
     if (msg && msg.editedAt != null) m.editedAt = msg.editedAt;
 
     if (parentId) {

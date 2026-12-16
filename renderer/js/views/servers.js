@@ -468,8 +468,7 @@ const ServersView = (() => {
         const bridge = window.Bridge.servers;
         const fn = bridge && bridge[action === 'save' ? 'saveSlot' : 'restoreSlot'];
         if (typeof fn !== 'function') throw new Error('Slot management is not available in this bridge');
-        if (action === 'save') await fn.call(bridge, s.id, slotId, filename);
-        else await fn.call(bridge, s.id, slotId, filename);
+        await fn.call(bridge, s.id, slotId, filename);
         toast(action === 'save' ? `Saved slot ${slotId} → ${filename}` : `Restored slot ${slotId} ← ${filename}`, 'ok');
       } catch (e) {
         toast(e.message, 'err');

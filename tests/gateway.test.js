@@ -49,7 +49,7 @@ async function startBackend(name, opts = {}) {
     req.on('end', () => {
       let body = null;
       try { body = raw ? JSON.parse(raw) : null; } catch (_) { /* keep raw */ }
-      requests.push({ method: req.method, url: req.url, body, raw });
+      requests.push({ method: req.method, url: req.url, body, raw, auth: req.headers.authorization || null });
       const sendJson = (status, obj) => {
         res.writeHead(status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(obj));
@@ -315,6 +315,33 @@ describe('Unified OpenAI gateway routing', () => {
       assert.equal(chat.status, 200);
       assert.equal(chat.json.choices[0].message.content, 'from ollama');
       assert.equal(backend.requests.at(-1).body.model, 'qwen3:8b');
+    } finally {
+      await gw.stop();
+      await backend.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Gateway upstream authentication', () => {
+  test('forwards a managed server API key as Bearer on upstream requests', async () => {
+    const dir = tmpDir('upstream-auth');
+    const backend = await startBackend('secured');
+    const server = serverRecord({
+      id: 'srv-secure', engineId: 'llamacpp-cpu', family: 'llama.cpp', model: '/models/secure.gguf',
+      displayName: 'Secure Model', baseUrl: backend.baseUrl, port: backend.port,
+      params: { apiKey: 'launch-key' }
+    });
+    const controller = { list: () => [server], listRemotes: () => [], start: async () => { throw new Error('unexpected'); }, stop: async id => ({ id, confirmed: true }) };
+    const cfg = makeConfig(dir, { autoLoad: false });
+    const gw = new OpenAIGateway({ controller, registry: defaultRegistry(), library: emptyLibrary(), config: cfg, logger: silentLogger });
+    try {
+      const { port } = await gw.start();
+      const chat = await req(port, 'POST', '/v1/chat/completions', {
+        body: { model: '/models/secure.gguf', messages: [{ role: 'user', content: 'hi' }] }
+      });
+      assert.equal(chat.status, 200);
+      assert.equal(backend.requests.at(-1).auth, 'Bearer launch-key');
     } finally {
       await gw.stop();
       await backend.close();

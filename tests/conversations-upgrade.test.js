@@ -11,6 +11,25 @@ function tmpdir(name) {
 }
 
 describe('Conversation tree, branching and migration', () => {
+  test('appendMessage preserves structured-output metadata for validation', () => {
+    const dir = tmpdir('structured-meta');
+    try {
+      const cs = new Conversations(dir, console);
+      const conv = cs.create({ title: 'Structured output' });
+      const schema = { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] };
+      const saved = cs.appendMessage(conv.id, {
+        role: 'assistant',
+        content: '{"ok":true}',
+        structured: { mode: 'json_schema', name: 'result', schema }
+      });
+      const loaded = cs.get(conv.id);
+      const msg = loaded.messages.find(m => m.id === saved.id);
+      assert.deepEqual(msg.structured, { mode: 'json_schema', name: 'result', schema });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('migrates a legacy flat conversation into a tree and indexes it', () => {
     const dir = tmpdir('legacy');
     const cdir = path.join(dir, 'conversations');

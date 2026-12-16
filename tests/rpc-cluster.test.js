@@ -176,6 +176,11 @@ describe('RPC worker registry', () => {
     assert.match(down.error, /TCP connection failed/);
     assert.equal(cluster.get(node.id).status, 'unreachable');
 
+    nextOk = { ok: false, error: 'worker refused this controller' };
+    const refused = await cluster.testNode(node.id);
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /worker refused this controller/);
+
     nextOk = 'throw';
     const failed = await cluster.testNode(node.id);
     assert.equal(failed.ok, false);
@@ -246,8 +251,37 @@ describe('RPC launch flags and cluster dispatch', () => {
       params: { rpcWorkerIds: [node.id] }
     }]);
     assert.equal(captured.params.rpcWorkers, undefined, 'disabled workers are not passed');
+    assert.equal(captured.params.rpcWorkerIds, undefined, 'raw ids are removed after resolution');
+
+    captured = null;
+    await dispatch(core, 'servers:start', [{
+      engineId: 'llamacpp-cpu', modelPath: '/m/x.gguf', port: 8081, bind: '127.0.0.1',
+      params: { rpcWorkerIds: [disabled.endpoint] }
+    }]);
+    assert.equal(captured.params.rpcWorkers, undefined, 'disabled endpoint strings never reach --rpc');
+    assert.equal(captured.params.rpcWorkerIds, undefined);
+
+    captured = null;
+    await dispatch(core, 'servers:start', [{
+      engineId: 'llamacpp-cpu', modelPath: '/m/x.gguf', port: 8081, bind: '127.0.0.1',
+      params: { rpcEndpoints: [disabled.endpoint] }
+    }]);
+    assert.equal(captured.params.rpcWorkers, undefined, 'raw rpcEndpoints also honor enabled state');
+    assert.equal(captured.params.rpcEndpoints, undefined);
 
     cluster.setEnabled(node.id, true);
+    captured = null;
+    const disabledCore = {
+      ...core,
+      config: { get: (k, d) => (k === 'cluster.enabled' ? false : d) }
+    };
+    await dispatch(disabledCore, 'servers:start', [{
+      engineId: 'llamacpp-cpu', modelPath: '/m/x.gguf', port: 8081, bind: '127.0.0.1',
+      params: { rpcWorkerIds: [node.id] }
+    }]);
+    assert.equal(captured.params.rpcWorkers, undefined, 'cluster.enabled=false disables the pool');
+
+    captured = null;
     captured = null;
     await dispatch(core, 'servers:start', [{
       engineId: 'llamacpp-cpu', modelPath: '/m/x.gguf', port: 8081, bind: '127.0.0.1',

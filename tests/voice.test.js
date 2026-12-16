@@ -413,6 +413,12 @@ describe('Voice IPC validation and dispatch', () => {
     assert.equal(speechBody.voice, 'alice');
     assert.equal(speechBody.speed, 2);
 
+    await dispatch(core, 'voice:speak', ['Config-shaped options.', { ttsVoice: 'bob', ttsSpeed: 1.5, ttsModel: 'tts-alt' }]);
+    const cfgBody = JSON.parse(requests.filter(r => r.url.endsWith('/audio/speech')).at(-1).init.body);
+    assert.equal(cfgBody.model, 'tts-alt');
+    assert.equal(cfgBody.voice, 'bob');
+    assert.equal(cfgBody.speed, 1.5);
+
     const transcribed = await dispatch(core, 'voice:transcribe', [Buffer.from('audio').toString('base64'), { mime: 'audio/wav' }]);
     assert.equal(transcribed.text, 'transcribed locally');
     const sttReq = requests.find(r => r.url.endsWith('/audio/transcriptions'));

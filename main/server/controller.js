@@ -27,6 +27,11 @@ const { detectOOM } = require('./logparse');
 const MAX_LOG_LINES = 800; // in-memory ring per process
 const MAX_LOG_LINE_CHARS = 4000; // bound a single runaway log line
 
+function authHeaders(apiKey) {
+  const key = String(apiKey == null ? '' : apiKey).trim();
+  return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
 // PIDs spawned by this process. Exit/signal hooks kill any child still alive
 // on an abrupt app exit so a crash cannot leave orphaned inference servers.
 const liveChildren = new Map();
@@ -70,8 +75,10 @@ function normalizeSlotId(slotId) {
 function resolveSlotSaveDir(dataDir, params) {
   const p = params || {};
   const raw = p.slotSavePath !== undefined && p.slotSavePath !== null ? String(p.slotSavePath).trim() : '';
-  const enabled = p.slotSaveEnabled === true;
-  if (!enabled && !raw) return null;
+  // Match the adapter: explicit slotSaveEnabled wins; a legacy profile with a
+  // custom path and no enabled flag is treated as enabled.
+  const enabled = p.slotSaveEnabled === true || (p.slotSaveEnabled === undefined && raw.length > 0);
+  if (!enabled) return null;
   if (/[\u0000\r\n]/.test(raw) || raw.length > 4096) {
     throw new EngineError('Slot cache path contains invalid characters or is too long', 'bad-slot-path');
   }
@@ -245,9 +252,12 @@ class ServerController {
   }
 
   /** HTTP liveness: true when the endpoint still answers. */
-  async _httpResponding(url, timeoutMs = 1500) {
+  async _httpResponding(url, timeoutMs = 1500, apiKey = null) {
     try {
-      const res = await this.fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+      const res = await this.fetchImpl(url, {
+        headers: authHeaders(apiKey),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
       return true; // any HTTP answer means something still serves
     } catch (_) { return false; }
   }
@@ -516,7 +526,7 @@ class ServerController {
           try { fs.mkdirSync(slotDir, { recursive: true }); }
           catch (e) { throw new EngineError(`Could not create slot cache directory: ${e.message}`, 'slot-dir'); }
           params.slotSavePath = slotDir;
-        } else if (params.slotSavePath !== undefined && !String(params.slotSavePath).trim()) {
+        } else {
           delete params.slotSavePath;
         }
       }
@@ -690,7 +700,10 @@ class ServerController {
           'startup-failed');
       }
       try {
-        const res = await this.fetchImpl(p.readyUrl, { signal: AbortSignal.timeout(2000) });
+        const res = await this.fetchImpl(p.readyUrl, {
+          headers: authHeaders(p.params && p.params.apiKey),
+          signal: AbortSignal.timeout(2000)
+        });
         if (res.ok) {
           p.status = 'running';
           this._emit('server-ready', { id: p.id, pid: p.pid, port: p.port });
@@ -784,7 +797,7 @@ class ServerController {
 
     await sleep(150); // allow OS socket teardown
     result.portReleased = !(await this._portResponding(p.port, p.bind === '0.0.0.0' ? '127.0.0.1' : (p.bind || '127.0.0.1')));
-    if (p.readyUrl) result.httpDown = !(await this._httpResponding(p.readyUrl));
+    if (p.readyUrl) result.httpDown = !(await this._httpResponding(p.readyUrl, 1500, p.params && p.params.apiKey));
     else result.httpDown = result.portReleased;
 
     result.confirmed = result.exitObserved && !result.pidAliveAfter && result.portReleased;
@@ -922,9 +935,13 @@ class ServerController {
     const action = opts.action || 'request';
     let res;
     try {
-      const init = { method: opts.method || 'GET', signal: AbortSignal.timeout(opts.timeoutMs || 15000) };
+      const init = {
+        method: opts.method || 'GET',
+        headers: authHeaders(p.params && p.params.apiKey),
+        signal: AbortSignal.timeout(opts.timeoutMs || 15000)
+      };
       if (opts.body !== undefined) {
-        init.headers = { 'Content-Type': 'application/json' };
+        init.headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(opts.body);
       }
       res = await this.fetchImpl(url, init);
