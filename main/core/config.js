@@ -56,7 +56,7 @@ const DEFAULTS = {
     bridgeRefreshToken: null, // lets the client renew an expired access token
     bridgeClientId: null,   // OAuth client that owns the refresh token
     bridgeClientSecret: null,
-    maxAgentSteps: 12       // safety cap for the agent tool loop
+    maxAgentSteps: 15       // safety cap for the agent tool loop
   },
   daemon: {
     host: '127.0.0.1',      // loopback only by default

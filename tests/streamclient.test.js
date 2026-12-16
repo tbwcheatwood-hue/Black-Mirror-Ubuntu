@@ -154,6 +154,7 @@ describe('Agent tool-call streaming and loop', () => {
       if (round === 1) {
         return {
           content: '',
+          finishReason: 'tool_calls',
           toolCalls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"/tmp/x"}' } }]
         };
       }
@@ -196,6 +197,28 @@ describe('Agent tool-call streaming and loop', () => {
     assert.equal(result.toolLoopExceeded, true);
     assert.equal(result.toolCalls.length, 2);
     assert.equal(result.maxSteps, 2);
+  });
+
+  test('default max-step cap is 15 when maxSteps is omitted', async () => {
+    let requests = 0;
+    const result = await BMAgentLoop.runAgentLoop({
+      messages: [{ role: 'user', content: 'go' }],
+      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }],
+      requestFn: async () => {
+        requests++;
+        return {
+          content: '',
+          finishReason: 'tool_calls',
+          toolCalls: [{ id: 'call_' + requests, type: 'function', function: { name: 'read_file', arguments: '{}' } }]
+        };
+      },
+      callTool: async () => 'ok',
+      approve: async () => 'once'
+    });
+    assert.equal(requests, 15);
+    assert.equal(result.maxSteps, 15);
+    assert.equal(result.toolLoopExceeded, true);
+    assert.equal(result.toolCalls.length, 15);
   });
 
   test('denied calls are reported to the model and never executed', async () => {

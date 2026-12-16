@@ -2,7 +2,7 @@
 /* Settings view + shared UI helpers (toast, modal). */
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790/mcp';
-const DEFAULT_MAX_AGENT_STEPS = 12;
+const DEFAULT_MAX_AGENT_STEPS = 15;
 
 function normalizeBridgeSettings(input = {}) {
   const rawUrl = String(input.bridgeUrl == null ? '' : input.bridgeUrl).trim() || DEFAULT_BRIDGE_URL;
@@ -475,7 +475,7 @@ const SettingsView = (() => {
       ]),
       BMUtil.el('div', { class: 'settings-row' }, [
         BMUtil.el('span', { text: 'Max agent steps' }), maxStepsInput,
-        BMUtil.el('span', { class: 'hint', text: 'Safety cap for tool-call rounds (default 12).' })
+        BMUtil.el('span', { class: 'hint', text: 'Safety cap for tool-call rounds (default 15).' })
       ]),
       BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px' }, [oauthBridgeBtn, saveBridgeBtn, testBridgeBtn]),
       bridgeResult

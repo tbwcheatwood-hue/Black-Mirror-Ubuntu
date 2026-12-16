@@ -13,6 +13,29 @@
  */
 const { findExecutable, findInstalledBinary } = require('../core/util');
 
+/** Speculative-decoding flags can truncate tool-call JSON, so Agent Mode drops them. */
+function isSpeculativeFlag(token) {
+  const t = String(token || '');
+  return t === '-md' || t.startsWith('-md=') || /^--(?:spec|draft)(?:[-_]|$)/i.test(t);
+}
+
+/** Remove speculative-decoding flags and their values from an argv list. */
+function stripSpeculativeFlags(args) {
+  const list = Array.isArray(args) ? args.map(String) : [];
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const token = list[i];
+    if (!isSpeculativeFlag(token)) {
+      out.push(token);
+      continue;
+    }
+    if (token.includes('=')) continue;
+    const next = list[i + 1];
+    if (next !== undefined && !String(next).startsWith('-')) i++;
+  }
+  return out;
+}
+
 /** Split a CLI flag string, honouring simple single/double quotes. */
 function splitArgs(text) {
   const out = [];
@@ -160,15 +183,16 @@ class LlamaCppAdapter {
     const p = params || {};
     const num = (v, dflt) => (typeof v === 'number' && !isNaN(v) ? v : dflt);
     const args = ['-m', modelPath, '--host', network.bind, '--port', String(network.port)];
-    // Default flags registered with a custom binary apply before explicit
-    // profile flags, so a user's launch/profile parameters can override them.
-    if (this.installed && this.installed.customDefaultFlags) {
-      args.push(...splitArgs(this.installed.customDefaultFlags));
-    }
     // Tool calling needs llama.cpp's Jinja chat-template path so the model
     // receives tool definitions and emits OpenAI-format tool_calls. Enabled
     // by default; an explicit toolCalling:false keeps the legacy template.
     const toolCalling = p.toolCalling !== false;
+    // Default flags registered with a custom binary apply before explicit
+    // profile flags, so a user's launch/profile parameters can override them.
+    if (this.installed && this.installed.customDefaultFlags) {
+      const defaults = splitArgs(this.installed.customDefaultFlags);
+      args.push(...(toolCalling ? stripSpeculativeFlags(defaults) : defaults));
+    }
     const jinja = toolCalling ? this._flag('jinja', '--jinja') : null;
     if (jinja) args.push(...jinja);
 
@@ -241,7 +265,8 @@ class LlamaCppAdapter {
       if (mm) args.push(...mm);
     }
     if (p.extraArgs) {
-      for (const a of String(p.extraArgs).split(/\s+/).filter(Boolean)) args.push(a);
+      const extra = String(p.extraArgs).split(/\s+/).filter(Boolean);
+      for (const a of (toolCalling ? stripSpeculativeFlags(extra) : extra)) args.push(a);
     }
     return args;
   }

@@ -16,12 +16,12 @@
  *    an existing profile or user-selected values.
  */
 
-const AGENT_TOOL_DIRECTIVE = "You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code—use the tools to inspect, write, run, and verify your work.";
+const AGENT_TOOL_DIRECTIVE = "You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code. Never claim you cannot create files, run code, or build applications—inspect the workspace, write files, execute build/test commands, read errors, and iterate until the task passes.";
 
 const GOALS = [
   'cpu-performance', 'cpu-memory-efficient', 'igpu-experimental',
   'discrete-gpu',
-  'large-context', 'moe', 'low-memory', 'max-throughput', 'custom'
+  'large-context', 'agentic-coding', 'moe', 'low-memory', 'max-throughput', 'custom'
 ];
 
 const LABELS = {
@@ -30,6 +30,7 @@ const LABELS = {
   'igpu-experimental': 'Integrated GPU (experimental)',
   'discrete-gpu': 'Discrete GPU (advisory)',
   'large-context': 'Large Context',
+  'agentic-coding': 'Agentic Coding',
   'moe': 'Mixture-of-Experts',
   'low-memory': 'Low Memory',
   'max-throughput': 'Maximum Throughput',
@@ -142,6 +143,8 @@ function recommendProfile(goal, ctx = {}) {
       notes.push('Long context multiplies KV memory — check the pre-load assessment before launching.');
       break;
     }
+    case 'agentic-coding':
+      return agenticCodingPreset(ctx);
     case 'moe': {
       if (!isMoE) notes.push('This model is not a mixture-of-experts model — the profile still applies, but expert-offload settings are irrelevant for it.');
       base.contextLength = Math.min(8192, ctxTrain);
@@ -188,6 +191,56 @@ function recommendProfile(goal, ctx = {}) {
 /** All goals with recommendations for a context (for the UI list). */
 function recommendAll(ctx) {
   return GOALS.filter(g => g !== 'custom').map(g => recommendProfile(g, ctx));
+}
+
+/**
+ * Agentic Coding preset: a safe default launch profile for tool-using local
+ * models. Context is at least 16384 tokens (capped at 32768 or training
+ * length when higher), temperature is low for reliable tool JSON, and
+ * tool calling / --jinja is enabled. Advisory until the user applies it.
+ */
+function agenticCodingPreset(ctx = {}) {
+  const { model, hardware, capabilities } = ctx;
+  const notes = [];
+  const assumptions = [];
+  const caps = capabilities || null;
+  const supports = (id) => (!caps || !caps.helpFlags ? null : !!caps.helpFlags[id]);
+  const train = model && Number.isFinite(Number(model.ctxTrain)) && Number(model.ctxTrain) > 0
+    ? Math.floor(Number(model.ctxTrain)) : 16384;
+  const contextLength = Math.max(16384, Math.min(train, 32768));
+  const logicalCores = ctx.logicalCores || (hardware && hardware.logicalCores) || 4;
+  const threads = Math.max(2, Math.min(logicalCores - 2, 8));
+  const params = {
+    contextLength,
+    temperature: 0.15,
+    toolCalling: true,
+    threads,
+    threadsBatch: threads,
+    batchSize: 512,
+    parallelSlots: 1,
+    kvCacheType: 'f16',
+    useMmap: true
+  };
+  if (supports('flashAttention')) params.flashAttention = true;
+  notes.push(`Context ${contextLength.toLocaleString()} tokens for agentic coding tasks; temperature 0.15; tool calling enabled with --jinja.`);
+  notes.push('Speculative-decoding flags are suppressed while tool calling is enabled so streamed tool-call JSON is not truncated.');
+  if (train < 16384) {
+    notes.push(`Model training context is ${train.toLocaleString()} tokens, below 16384; this preset still requests ${contextLength.toLocaleString()} tokens for coding tasks.`);
+  }
+  if (supports('jinja') === false) {
+    notes.push('The probed engine reports no --jinja support; use a Jinja-capable llama.cpp build for tool calling.');
+  }
+  assumptions.push('Assumes the selected model has enough memory for 16k+ context; check the pre-load assessment before launching.');
+  assumptions.push('Temperature 0.15 is a safe coding default; raise it if the task needs more varied output.');
+  return {
+    id: 'agentic-coding',
+    label: LABELS['agentic-coding'],
+    description: notes.join(' '),
+    params,
+    notes,
+    assumptions,
+    requiresExplicitApply: true
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -445,6 +498,7 @@ module.exports = {
   LABELS,
   AGENT_TOOL_DIRECTIVE,
   buildAgentSystemPrompt,
+  agenticCodingPreset,
   recommendProfile,
   recommendAll,
   pickBestBenchmarkRun,

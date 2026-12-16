@@ -9,7 +9,7 @@ const { LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, PARAM_SCHEMA, EngineErr
 const { EngineInstaller } = require('../main/engines/installer');
 const { fakeExecutable } = require('./helpers/fakebin');
 const capabilities = require('../main/engines/capabilities');
-const { recommendProfile, buildAgentSystemPrompt, AGENT_TOOL_DIRECTIVE } = require('../main/profiles');
+const { recommendProfile, agenticCodingPreset, buildAgentSystemPrompt, AGENT_TOOL_DIRECTIVE } = require('../main/profiles');
 
 function tmpdir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bm-eng-' + name + '-'));
@@ -191,6 +191,69 @@ describe('Tool-calling flags and Agent Mode prompt', () => {
     assert.equal(off.toolCalling, false);
     assert.equal(capabilities.summarize({ family: 'llama.cpp' }, { probed: false }).toolCalling, null);
     assert.equal(capabilities.summarize({ family: 'ollama' }, null).toolCalling, true);
+  });
+
+  test('Agent Mode strips speculative-decoding flags from custom defaults and extra args', () => {
+    const a = new LlamaCppAdapter(d, {
+      customDefaultFlags: '--spec-default --draft-model /tmp/draft.gguf --draft-max 8 --keep-default'
+    }, caps(true));
+    const args = a.buildServerArgs('/m/x.gguf', {
+      contextLength: 4096,
+      toolCalling: true,
+      extraArgs: '--draft-min 1 --draft-p-min=0.7 --spec-type ngram -md /tmp/draft2.gguf --unrelated value'
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(args.includes('--jinja'), 'tool calling keeps --jinja');
+    assert.ok(!args.some(x => /^--(?:spec|draft)/i.test(x) || x === '-md' || x.startsWith('-md=')), 'no speculative flags remain');
+    assert.ok(!args.includes('/tmp/draft.gguf'), 'draft model path is removed with its flag');
+    assert.ok(!args.includes('/tmp/draft2.gguf'), '-md value is removed with its flag');
+    assert.ok(!args.includes('ngram'), 'spec-type value is removed with its flag');
+    assert.ok(args.includes('--keep-default'), 'unrelated custom default is preserved');
+    assert.ok(args.includes('--unrelated') && args.includes('value'), 'unrelated extra args are preserved');
+  });
+
+  test('speculative flags stay only when toolCalling is explicitly false', () => {
+    const a = new LlamaCppAdapter(d, {
+      customDefaultFlags: '--spec-default --draft-model /tmp/draft.gguf --keep-default'
+    }, caps(true));
+    const args = a.buildServerArgs('/m/x.gguf', {
+      contextLength: 4096,
+      toolCalling: false,
+      extraArgs: '--draft-max 8 --unrelated'
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!args.includes('--jinja'));
+    assert.ok(args.includes('--spec-default'));
+    assert.ok(args.includes('--draft-model') && args.includes('/tmp/draft.gguf'));
+    assert.ok(args.includes('--draft-max') && args.includes('8'));
+    assert.ok(args.includes('--keep-default'));
+    assert.ok(args.includes('--unrelated'));
+  });
+
+  test('Agentic Coding preset enforces context, temperature and tool calling and serializes to llama-server flags', () => {
+    const preset = agenticCodingPreset({
+      model: { ctxTrain: 40960 },
+      capabilities: { helpFlags: { jinja: true } },
+      logicalCores: 8
+    });
+    assert.equal(preset.id, 'agentic-coding');
+    assert.equal(preset.label, 'Agentic Coding');
+    assert.equal(preset.requiresExplicitApply, true);
+    assert.ok(preset.params.contextLength >= 16384);
+    assert.equal(preset.params.temperature, 0.15);
+    assert.equal(preset.params.toolCalling, true);
+    const a = new LlamaCppAdapter(d, {}, caps(true));
+    const args = a.buildServerArgs('/m/x.gguf', preset.params, { port: 1, bind: '127.0.0.1' });
+    const ctxIdx = args.indexOf('--ctx-size');
+    assert.ok(args.includes('--jinja'));
+    assert.ok(ctxIdx >= 0 && Number(args[ctxIdx + 1]) >= 16384);
+  });
+
+  test('Agentic Coding preset still requests 16k+ for a short-training model and explains the tradeoff', () => {
+    const preset = agenticCodingPreset({ model: { ctxTrain: 8192 } });
+    assert.equal(preset.params.contextLength, 16384);
+    assert.ok(preset.notes.some(n => /below 16384/i.test(n)));
+    const viaGoal = recommendProfile('agentic-coding', { model: { ctxTrain: 40960 } });
+    assert.equal(viaGoal.id, 'agentic-coding');
+    assert.ok(viaGoal.params.contextLength >= 16384);
   });
 
   test('Agent Mode prompt injects the tool list and the non-refusal directive', () => {

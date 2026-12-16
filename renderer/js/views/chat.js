@@ -82,13 +82,44 @@ const AgentUI = (() => {
     }).filter(Boolean);
     return [
       String(basePrompt || '').trim(),
-      "You are in Agent Mode. You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code—use the tools to inspect, write, run, and verify your work.",
+      "You are in Agent Mode. You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code. Never claim you cannot create files, run code, or build applications—inspect the workspace, write files, execute build/test commands, read errors, and iterate until the task passes.",
       list.length ? 'Available MCP tools:\n' + list.join('\n') : 'No MCP tools are currently connected. If a task needs one, say so plainly.',
       'Use tools when they help. Read before you write. After a tool runs, inspect its result and continue until the task is complete.'
     ].filter(Boolean).join('\n\n');
   }
 
-  return { toolKind, classifyTool, createApprovalState, decideApproval, completeApproval, toOpenAITools, buildAgentSystemPrompt };
+  function agentServerWarning(server, config) {
+    if (!server || (server.status && server.status !== 'running')) return null;
+    const params = (server.params && typeof server.params === 'object') ? server.params : {};
+    const family = String(server.family || server.engineId || server.engine || '').toLowerCase();
+    const isLlama = family.includes('llama');
+    const caps = server.capabilities || server.probedCapabilities || null;
+    const noJinja = params.toolCalling === false
+      || server.toolCalling === false
+      || (caps && (caps.toolCalling === false || caps.jinja === false || caps.chatTemplate === 'builtin'
+        || (caps.helpFlags && Object.prototype.hasOwnProperty.call(caps.helpFlags, 'jinja') && caps.helpFlags.jinja === false)));
+    const warnings = [];
+    if (isLlama && noJinja) {
+      warnings.push('Agent Mode needs --jinja (tool calling) enabled on the active llama.cpp server.');
+    }
+    const ctxRaw = params.contextLength != null ? params.contextLength
+      : (config && config.params && config.params.contextLength != null ? config.params.contextLength : null);
+    const ctx = Number(ctxRaw);
+    if (Number.isFinite(ctx) && ctx > 0 && ctx < 16384) {
+      warnings.push(`Agent Mode needs at least 16384 context tokens; active server uses ${ctx}.`);
+    }
+    return warnings.length ? warnings.join(' ') : null;
+  }
+
+  function agentSamplingParams(params = {}) {
+    const p = (params && typeof params === 'object') ? params : {};
+    const raw = p.temperature;
+    const num = raw === undefined || raw === null || raw === '' ? NaN : Number(raw);
+    const useDefault = raw === undefined || raw === null || raw === '' || !Number.isFinite(num) || num === 0.8;
+    return { ...p, temperature: useDefault ? 0.15 : num };
+  }
+
+  return { toolKind, classifyTool, createApprovalState, decideApproval, completeApproval, toOpenAITools, buildAgentSystemPrompt, agentServerWarning, agentSamplingParams };
 })();
 
 if (typeof window !== 'undefined') window.AgentUI = AgentUI;
@@ -693,6 +724,7 @@ const ChatView = (() => {
       state.mcp = { servers: [], tools: [], openAITools: [], approvals: {} };
     }
     updateBudget();
+    updateAgentUi();
   }
 
   function bridgeMcp() {
@@ -737,6 +769,20 @@ const ChatView = (() => {
           : 'tim-mcp-bridge: Disconnected';
       }
       status.title = state.mcpBridge.lastError || state.mcpBridge.url || '';
+    }
+    updateAgentWarning();
+  }
+
+  function updateAgentWarning() {
+    const el = $('agent-mode-warning');
+    if (!el) return;
+    const warning = state.agentMode ? AgentUI.agentServerWarning(activeServer(), state.config) : null;
+    if (warning) {
+      el.textContent = warning;
+      el.classList.remove('hidden');
+    } else {
+      el.textContent = '';
+      el.classList.add('hidden');
     }
   }
 
@@ -849,6 +895,7 @@ const ChatView = (() => {
       $('chat-model-select').innerHTML = '<option>—</option>';
     }
     updateBudget();
+    updateAgentWarning();
   }
 
   function populateModelSelect(server) {
@@ -962,7 +1009,7 @@ const ChatView = (() => {
       else messages.unshift({ role: 'system', content: prompt });
     }
 
-    const maxSteps = Math.max(1, Math.min(50, Number(state.config && state.config.mcp && state.config.mcp.maxAgentSteps) || 12));
+    const maxSteps = Math.max(1, Math.min(50, Number(state.config && state.config.mcp && state.config.mcp.maxAgentSteps) || 15));
     state.agentToolHost = liveTools;
     state.agentApprovalCards.clear();
 
@@ -1017,7 +1064,7 @@ const ChatView = (() => {
       reasoningBatcher.push(d);
     };
 
-    const params = (server.params || {});
+    const params = state.agentMode ? AgentUI.agentSamplingParams(server.params || {}) : (server.params || {});
     const thinkingMode = params.thinkingMode || 'auto';
     const requestFn = async (roundMessages, roundTools) => {
       if (window.PreviewMode && typeof window.Bridge.fakeChatStream === 'function') {
