@@ -24,8 +24,11 @@ function _procStartTime(pid) {
   const stat = _readProc(pid, 'stat');
   if (!stat) return null;
   const close = stat.lastIndexOf(')');
+  if (close < 0) return null;
   const fields = stat.slice(close + 2).split(' ');
-  return fields[20] || null; // field 22 overall → index 20 after comm
+  // /proc/<pid>/stat: field 3 (state) is index 0 after comm, so field 22
+  // (starttime, in clock ticks) is index 19. Index 20 is vsize and changes.
+  return fields[19] || null;
 }
 
 /** Snapshot a live process's identity. Returns null when it does not exist. */

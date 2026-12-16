@@ -17,13 +17,31 @@ function procPpid(pid) {
   const stat = readProcFile(pid, 'stat');
   if (!stat) return null;
   const close = stat.lastIndexOf(')');
+  if (close < 0) return null;
   const fields = stat.slice(close + 2).split(' ');
   const ppid = parseInt(fields[1], 10); // field 4 overall, index 1 after comm
   return Number.isInteger(ppid) ? ppid : null;
 }
 
 function isAlive(pid) {
-  try { process.kill(Number(pid), 0); return true; } catch (e) { return e.code === 'EPERM'; }
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+  // A zombie still answers kill(pid, 0) until reaped; treat it as dead so
+  // stop/recovery does not wait for a zombie that no longer runs.
+  const stat = readProcFile(n, 'stat');
+  if (stat) {
+    const close = stat.lastIndexOf(')');
+    if (close >= 0) {
+      const state = stat.slice(close + 2).split(' ')[0];
+      if (state === 'Z' || state === 'X' || state === 'x') return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -107,10 +125,16 @@ async function killOwnedTree(rootPid, opts = {}) {
   }
   const still = targets.filter(isAlive);
   if (still.length) {
+    // Collect any children forked between the first scan and SIGKILL.
+    try {
+      for (const child of collectDescendants(pid)) {
+        if (!targets.includes(child)) { targets.push(child); result.descendants.push(child); }
+      }
+    } catch (_) { /* process gone */ }
     if (opts.processGroup !== false) {
       try { process.kill(-pid, 'SIGKILL'); } catch (_) { /* ignore */ }
     }
-    for (const t of still) {
+    for (const t of targets.filter(isAlive)) {
       try { process.kill(t, 'SIGKILL'); } catch (_) { /* ignore */ }
     }
     const killDeadline = Date.now() + (opts.killWaitMs || 1500);

@@ -25,11 +25,37 @@ const proctree = require('./proctree');
 const { detectOOM } = require('./logparse');
 
 const MAX_LOG_LINES = 800; // in-memory ring per process
+const MAX_LOG_LINE_CHARS = 4000; // bound a single runaway log line
 
-// PIDs spawned by this process. The exit hook kills any child still alive on
-// an abrupt app exit so a crash cannot leave detached inference servers.
+// PIDs spawned by this process. Exit/signal hooks kill any child still alive
+// on an abrupt app exit so a crash cannot leave orphaned inference servers.
 const liveChildren = new Map();
 let exitCleanupInstalled = false;
+const CLEANUP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+function trimLogLine(line) {
+  const text = String(line == null ? '' : line);
+  if (text.length <= MAX_LOG_LINE_CHARS) return text;
+  return `${text.slice(0, MAX_LOG_LINE_CHARS)} … [${text.length - MAX_LOG_LINE_CHARS} chars truncated]`;
+}
+
+function installProcessCleanup() {
+  if (exitCleanupInstalled) return;
+  exitCleanupInstalled = true;
+  process.once('exit', cleanupLiveChildrenSync);
+  // Monitor fires before Node prints/terminates for an uncaught exception, so
+  // a crash still tears down managed engines without swallowing the error.
+  try { process.on('uncaughtExceptionMonitor', cleanupLiveChildrenSync); } catch (_) { /* older runtime */ }
+  for (const signal of CLEANUP_SIGNALS) {
+    const handler = () => {
+      cleanupLiveChildrenSync();
+      try { process.removeListener(signal, handler); } catch (_) { /* ignore */ }
+      // Re-raise so the process still exits with the normal signal status.
+      try { process.kill(process.pid, signal); } catch (_) { process.exit(1); }
+    };
+    try { process.once(signal, handler); } catch (_) { /* unsupported signal */ }
+  }
+}
 
 function cleanupLiveChildrenSync() {
   for (const rec of [...liveChildren.values()]) {
@@ -53,10 +79,7 @@ function trackLiveChild(pid, processGroup) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 1) return;
   liveChildren.set(n, { pid: n, processGroup: !!processGroup });
-  if (!exitCleanupInstalled) {
-    exitCleanupInstalled = true;
-    process.once('exit', cleanupLiveChildrenSync);
-  }
+  installProcessCleanup();
 }
 
 function untrackLiveChild(pid) {
@@ -327,16 +350,18 @@ class ServerController {
     if (!line) return;
     this._appendLog(p, stream, line);
     if (!p.oom) {
-      const oom = detectOOM(line);
-      if (oom) this._recordOom(p, oom, line);
+      const oomLine = trimLogLine(line);
+      const oom = detectOOM(oomLine);
+      if (oom) this._recordOom(p, oom, oomLine);
     }
   }
 
   _appendLog(p, stream, line) {
     if (!line) return;
-    const entry = `[${new Date().toISOString()}][${stream}] ${line}`;
+    const text = trimLogLine(line);
+    const entry = `[${new Date().toISOString()}][${stream}] ${text}`;
     p.logs.push(entry);
-    if (p.logs.length > MAX_LOG_LINES) p.logs.shift();
+    if (p.logs.length > MAX_LOG_LINES) p.logs.splice(0, p.logs.length - MAX_LOG_LINES);
     try { fs.appendFileSync(p.logFile, entry + '\n'); } catch (_) { /* ignore */ }
     this._emit('server-log', { id: p.id, line: entry });
   }
@@ -485,15 +510,16 @@ class ServerController {
         : {}),
       ...(opts.env || {})
     };
+    // POSIX: put the engine in its own process group so stop, signal cleanup
+    // and the exit hook can terminate the whole tree with one group signal.
+    // Windows uses taskkill /T for the tree, so no detached console is needed.
+    p.processGroup = !isWindows();
     const spawnOpts = {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: spawnEnv
+      env: spawnEnv,
+      detached: p.processGroup
     };
-    // Keep the child in the parent's process group/session. This prevents a
-    // terminal/session signal from leaving a detached orphan, and the tree
-    // kill collects descendants through /proc.
-    p.processGroup = false;
     try {
       proc = spawn(exe, args, spawnOpts);
     } catch (e) {
@@ -539,6 +565,7 @@ class ServerController {
       untrackLiveChild(p.pid);
       this._appendLog(p, 'sys', `spawn error: ${err.message}`);
       p.status = 'crashed';
+      this._saveOwnership();
     });
 
     // ---- readiness ----
@@ -649,13 +676,24 @@ class ServerController {
       this.logger.info('controller', `detached from ${p.engineId} model=${p.model} (engine-run server left running)`);
       return { id: p.id, pid: null, killed: false, detached: true, exitObserved: true, pidAliveAfter: false, portReleased: false, httpDown: false, confirmed: true };
     }
+    // Concurrent stops of the same server share one verified termination. A
+    // second caller must not signal the PID again (it may already be reused).
+    if (p._stopPromise) return p._stopPromise;
+    const stopPromise = this._stopManaged(p);
+    p._stopPromise = stopPromise;
+    const clear = () => { if (p._stopPromise === stopPromise) p._stopPromise = null; };
+    stopPromise.then(clear, clear);
+    return stopPromise;
+  }
 
+  async _stopManaged(p) {
     p.status = 'stopping';
     const pid = p.pid;
     const result = { id: p.id, pid, killed: false, exitObserved: false, pidAliveAfter: null, portReleased: null, httpDown: null, confirmed: false };
 
-    if (p.proc && p.proc.exitCode !== null) {
-      // already exited on its own
+    const procExited = !!(p.proc && (p.proc.exitCode !== null || p.proc.signalCode !== null));
+    if (procExited) {
+      // already exited on its own (normal exit or signal)
       result.exitObserved = true;
       result.killed = true;
     } else {
@@ -666,7 +704,7 @@ class ServerController {
           const t = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
           t.on('exit', c => { result.taskkillExit = c; resolve(); });
           t.on('error', resolve);
-          setTimeout(resolve, 10000);
+          setTimeout(resolve, 10000).unref?.();
         });
         result.killed = result.taskkillExit === 0;
       } else {
