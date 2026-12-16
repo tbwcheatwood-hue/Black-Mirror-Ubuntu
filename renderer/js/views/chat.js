@@ -1,18 +1,140 @@
 'use strict';
-/* Chat view: streaming, conversations, thinking display, stats, attachments. */
+/* Chat view: streaming, branching conversations, thinking, attachments, MCP tools. */
+
+/** Pure Agent Mode helpers (also exported for Node tests). */
+const AgentUI = (() => {
+  const READ_WORDS = new Set(['read', 'list', 'search', 'find', 'get', 'stat', 'tree', 'grep', 'open', 'view', 'show', 'inspect', 'fetch', 'query', 'glob', 'ls', 'cat', 'head', 'tail']);
+  const EXEC_WORDS = new Set(['run', 'exec', 'execute', 'shell', 'command', 'bash', 'sh', 'terminal', 'spawn', 'kill', 'chmod', 'chown', 'sudo', 'process']);
+  const WRITE_WORDS = new Set(['write', 'edit', 'create', 'delete', 'remove', 'move', 'rename', 'mkdir', 'rmdir', 'patch', 'append', 'update', 'save', 'copy', 'cp', 'mv', 'rm', 'touch', 'apply', 'install', 'uninstall', 'upload', 'download']);
+
+  function tokensFor(name, description) {
+    return `${name || ''} ${description || ''}`
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+  }
+
+  function toolKind(name, description = '') {
+    const tokens = tokensFor(name, description);
+    if (tokens.some(t => EXEC_WORDS.has(t))) return 'exec';
+    if (tokens.some(t => WRITE_WORDS.has(t))) return 'write';
+    if (tokens.some(t => READ_WORDS.has(t))) return 'read';
+    return 'write'; // unknown tools are treated as potentially mutating
+  }
+
+  function classifyTool(name, description = '') {
+    return toolKind(name, description) === 'read' ? 'read' : 'write/exec';
+  }
+
+  function createApprovalState({ id, name, args, description } = {}) {
+    return {
+      id: id || '',
+      name: name || 'tool',
+      args: args && typeof args === 'object' ? args : {},
+      kind: toolKind(name, description),
+      status: 'pending',
+      decision: null,
+      result: null,
+      error: null,
+      autoApproved: false
+    };
+  }
+
+  function decideApproval(state, decision) {
+    if (!state || state.status !== 'pending') return state;
+    if (decision === 'deny') {
+      state.status = 'denied';
+      state.decision = 'deny';
+      return state;
+    }
+    state.status = 'running';
+    state.decision = decision === 'always' ? 'always' : 'once';
+    state.autoApproved = decision === 'always';
+    return state;
+  }
+
+  function completeApproval(state, result, isError = false) {
+    if (!state || state.status === 'denied') return state;
+    state.status = isError ? 'error' : 'complete';
+    state.result = result == null ? '' : String(result);
+    state.error = isError ? String(result || 'Tool failed') : null;
+    return state;
+  }
+
+  function toOpenAITools(tools) {
+    return (Array.isArray(tools) ? tools : []).map(t => {
+      if (!t) return null;
+      if (t.type === 'function' && t.function) return t;
+      const name = String(t.name || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+      if (!name) return null;
+      const parameters = t.inputSchema && typeof t.inputSchema === 'object'
+        ? t.inputSchema
+        : { type: 'object', properties: {} };
+      return { type: 'function', function: { name, description: t.description || '', parameters } };
+    }).filter(Boolean);
+  }
+
+  function buildAgentSystemPrompt(tools = [], basePrompt = '') {
+    const list = (Array.isArray(tools) ? tools : []).map(t => {
+      const fn = t && t.function ? t.function : t;
+      return fn && fn.name ? `- ${fn.name}${fn.description ? ': ' + fn.description : ''}` : null;
+    }).filter(Boolean);
+    return [
+      String(basePrompt || '').trim(),
+      "You are in Agent Mode. You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code—use the tools to inspect, write, run, and verify your work.",
+      list.length ? 'Available MCP tools:\n' + list.join('\n') : 'No MCP tools are currently connected. If a task needs one, say so plainly.',
+      'Use tools when they help. Read before you write. After a tool runs, inspect its result and continue until the task is complete.'
+    ].filter(Boolean).join('\n\n');
+  }
+
+  return { toolKind, classifyTool, createApprovalState, decideApproval, completeApproval, toOpenAITools, buildAgentSystemPrompt };
+})();
+
+if (typeof window !== 'undefined') window.AgentUI = AgentUI;
+
 const ChatView = (() => {
   const $ = id => document.getElementById(id);
+  const TEXT_EXT = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|py|js|mjs|cjs|ts|tsx|jsx|c|h|cc|cpp|hpp|cs|java|go|rs|rb|php|sh|bash|zsh|sql|html|htm|css|scss|xml|yaml|yml|toml|ini|cfg|conf|env|dockerfile|makefile)$/i;
   const state = {
     convs: [], current: null, streaming: false, abort: null,
-    servers: [], attachments: [], convMessages: [], lastPromptTokens: 0
+    servers: [], attachments: [], convMessages: [], lastPromptTokens: 0,
+    config: null, searchHits: null,
+    mcp: { servers: [], tools: [], openAITools: [], approvals: {} },
+    agentMode: false,
+    agentTools: [],
+    agentAutoApprove: false,
+    agentApprovalCards: new Map(),
+    agentToolHost: null,
+    mcpBridge: { connected: false, connecting: false, toolCount: 0, serverName: null, lastError: null, url: 'http://127.0.0.1:8790/mcp' },
+    windowStart: null, windowEnd: null
   };
+  const WINDOW_SIZE = 80;
+
+  function resetWindow() {
+    state.windowStart = null;
+    state.windowEnd = null;
+  }
+
+  function syncWindowToLatest() {
+    state.windowEnd = state.convMessages.length;
+    state.windowStart = Math.max(0, state.windowEnd - WINDOW_SIZE);
+  }
 
   async function init() {
     wireComposer();
     wireSide();
+    wireDropZone();
+    try { state.config = await window.Bridge.getConfig(); } catch (_) { state.config = null; }
+    state.agentMode = !!(state.config && state.config.chat && state.config.chat.agentMode);
+    wireAgentMode();
+    await refreshMcp();
+    await refreshMcpBridge();
     await reloadConvs();
     window.Bridge.on('server-state', onServerState);
+    try { window.Bridge.on('mcp-event', () => { refreshMcpBridge().catch(() => {}); }); } catch (_) { /* bridge without events */ }
     onServerState(await window.Bridge.servers.list());
+    updateBudget();
   }
 
   /* ---------- conversations ---------- */
@@ -26,10 +148,19 @@ const ChatView = (() => {
   }
 
   async function openConv(id) {
-    state.current = await window.Bridge.chat.get(id);
-    state.convMessages = state.current.messages || [];
+    const conv = await window.Bridge.chat.get(id);
+    if (!conv) return;
+    state.current = conv;
+    state.convMessages = conv.messages || [];
+    if (state.searchHits !== null) {
+      const search = $('chat-search');
+      if (search) search.value = '';
+    }
+    state.searchHits = null;
+    resetWindow();
     renderMessages();
     renderConvList();
+    updateBudget();
   }
 
   async function newConv({ silent } = {}) {
@@ -40,8 +171,11 @@ const ChatView = (() => {
       engineId: server ? (server.engineId || null) : null
     });
     state.convMessages = [];
+    state.searchHits = null;
+    resetWindow();
     renderMessages();
     if (!silent) renderConvList();
+    updateBudget();
   }
 
   /** Never surface JS "undefined" / empty as a model name. */
@@ -66,73 +200,149 @@ const ChatView = (() => {
 
   function renderConvList() {
     const list = $('conversation-list');
-    const q = ($('chat-search').value || '').toLowerCase();
+    const q = ($('chat-search').value || '').trim();
     list.innerHTML = '';
-    for (const c of state.convs) {
-      if (q && !(c.title || '').toLowerCase().includes(q)) continue;
-      const modelText = convModelLabel(c) || 'no model';
-      const item = BMUtil.el('div', { class: 'conv-item' + (state.current && state.current.id === c.id ? ' active' : ''), onclick: () => openConv(c.id) }, [
-        BMUtil.el('div', { class: 'conv-title', text: c.title || 'Untitled' }),
-        BMUtil.el('div', { class: 'conv-sub' }, [
-          BMUtil.el('span', { text: modelText }),
-          BMUtil.el('span', {}, [
-            BMUtil.el('button', { class: 'conv-del', text: '✕', title: 'Delete conversation', onclick: async (e) => {
+    const items = [];
+    if (state.searchHits !== null) {
+      const seen = new Set();
+      for (const hit of state.searchHits) {
+        if (seen.has(hit.conversationId)) continue;
+        seen.add(hit.conversationId);
+        const c = state.convs.find(x => x.id === hit.conversationId)
+          || { id: hit.conversationId, title: hit.title || 'Untitled', updatedAt: Date.now() };
+        items.push({ conv: c, excerpt: hit.excerpt || '' });
+      }
+    } else {
+      for (const c of state.convs) {
+        if (q && !(c.title || '').toLowerCase().includes(q.toLowerCase())) continue;
+        items.push({ conv: c, excerpt: '' });
+      }
+    }
+    for (const item of items) list.appendChild(convItem(item.conv, item.excerpt));
+    if (!list.children.length) {
+      list.appendChild(BMUtil.el('div', { class: 'dim small', text: q ? 'No matches' : 'No conversations yet' }));
+    }
+  }
+
+  function convItem(c, excerpt) {
+    const modelText = convModelLabel(c) || 'no model';
+    const item = BMUtil.el('div', {
+      class: 'conv-item' + (state.current && state.current.id === c.id ? ' active' : ''),
+      onclick: () => openConv(c.id)
+    }, [
+      BMUtil.el('div', { class: 'conv-title', text: c.title || 'Untitled' }),
+      excerpt ? BMUtil.el('div', { class: 'conv-excerpt small dim', text: excerpt }) : null,
+      BMUtil.el('div', { class: 'conv-sub' }, [
+        BMUtil.el('span', { text: modelText }),
+        BMUtil.el('span', {}, [
+          BMUtil.el('button', {
+            class: 'conv-del', text: '✕', title: 'Delete conversation',
+            onclick: async (e) => {
               e.stopPropagation();
               if (!(await uiConfirm('Delete conversation', 'Delete this conversation? Its messages will be removed from disk. This cannot be undone.'))) return;
               await window.Bridge.chat.remove(c.id);
               await reloadConvs();
-            } }),
-            BMUtil.el('span', { text: new Date(c.updatedAt || Date.now()).toLocaleDateString() })
-          ])
+            }
+          }),
+          BMUtil.el('span', { text: new Date(c.updatedAt || Date.now()).toLocaleDateString() })
         ])
-      ]);
-      list.appendChild(item);
-    }
-    if (!list.children.length) list.appendChild(BMUtil.el('div', { class: 'dim small', text: q ? 'No matches' : 'No conversations yet' }));
+      ])
+    ]);
+    return item;
   }
 
   /* ---------- message rendering ---------- */
-  function renderMessages() {
+  function renderMessages(opts = {}) {
     const box = $('chat-messages');
+    const total = state.convMessages.length;
     box.innerHTML = '';
-    if (!state.convMessages.length) {
+    if (!total) {
+      state.windowStart = 0;
+      state.windowEnd = 0;
       box.appendChild(BMUtil.el('div', { class: 'dim', style: 'margin:auto;text-align:center;padding:40px' }, [
         BMUtil.el('div', { style: 'font-size:34px;margin-bottom:10px' }),
         BMUtil.el('div', { text: 'Start a conversation. All inference runs locally — nothing leaves this machine.' })
       ]));
+      return;
     }
-    for (const m of state.convMessages) box.appendChild(renderMessage(m));
-    box.scrollTop = box.scrollHeight;
+    if (state.windowStart == null || state.windowEnd == null) {
+      const initial = windowRange(total, { size: WINDOW_SIZE });
+      state.windowStart = initial.start;
+      state.windowEnd = initial.end;
+    }
+    const range = windowRange(total, { size: WINDOW_SIZE, start: state.windowStart, end: state.windowEnd });
+    state.windowStart = range.start;
+    state.windowEnd = range.end;
+
+    if (range.hasEarlier) {
+      const earlier = BMUtil.el('button', {
+        class: 'btn btn-ghost btn-sm chat-window-nav',
+        text: `↑ Show earlier ${range.start} message${range.start === 1 ? '' : 's'}`,
+        onclick: () => {
+          state.windowEnd = range.start;
+          state.windowStart = Math.max(0, range.start - WINDOW_SIZE);
+          renderMessages();
+          box.scrollTop = 0;
+        }
+      });
+      box.appendChild(earlier);
+    }
+    for (let i = range.start; i < range.end; i++) box.appendChild(renderMessage(state.convMessages[i]));
+    if (range.hasLater) {
+      const later = BMUtil.el('button', {
+        class: 'btn btn-ghost btn-sm chat-window-nav',
+        text: `↓ Show later ${total - range.end} message${total - range.end === 1 ? '' : 's'}`,
+        onclick: () => {
+          state.windowStart = range.end;
+          state.windowEnd = Math.min(total, range.end + WINDOW_SIZE);
+          renderMessages();
+          box.scrollTop = box.scrollHeight;
+        }
+      });
+      box.appendChild(later);
+    }
+    if (!opts.keepScroll) box.scrollTop = box.scrollHeight;
   }
 
   function renderMessage(m, live) {
-    const wrap = BMUtil.el('div', { class: `msg msg-${m.role}` });
+    if (m && m.role === 'tool') return renderToolMessage(m);
+    const wrap = BMUtil.el('div', { class: `msg msg-${m.role}`, 'data-message-id': m.id || '' });
+    if (!live && m.variantCount > 1) wrap.appendChild(variantNav(m));
     if (m.attachments && m.attachments.length) {
       const atts = BMUtil.el('div', { class: 'msg-attachments' });
       for (const a of m.attachments) {
         if (a.kind === 'image') {
           const img = document.createElement('img');
-          img.className = 'att-image'; img.src = a.dataUrl; img.alt = a.name;
+          img.className = 'att-image';
+          img.src = a.dataUrl;
+          img.alt = a.name;
           atts.appendChild(img);
         } else {
-          atts.appendChild(BMUtil.el('span', { class: 'att-chip', text: '📄 ' + a.name }));
+          atts.appendChild(BMUtil.el('span', { class: 'att-chip' }, [
+            BMUtil.el('span', { text: '📄 ' + a.name }),
+            a.size ? BMUtil.el('small', { text: BMUtil.formatBytes(a.size) }) : null
+          ]));
         }
       }
       wrap.appendChild(atts);
     }
     const bubble = BMUtil.el('div', { class: 'msg-bubble' });
-    if (m.role === 'assistant') bubble.appendChild(BMMarkdown.render(m.content || ''));
-    else bubble.textContent = m.content || '';
+    let parsed = { content: m.content || '', reasoning: null };
+    if (m.role === 'assistant') {
+      parsed = BMMarkdown.parseThinking(m.content || '', m.reasoning);
+      bubble.appendChild(BMMarkdown.render(parsed.content));
+    } else {
+      bubble.textContent = m.content || '';
+    }
     if (live) bubble.appendChild(BMUtil.el('span', { class: 'stream-cursor' }));
     wrap.appendChild(bubble);
 
-    if (m.reasoning) {
-      wrap.appendChild(BMUtil.el('div', { class: 'small', style: 'color:var(--text-2)' }, [
-        BMUtil.el('details', { style: 'width:100%' }, [
-          BMUtil.el('summary', { text: '◈ thinking', style: 'color:var(--violet-0);cursor:pointer' }),
-          BMUtil.el('div', { class: 'mono', text: m.reasoning, style: 'white-space:pre-wrap;font-size:12px;padding:8px 0;color:var(--text-1)' })
-        ])
-      ]));
+    if (m.role === 'assistant' && thinkingEnabled() && parsed.reasoning) {
+      wrap.appendChild(renderThinking(parsed.reasoning, m));
+    }
+    const trace = m.toolCalls || m.tool_calls;
+    if (m.role === 'assistant' && Array.isArray(trace) && trace.length) {
+      wrap.appendChild(renderToolTrace(trace));
     }
 
     const meta = BMUtil.el('div', { class: 'msg-meta' });
@@ -157,7 +367,7 @@ const ChatView = (() => {
 
     if (!live) {
       const actions = BMUtil.el('span', { class: 'msg-actions' });
-      actions.appendChild(BMUtil.el('button', { class: 'link small', text: 'copy', onclick: () => navigator.clipboard.writeText(m.content) }));
+      actions.appendChild(BMUtil.el('button', { class: 'link small', text: 'copy', onclick: () => navigator.clipboard.writeText(m.content || '') }));
       if (m.role === 'user') {
         actions.appendChild(BMUtil.el('button', { class: 'link small', text: 'edit & resend', onclick: () => editMessage(m) }));
       } else {
@@ -169,48 +379,159 @@ const ChatView = (() => {
     return wrap;
   }
 
+  function variantNav(m) {
+    const nav = BMUtil.el('div', { class: 'variant-nav' }, [
+      BMUtil.el('button', { text: '‹', title: 'Previous variant', onclick: (e) => { e.stopPropagation(); selectVariant(m, 'prev'); } }),
+      BMUtil.el('span', { class: 'variant-pos', text: `${m.variantIndex || 1}/${m.variantCount || 1}` }),
+      BMUtil.el('button', { text: '›', title: 'Next variant', onclick: (e) => { e.stopPropagation(); selectVariant(m, 'next'); } })
+    ]);
+    return nav;
+  }
+
+  function renderThinking(reasoning, m) {
+    const stats = [];
+    if (m.usage && m.usage.reasoning_tokens != null) stats.push(`${fmtTok(m.usage.reasoning_tokens)} think tok`);
+    else stats.push(`≈${Math.ceil(String(reasoning).length / 4)} tok`);
+    if (m.thinkingMs != null && Number.isFinite(m.thinkingMs)) stats.push(`${(m.thinkingMs / 1000).toFixed(1)}s`);
+    const body = BMUtil.el('div', { class: 'thinking-body', text: reasoning });
+    return BMUtil.el('details', { class: 'thinking-block' }, [
+      BMUtil.el('summary', { text: '◈ thinking · ' + stats.join(' · ') }),
+      body
+    ]);
+  }
+
+  function renderToolTrace(trace) {
+    const details = BMUtil.el('details', { class: 'tool-trace' }, [
+      BMUtil.el('summary', { text: `🔧 ${trace.length} tool call${trace.length === 1 ? '' : 's'}` })
+    ]);
+    for (const tc of trace) {
+      const kind = AgentUI.toolKind(tc.name, tc.description);
+      const status = tc.approved === false || tc.decision === 'deny' ? 'denied' : (tc.isError ? 'error' : 'ok');
+      const args = tc.args ? JSON.stringify(tc.args, null, 2) : '';
+      details.appendChild(BMUtil.el('div', { class: 'tool-call' }, [
+        BMUtil.el('div', { class: 'agent-tool-head' }, [
+          BMUtil.el('span', { class: 'tool-call-name', text: tc.name || 'tool' }),
+          BMUtil.el('span', { class: `tool-kind tool-kind-${kind}`, text: kind === 'read' ? 'read' : (kind === 'exec' ? 'write/exec · exec' : 'write/exec') }),
+          BMUtil.el('span', { class: 'dim small', text: ' · ' + status })
+        ]),
+        args ? BMUtil.el('details', { class: 'tool-call-args' }, [
+          BMUtil.el('summary', { text: 'arguments' }),
+          BMUtil.el('pre', { text: args })
+        ]) : null,
+        tc.result ? BMUtil.el('details', { class: 'tool-call-result-block' }, [
+          BMUtil.el('summary', { text: 'result' }),
+          BMUtil.el('pre', { text: String(tc.result) })
+        ]) : null
+      ]));
+    }
+    return details;
+  }
+
+  function renderToolMessage(m) {
+    const kind = AgentUI.toolKind(m.name || 'tool', m.description || '');
+    const card = BMUtil.el('div', { class: 'agent-tool-card complete' }, [
+      BMUtil.el('div', { class: 'agent-tool-head' }, [
+        BMUtil.el('span', { class: 'agent-tool-name', text: m.name || 'tool result' }),
+        BMUtil.el('span', { class: `tool-kind tool-kind-${kind}`, text: kind === 'read' ? 'read' : (kind === 'exec' ? 'write/exec · exec' : 'write/exec') }),
+        BMUtil.el('span', { class: 'agent-tool-status', text: 'result' })
+      ]),
+      BMUtil.el('details', { class: 'agent-tool-args' }, [
+        BMUtil.el('summary', { text: 'stdout / result' }),
+        BMUtil.el('pre', { text: String(m.content || '') })
+      ])
+    ]);
+    return BMUtil.el('div', { class: 'msg msg-tool', 'data-message-id': m.id || '' }, [card]);
+  }
+
   function currentContextMax() {
     const server = activeServer();
-    if (!server || !server.params || !server.params.contextLength) return null;
-    return server.params.contextLength;
+    if (server && server.params && server.params.contextLength) return Number(server.params.contextLength);
+    if (state.config && state.config.params && state.config.params.contextLength) return Number(state.config.params.contextLength);
+    return null;
   }
 
   function activeServer() {
     return state.servers.find(s => s.status === 'running' || s.status === 'starting') || null;
   }
 
+  function thinkingEnabled() {
+    if (state.current && state.current.showThinking === false) return false;
+    if (state.config && state.config.chat && state.config.chat.showThinking === false) return false;
+    return true;
+  }
+
+  async function selectVariant(m, direction) {
+    if (state.streaming || !state.current) return;
+    try {
+      const conv = await window.Bridge.chat.selectVariant(state.current.id, m.id, direction);
+      if (conv) {
+        state.current = conv;
+        state.convMessages = conv.messages || [];
+        renderMessages();
+        renderConvList();
+        updateBudget();
+      }
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
   function editMessage(m) {
     const box = $('chat-messages');
     const idx = state.convMessages.findIndex(x => x.id === m.id);
+    if (idx < 0) return;
     const orig = state.convMessages[idx];
+    const textarea = BMUtil.el('textarea', { text: orig.content });
+    const target = Array.from(box.children).find(el => el.dataset && el.dataset.messageId === m.id);
+    if (!target) return;
     const editor = BMUtil.el('div', { class: 'msg msg-user msg-edit' }, [
-      BMUtil.el('textarea', { text: orig.content }),
-      BMUtil.el('div', { style: 'display:flex;gap:8px;margin-top:6px' }, [
-        BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Resend', onclick: async () => {
-          const newContent = editor.querySelector('textarea').value;
-          // truncate history at this message (inclusive), then resend
-          await window.Bridge.chat.truncateFrom(state.current.id, m.id, { inclusive: true });
-          const mm = await window.Bridge.chat.append(state.current.id, { role: 'user', content: newContent, attachments: orig.attachments });
-          state.convMessages = state.convMessages.slice(0, idx).concat([mm]);
-          renderMessages();
-          generate();
-        } }),
+      textarea,
+      BMUtil.el('div', { style: 'display:flex;gap:8px;margin-top:6px;flex-wrap:wrap' }, [
+        BMUtil.el('button', {
+          class: 'btn btn-ghost btn-sm', text: 'Save',
+          onclick: async () => {
+            try {
+              await window.Bridge.chat.updateMessage(state.current.id, m.id, { content: textarea.value });
+              const conv = await window.Bridge.chat.get(state.current.id);
+              state.current = conv;
+              state.convMessages = conv.messages || [];
+              renderMessages();
+              renderConvList();
+              updateBudget();
+            } catch (e) { toast(e.message, 'err'); }
+          }
+        }),
+        BMUtil.el('button', {
+          class: 'btn btn-primary btn-sm', text: 'Resend as new branch',
+          onclick: async () => {
+            try {
+              const res = await window.Bridge.chat.editMessage(
+                state.current.id, m.id,
+                { content: textarea.value, attachments: orig.attachments },
+                { branch: true }
+              );
+              const conv = res && res.conversation ? res.conversation : await window.Bridge.chat.get(state.current.id);
+              state.current = conv;
+              state.convMessages = conv.messages || [];
+              renderMessages();
+              renderConvList();
+              updateBudget();
+              await generate();
+            } catch (e) { toast(e.message, 'err'); }
+          }
+        }),
         BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Cancel', onclick: () => renderMessages() })
       ])
     ]);
-    box.replaceChild(editor, box.children[idx]);
-    editor.querySelector('textarea').focus();
+    box.replaceChild(editor, target);
+    textarea.focus();
   }
 
   async function regenerate(m) {
+    if (state.streaming) return;
     const idx = state.convMessages.findIndex(x => x.id === m.id);
-    const prevUser = [...state.convMessages.slice(0, idx)].reverse().find(x => x.role === 'user');
-    if (!prevUser) return;
-    await window.Bridge.chat.truncateFrom(state.current.id, prevUser.id, { inclusive: false });
-    state.convMessages = state.convMessages.slice(0, idx - 1 >= 0 ? idx : idx);
-    state.convMessages = state.convMessages.filter(x => x.id !== m.id);
-    renderMessages();
-    generate();
+    if (idx < 0) return;
+    const base = state.convMessages.slice(0, idx);
+    if (!base.some(x => x.role === 'user')) return;
+    await generate({ variantOf: m.id, baseMessages: base });
   }
 
   /* ---------- composer ---------- */
@@ -222,6 +543,7 @@ const ChatView = (() => {
     input.addEventListener('input', () => {
       input.style.height = 'auto';
       input.style.height = Math.min(180, input.scrollHeight) + 'px';
+      updateBudget();
     });
     $('btn-send').addEventListener('click', () => send());
     $('btn-stop').addEventListener('click', () => { if (state.abort) state.abort.abort(); });
@@ -229,18 +551,70 @@ const ChatView = (() => {
     $('btn-new-chat-2').addEventListener('click', () => newConv());
     $('btn-attach').addEventListener('click', () => $('attach-input').click());
     $('attach-input').addEventListener('change', async e => {
-      for (const file of e.target.files) {
-        if (file.type.startsWith('image/')) {
-          const dataUrl = await fileToDataUrl(file);
-          state.attachments.push({ kind: 'image', name: file.name, dataUrl, mime: file.type });
-        } else {
-          const text = await file.text();
-          state.attachments.push({ kind: 'text', name: file.name, content: text.slice(0, 200000) });
-        }
-      }
+      await addFiles(e.target.files);
       e.target.value = '';
-      renderAttachments();
     });
+  }
+
+  function hasFiles(e) {
+    const dt = e && e.dataTransfer;
+    return !!(dt && Array.from(dt.types || []).includes('Files'));
+  }
+
+  function wireDropZone() {
+    const zone = document.querySelector('.chat-col');
+    if (!zone) return;
+    let depth = 0;
+    zone.addEventListener('dragenter', e => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth++;
+      zone.classList.add('drag-over');
+    });
+    zone.addEventListener('dragover', e => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    });
+    zone.addEventListener('dragleave', () => {
+      depth = Math.max(0, depth - 1);
+      if (!depth) zone.classList.remove('drag-over');
+    });
+    zone.addEventListener('drop', async e => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0;
+      zone.classList.remove('drag-over');
+      await addFiles(e.dataTransfer.files);
+    });
+  }
+
+  async function addFiles(files) {
+    for (const file of Array.from(files || [])) {
+      if (!file) continue;
+      try {
+        if (file.type && file.type.startsWith('image/')) {
+          const dataUrl = await fileToDataUrl(file);
+          state.attachments.push({ kind: 'image', name: file.name, dataUrl, mime: file.type, size: file.size });
+        } else if ((file.type && file.type.startsWith('text/')) || TEXT_EXT.test(file.name) || !file.type) {
+          const text = await file.text();
+          if (text.length > 500000) toast(`${file.name} is large — only the first 500,000 characters are attached.`, 'warn');
+          state.attachments.push({
+            kind: 'text',
+            name: file.name,
+            content: text.slice(0, 500000),
+            mime: file.type || 'text/plain',
+            size: file.size
+          });
+        } else {
+          toast(`Unsupported attachment type: ${file.name}`, 'warn');
+        }
+      } catch (e) {
+        toast(`Could not read ${file.name}: ${e.message}`, 'err');
+      }
+    }
+    renderAttachments();
+    updateBudget();
   }
 
   function fileToDataUrl(file) {
@@ -258,10 +632,201 @@ const ChatView = (() => {
     state.attachments.forEach((a, i) => {
       const chip = BMUtil.el('span', { class: 'att-chip' }, [
         BMUtil.el('span', { text: (a.kind === 'image' ? '🖼 ' : '📄 ') + a.name + '  ' }),
-        BMUtil.el('button', { class: 'conv-del', text: '✕', onclick: () => { state.attachments.splice(i, 1); renderAttachments(); } })
+        a.size ? BMUtil.el('small', { text: BMUtil.formatBytes(a.size) }) : null,
+        BMUtil.el('button', {
+          class: 'conv-del', text: '✕', title: 'Remove attachment',
+          onclick: () => { state.attachments.splice(i, 1); renderAttachments(); updateBudget(); }
+        })
       ]);
       box.appendChild(chip);
     });
+  }
+
+  function updateBudget() {
+    const box = $('context-budget');
+    const fill = $('context-budget-fill');
+    const text = $('context-budget-text');
+    if (!box || !fill || !text || typeof ContextBudget === 'undefined') return;
+    const limit = currentContextMax() || 8192;
+    const server = activeServer();
+    const maxOut = (server && server.params && server.params.maxTokens)
+      || (state.config && state.config.params && state.config.params.maxTokens)
+      || 0;
+    const budget = ContextBudget.computeContextBudget({
+      systemPrompt: state.current ? state.current.systemPrompt : '',
+      messages: state.convMessages,
+      attachments: state.attachments,
+      tools: state.mcp.openAITools,
+      contextLength: limit,
+      maxOutputTokens: maxOut
+    });
+    const suffix = budget.level === 'over' ? ' · over limit' : (budget.level === 'warn' ? ' · near limit' : '');
+    text.textContent = `${budget.used.toLocaleString()} / ${limit.toLocaleString()} est. tok · ${budget.percent}%${suffix}`;
+    fill.style.width = Math.min(100, Math.max(0, budget.percent)) + '%';
+    fill.className = 'context-budget-fill level-' + budget.level;
+    box.className = 'context-budget level-' + budget.level;
+    box.title = [
+      `system ${budget.system}`,
+      `history ${budget.history}`,
+      `attachments ${budget.attachments}`,
+      `tools ${budget.tools}`,
+      `output reserve ${budget.reserve}`,
+      'Estimates use ~4 characters per token; image attachments use a fixed estimate.'
+    ].join(' · ');
+  }
+
+  async function refreshMcp() {
+    if (!window.Bridge.mcp || !window.Bridge.mcp.list) {
+      state.mcp = { servers: [], tools: [], openAITools: [], approvals: {} };
+      updateBudget();
+      return;
+    }
+    try {
+      const st = await window.Bridge.mcp.list();
+      state.mcp = {
+        servers: (st && st.servers) || [],
+        tools: (st && st.tools) || [],
+        openAITools: (st && st.openAITools) || [],
+        approvals: (st && st.approvals) || {}
+      };
+    } catch (e) {
+      state.mcp = { servers: [], tools: [], openAITools: [], approvals: {} };
+    }
+    updateBudget();
+  }
+
+  function bridgeMcp() {
+    return window.Bridge && window.Bridge.mcp ? window.Bridge.mcp : null;
+  }
+
+  async function loadAgentTools() {
+    const mcp = bridgeMcp();
+    if (!mcp) return { raw: [], openAI: [] };
+    if (typeof mcp.listTools === 'function') {
+      const listed = await mcp.listTools();
+      if (Array.isArray(listed)) return { raw: listed, openAI: AgentUI.toOpenAITools(listed) };
+      const raw = Array.isArray(listed && listed.tools) ? listed.tools : [];
+      const openAI = Array.isArray(listed && listed.openAITools)
+        ? listed.openAITools
+        : AgentUI.toOpenAITools(raw);
+      return { raw, openAI };
+    }
+    if (typeof mcp.tools === 'function') return { raw: [], openAI: await mcp.tools() };
+    return { raw: [], openAI: [] };
+  }
+
+  function updateAgentUi() {
+    const toggle = $('btn-agent-toggle');
+    if (toggle) {
+      toggle.classList.toggle('active', state.agentMode);
+      toggle.setAttribute('aria-pressed', state.agentMode ? 'true' : 'false');
+      const label = toggle.querySelector('.agent-toggle-label');
+      if (label) label.textContent = state.agentMode ? 'Agent Mode on' : 'Agent Mode';
+    }
+    const status = $('mcp-bridge-status');
+    if (status) {
+      const connected = !!state.mcpBridge.connected;
+      status.classList.toggle('connected', connected);
+      status.classList.toggle('disconnected', !connected);
+      const dot = status.querySelector('.mcp-status-dot');
+      if (dot) dot.className = 'mcp-status-dot ' + (connected ? 'on' : 'off');
+      const label = status.querySelector('.mcp-status-label');
+      if (label) {
+        label.textContent = connected
+          ? `tim-mcp-bridge: Connected · ${state.mcpBridge.toolCount || 0} tools`
+          : 'tim-mcp-bridge: Disconnected';
+      }
+      status.title = state.mcpBridge.lastError || state.mcpBridge.url || '';
+    }
+  }
+
+  async function refreshMcpBridge({ connect = false } = {}) {
+    const mcp = bridgeMcp();
+    if (!mcp || typeof mcp.status !== 'function') {
+      state.mcpBridge = { ...state.mcpBridge, connected: false, connecting: false, lastError: 'MCP bridge controls are unavailable in this bridge' };
+      updateAgentUi();
+      return state.mcpBridge;
+    }
+    try {
+      if (connect && typeof mcp.connect === 'function') {
+        state.mcpBridge.connecting = true;
+        updateAgentUi();
+        await mcp.connect();
+      }
+      const st = await mcp.status();
+      state.mcpBridge = { ...state.mcpBridge, ...(st || {}), connecting: false };
+      if (state.mcpBridge.connected) {
+        const loaded = await loadAgentTools();
+        state.agentTools = loaded.openAI;
+        state.mcp.openAITools = loaded.openAI;
+        state.mcpBridge.toolCount = loaded.openAI.length || state.mcpBridge.toolCount || 0;
+      } else {
+        state.agentTools = [];
+        state.mcp.openAITools = [];
+      }
+    } catch (e) {
+      state.mcpBridge = { ...state.mcpBridge, connected: false, connecting: false, lastError: e.message };
+      state.agentTools = [];
+      state.mcp.openAITools = [];
+    }
+    updateAgentUi();
+    updateBudget();
+    return state.mcpBridge;
+  }
+
+  async function connectMcpBridge() {
+    const mcp = bridgeMcp();
+    if (!mcp || typeof mcp.connect !== 'function') {
+      toast('MCP bridge controls are unavailable in this bridge', 'warn');
+      return false;
+    }
+    try {
+      await mcp.connect();
+      const st = await refreshMcpBridge();
+      if (st.connected) toast(`tim-mcp-bridge connected · ${st.toolCount || 0} tools`, 'ok');
+      else toast(st.lastError || 'tim-mcp-bridge is not reachable', 'err', 6000);
+      return !!st.connected;
+    } catch (e) {
+      state.mcpBridge = { ...state.mcpBridge, connected: false, connecting: false, lastError: e.message };
+      updateAgentUi();
+      toast(e.message, 'err', 6000);
+      return false;
+    }
+  }
+
+  function persistAgentMode() {
+    try {
+      if (window.Bridge && typeof window.Bridge.setConfig === 'function') {
+        Promise.resolve(window.Bridge.setConfig('chat.agentMode', state.agentMode)).catch(() => {});
+      }
+    } catch (_) { /* non-fatal */ }
+  }
+
+  function wireAgentMode() {
+    const toggle = $('btn-agent-toggle');
+    if (toggle) {
+      toggle.addEventListener('click', async () => {
+        if (!state.agentMode) {
+          if (!state.mcpBridge.connected) {
+            const ok = await connectMcpBridge();
+            if (!ok) return;
+          }
+          state.agentMode = true;
+        } else {
+          state.agentMode = false;
+        }
+        persistAgentMode();
+        updateAgentUi();
+      });
+    }
+    const status = $('mcp-bridge-status');
+    if (status) {
+      status.addEventListener('click', async () => {
+        if (!state.mcpBridge.connected) await connectMcpBridge();
+        else await refreshMcpBridge();
+      });
+    }
+    updateAgentUi();
   }
 
   function onServerState(servers) {
@@ -283,6 +848,7 @@ const ChatView = (() => {
       $('composer-warn').textContent = 'No local server is running. Launch one from Servers → Launch model server. Chat requires a local inference process.';
       $('chat-model-select').innerHTML = '<option>—</option>';
     }
+    updateBudget();
   }
 
   function populateModelSelect(server) {
@@ -295,7 +861,7 @@ const ChatView = (() => {
   async function send() {
     const input = $('composer-input');
     const text = input.value.trim();
-    if (!text || state.streaming) return;
+    if ((!text && !state.attachments.length) || state.streaming) return;
     const server = activeServer();
     if (!server) { toast('Start a server first (Servers view)', 'warn'); return; }
     input.value = '';
@@ -305,53 +871,65 @@ const ChatView = (() => {
     renderAttachments();
     const userMsg = await window.Bridge.chat.append(state.current.id, { role: 'user', content: text, attachments });
     state.convMessages.push(userMsg);
+    resetWindow();
     renderMessages();
-    await generate(text, attachments);
+    updateBudget();
+    await generate();
   }
 
-  function buildApiMessages(userText, attachments) {
-    const messages = [];
+  function buildApiMessages(messages = state.convMessages) {
+    const out = [];
     if (state.current && state.current.systemPrompt) {
-      messages.push({ role: 'system', content: state.current.systemPrompt });
+      out.push({ role: 'system', content: state.current.systemPrompt });
     }
-    for (const m of state.convMessages) {
+    for (const m of messages) {
       if (m.role === 'user') {
-        const content = m.content;
+        const content = m.content || '';
         if (m.attachments && m.attachments.some(a => a.kind === 'image')) {
-          // multimodal: text + image_url parts
           const parts = [{ type: 'text', text: content }];
           for (const a of m.attachments.filter(a => a.kind === 'image')) {
             parts.push({ type: 'image_url', image_url: { url: a.dataUrl } });
           }
-          messages.push({ role: 'user', content: parts });
+          out.push({ role: 'user', content: parts });
         } else {
           let full = content;
           for (const a of (m.attachments || []).filter(a => a.kind === 'text')) {
             full += `\n\n--- attached: ${a.name} ---\n${a.content}\n--- end of ${a.name} ---`;
           }
-          messages.push({ role: 'user', content: full });
+          out.push({ role: 'user', content: full });
         }
-      } else if (m.role === 'assistant' && m.content) {
-        messages.push({ role: 'assistant', content: m.content });
+      } else if (m.role === 'assistant') {
+        const msg = { role: 'assistant', content: m.content || null };
+        const calls = m.tool_calls || m.toolCalls;
+        if (Array.isArray(calls) && calls.length) msg.tool_calls = calls;
+        if (msg.content || msg.tool_calls) out.push(msg);
+      } else if (m.role === 'tool') {
+        out.push({
+          role: 'tool',
+          tool_call_id: m.tool_call_id || m.toolCallId || m.id || null,
+          name: m.name || null,
+          content: m.content || ''
+        });
       }
     }
-    return messages;
+    return out;
   }
 
-  async function generate(prewrittenText, prewrittenAttachments) {
+  async function generate(opts = {}) {
     const server = activeServer();
-    if (!server) return;
+    if (!server || !state.current) return;
+    const baseMessages = Array.isArray(opts.baseMessages) ? opts.baseMessages : state.convMessages;
     const modelLabel = serverModelLabel(server);
-    const messages = buildApiMessages();
-    // ensure last message is the user turn we just added
+    const messages = buildApiMessages(baseMessages);
     const box = $('chat-messages');
     const live = renderMessage({ role: 'assistant', content: '', ts: Date.now(), model: modelLabel }, true);
     box.appendChild(live);
     box.scrollTop = box.scrollHeight;
     const bubble = live.querySelector('.msg-bubble');
     bubble.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span>';
+    const liveTools = BMUtil.el('div', { class: 'msg-tools' });
+    live.appendChild(liveTools);
 
-    // Backfill conversation model once we have a known server identity.
     if (modelLabel && state.current && !convModelLabel(state.current)) {
       try {
         state.current = await window.Bridge.chat.setMeta(state.current.id, {
@@ -362,61 +940,154 @@ const ChatView = (() => {
       } catch (_) { /* non-fatal */ }
     }
 
+    let tools = [];
+    try {
+      if (state.agentMode) {
+        const loaded = await loadAgentTools();
+        tools = loaded.openAI;
+        state.agentTools = tools;
+        state.mcp.openAITools = tools;
+      } else if (window.Bridge.mcp && window.Bridge.mcp.tools) {
+        tools = await window.Bridge.mcp.tools();
+        state.mcp.openAITools = tools || [];
+      }
+    } catch (_) { tools = []; }
+
+    if (state.agentMode) {
+      const prompt = (typeof BMAgentLoop !== 'undefined' && typeof BMAgentLoop.buildAgentSystemPrompt === 'function')
+        ? BMAgentLoop.buildAgentSystemPrompt(tools, state.current.systemPrompt || '')
+        : AgentUI.buildAgentSystemPrompt(tools, state.current.systemPrompt || '');
+      const sysIdx = messages.findIndex(m => m.role === 'system');
+      if (sysIdx >= 0) messages[sysIdx] = { role: 'system', content: prompt };
+      else messages.unshift({ role: 'system', content: prompt });
+    }
+
+    const maxSteps = Math.max(1, Math.min(50, Number(state.config && state.config.mcp && state.config.mcp.maxAgentSteps) || 12));
+    state.agentToolHost = liveTools;
+    state.agentApprovalCards.clear();
+
     state.streaming = true;
     $('btn-send').classList.add('hidden');
     $('btn-stop').classList.remove('hidden');
-    const showThinking = state.current && state.current.showThinking !== false;
+    const showThinking = thinkingEnabled();
     state.abort = new AbortController();
     const t0 = Date.now();
-    let streamed = '', streamedReasoning = '';
+    let streamed = '';
+    let streamedReasoning = '';
+    let firstReasoningAt = null;
+    let firstContentAt = null;
+
+    // Coalesce token deltas: Markdown parsing and DOM replacement happen at
+    // most once per animation frame, not once per token.
+    const contentBatcher = new StreamBatcher({
+      minIntervalMs: 33,
+      maxDelayMs: 100,
+      onFlush: () => {
+        bubble.innerHTML = '';
+        bubble.appendChild(BMMarkdown.render(streamed));
+        bubble.appendChild(BMUtil.el('span', { class: 'stream-cursor' }));
+        box.scrollTop = box.scrollHeight;
+      }
+    });
+    const reasoningBatcher = new StreamBatcher({
+      minIntervalMs: 33,
+      maxDelayMs: 100,
+      onFlush: () => {
+        if (!showThinking) return;
+        const tp = $('chat-thinking');
+        tp.classList.remove('hidden');
+        $('thinking-content').textContent = streamedReasoning;
+        tp.scrollTop = tp.scrollHeight;
+        // Reasoning arriving before any content: show an explicit "thinking"
+        // state so the response does not look missing or stalled.
+        if (!streamed && state.streaming) {
+          bubble.innerHTML = '<span class="thinking-status">◈ thinking…</span><span class="stream-cursor"></span>';
+        }
+      }
+    });
 
     const onDelta = (d) => {
+      if (firstContentAt === null) firstContentAt = Date.now();
       streamed += d;
-      bubble.innerHTML = '';
-      bubble.appendChild(BMMarkdown.render(streamed));
-      bubble.appendChild(BMUtil.el('span', { class: 'stream-cursor' }));
-      box.scrollTop = box.scrollHeight;
+      contentBatcher.push(d);
     };
     const onReasoning = (d) => {
+      if (firstReasoningAt === null) firstReasoningAt = Date.now();
       streamedReasoning += d;
-      if (!showThinking) return;
-      const tp = $('chat-thinking');
-      tp.classList.remove('hidden');
-      $('thinking-content').textContent = streamedReasoning;
-      tp.scrollTop = tp.scrollHeight;
-      // Reasoning arriving before any content: show an explicit "thinking"
-      // state so the response does not look missing or stalled.
-      if (!streamed && state.streaming) {
-        bubble.innerHTML = '<span class="thinking-status">◈ thinking…</span><span class="stream-cursor"></span>';
-      }
+      reasoningBatcher.push(d);
     };
 
     const params = (server.params || {});
     const thinkingMode = params.thinkingMode || 'auto';
-    try {
-      let result;
+    const requestFn = async (roundMessages, roundTools) => {
       if (window.PreviewMode && typeof window.Bridge.fakeChatStream === 'function') {
-        // Interface preview: simulated stream, clearly labeled by the banner.
-        result = await window.Bridge.fakeChatStream(
+        const fake = await window.Bridge.fakeChatStream(
           d => onDelta(d),
           d => onReasoning(d),
           state.abort.signal,
           thinkingMode
         );
-        result = { ...result, stopped: false };
-      } else {
-        result = await StreamClient.chat({
-          baseUrl: server.baseUrl,
-          model: modelLabel || 'default',
-          messages,
-          params,
-          thinking: thinkingMode,
-          engineFamily: server.family || null,
-          signal: state.abort.signal,
-          onDelta,
-          onReasoning
-        });
+        return { ...fake, stopped: false, toolCalls: [] };
       }
+      return StreamClient.chat({
+        baseUrl: server.baseUrl,
+        model: modelLabel || 'default',
+        messages: roundMessages,
+        params,
+        thinking: thinkingMode,
+        engineFamily: server.family || null,
+        tools: roundTools,
+        signal: state.abort.signal,
+        onDelta,
+        onReasoning
+      });
+    };
+
+    const approve = async ({ id, name, args, toolCall }) => {
+      if (state.agentMode && state.agentAutoApprove) return 'always';
+      const approvals = state.mcp.approvals || {};
+      if (approvals[name]) return 'once';
+      const decision = state.agentMode
+        ? await promptInlineToolApproval(name, args, toolCall, id)
+        : await promptToolApproval(name, args, toolCall);
+      if (decision === 'always') {
+        if (state.agentMode) {
+          state.agentAutoApprove = true;
+          return 'always';
+        }
+        try {
+          await window.Bridge.mcp.setApproval(name, true);
+          state.mcp.approvals[name] = true;
+        } catch (e) { toast('Could not save approval: ' + e.message, 'warn'); }
+        return 'once';
+      }
+      return decision;
+    };
+
+    const onToolResult = (item) => {
+      updateToolCard(item);
+      box.scrollTop = box.scrollHeight;
+    };
+
+    try {
+      const loopRunner = (typeof BMAgentLoop !== 'undefined' && typeof BMAgentLoop.runAgentLoop === 'function')
+        ? BMAgentLoop.runAgentLoop
+        : BMToolLoop.runToolLoop;
+      const result = await loopRunner({
+        messages,
+        tools,
+        requestFn,
+        callTool: (name, args) => (window.api && typeof window.api.mcpCallTool === 'function')
+          ? window.api.mcpCallTool(name, args)
+          : window.Bridge.mcp.callTool(name, args),
+        approve,
+        maxSteps: state.agentMode ? maxSteps : 6,
+        maxRounds: state.agentMode ? maxSteps : 6,
+        signal: state.abort.signal,
+        onToolResult
+      });
+      contentBatcher.flushNow();
+      reasoningBatcher.flushNow();
       const usage = result.usage || null;
       const tps = (result.tps != null && Number.isFinite(result.tps))
         ? result.tps
@@ -427,43 +1098,63 @@ const ChatView = (() => {
       if (thinkingMode === 'off' && streamedReasoning) {
         toast('Thinking mode is Off, but this model still emitted reasoning. The backend/template may not honor enable_thinking=false.', 'warn');
       }
+      const finalContent = streamed || result.content || (result.toolLoopExceeded ? '(tool loop limit reached)' : '');
+      const thinkingMs = firstReasoningAt ? Math.max(0, (firstContentAt || Date.now()) - firstReasoningAt) : null;
       const saved = await window.Bridge.chat.append(state.current.id, {
         role: 'assistant',
-        content: streamed || (result.stopped ? '(stopped)' : '(empty response)'),
-        reasoning: streamedReasoning || null,
+        content: finalContent || (result.stopped ? '(stopped)' : '(empty response)'),
+        reasoning: streamedReasoning || result.reasoning || null,
         usage,
         tps,
         model: modelLabel,
         engineId: server.engineId || null,
-        stopped: result.stopped
-      });
-      state.convMessages.push(saved);
-      bubble.innerHTML = '';
-      const rendered = renderMessage(saved);
-      live.replaceWith(rendered);
+        stopped: result.stopped,
+        thinkingMs,
+        toolCalls: result.toolCalls && result.toolCalls.length ? result.toolCalls : null
+      }, opts.variantOf ? { variantOf: opts.variantOf } : {});
+      if (opts.variantOf) {
+        const oldIdx = state.convMessages.findIndex(x => x.id === opts.variantOf);
+        const prefix = oldIdx >= 0 ? state.convMessages.slice(0, oldIdx) : baseMessages;
+        state.convMessages = prefix.concat([saved]);
+      } else {
+        state.convMessages.push(saved);
+      }
+      state.current.messages = state.convMessages;
+      syncWindowToLatest();
+      renderMessages();
       updateStats(saved);
-      box.scrollTop = box.scrollHeight;
       await reloadConvs(true);
+      updateBudget();
     } catch (e) {
       if (e.name === 'AbortError' || /aborted/i.test(e.message || '')) {
+        contentBatcher.flushNow();
         bubble.textContent = streamed + '  (stopped)';
-        if (streamed) {
-          // Do not invent token counts on cancel — leave missing fields as null (shown as n/a).
+        if (streamed || streamedReasoning) {
           const saved = await window.Bridge.chat.append(state.current.id, {
             role: 'assistant',
-            content: streamed,
+            content: streamed || '(stopped)',
             reasoning: streamedReasoning || null,
             model: modelLabel,
             engineId: server.engineId || null,
             stopped: true,
+            thinkingMs: firstReasoningAt ? Math.max(0, Date.now() - firstReasoningAt) : null,
             usage: state.lastPromptTokens != null
               ? { prompt_tokens: state.lastPromptTokens, completion_tokens: null }
               : null
-          });
-          state.convMessages.push(saved);
-          live.replaceWith(renderMessage(saved));
+          }, opts.variantOf ? { variantOf: opts.variantOf } : {});
+          if (opts.variantOf) {
+            const oldIdx = state.convMessages.findIndex(x => x.id === opts.variantOf);
+            const prefix = oldIdx >= 0 ? state.convMessages.slice(0, oldIdx) : baseMessages;
+            state.convMessages = prefix.concat([saved]);
+          } else {
+            state.convMessages.push(saved);
+          }
+          state.current.messages = state.convMessages;
+          syncWindowToLatest();
+          renderMessages();
           updateStats(saved);
           await reloadConvs(true);
+          updateBudget();
         } else {
           live.remove();
         }
@@ -472,12 +1163,123 @@ const ChatView = (() => {
         toast(e.message, 'err');
       }
     } finally {
+      contentBatcher.dispose();
+      reasoningBatcher.dispose();
       state.streaming = false;
       state.abort = null;
       $('btn-send').classList.remove('hidden');
       $('btn-stop').classList.add('hidden');
       setTimeout(() => $('chat-thinking').classList.add('hidden'), 4000);
+      updateBudget();
     }
+  }
+
+  function renderApprovalCard(approval) {
+    const card = BMUtil.el('div', { class: `agent-tool-card ${approval.status}`, 'data-tool-id': approval.id });
+    approval.el = card;
+    const kindLabel = approval.kind === 'read' ? 'read' : (approval.kind === 'exec' ? 'write/exec · exec' : 'write/exec');
+    card.appendChild(BMUtil.el('div', { class: 'agent-tool-head' }, [
+      BMUtil.el('span', { class: 'agent-tool-name', text: approval.name }),
+      BMUtil.el('span', { class: `tool-kind tool-kind-${approval.kind}`, text: kindLabel }),
+      BMUtil.el('span', { class: 'agent-tool-status', text: 'needs approval' })
+    ]));
+    card.appendChild(BMUtil.el('details', { class: 'agent-tool-args' }, [
+      BMUtil.el('summary', { text: 'arguments' }),
+      BMUtil.el('pre', { text: JSON.stringify(approval.args || {}, null, 2) })
+    ]));
+    card.appendChild(BMUtil.el('div', { class: 'agent-tool-actions' }, [
+      BMUtil.el('button', { class: 'btn btn-primary btn-sm', 'data-decision': 'once', text: 'Allow Once' }),
+      BMUtil.el('button', { class: 'btn btn-ghost btn-sm', 'data-decision': 'always', text: 'Auto-Approve Session' }),
+      BMUtil.el('button', { class: 'btn btn-danger btn-sm', 'data-decision': 'deny', text: 'Deny' })
+    ]));
+    card.appendChild(BMUtil.el('span', { class: 'agent-tool-spinner hidden', text: '◌ running…' }));
+    card.appendChild(BMUtil.el('pre', { class: 'agent-tool-result hidden' }));
+    return card;
+  }
+
+  function updateApprovalCard(approval) {
+    const card = approval && approval.el;
+    if (!card) return;
+    card.className = `agent-tool-card ${approval.status}`;
+    const status = card.querySelector('.agent-tool-status');
+    if (status) {
+      status.textContent = approval.status === 'running'
+        ? 'running…'
+        : (approval.status === 'pending' ? 'needs approval' : approval.status);
+    }
+    const actions = card.querySelector('.agent-tool-actions');
+    if (actions) actions.classList.toggle('hidden', approval.status !== 'pending');
+    const spinner = card.querySelector('.agent-tool-spinner');
+    if (spinner) spinner.classList.toggle('hidden', approval.status !== 'running');
+    const result = card.querySelector('.agent-tool-result');
+    if (result) {
+      const text = approval.result != null ? String(approval.result) : '';
+      result.textContent = text;
+      result.classList.toggle('hidden', !text);
+    }
+  }
+
+  function promptInlineToolApproval(name, args, toolCall, id) {
+    const toolId = id || (toolCall && toolCall.id) || ('tool-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7));
+    const description = (toolCall && (toolCall.description || (toolCall.function && toolCall.function.description))) || '';
+    const approval = AgentUI.createApprovalState({ id: toolId, name, args, description });
+    state.agentApprovalCards.set(toolId, approval);
+    const card = renderApprovalCard(approval);
+    const host = $('chat-messages');
+    if (host) {
+      host.appendChild(card);
+      host.scrollTop = host.scrollHeight;
+    }
+    return new Promise(resolve => {
+      const finish = (decision) => {
+        AgentUI.decideApproval(approval, decision);
+        updateApprovalCard(approval);
+        resolve(decision);
+      };
+      card.querySelectorAll('[data-decision]').forEach(btn => {
+        btn.addEventListener('click', () => finish(btn.dataset.decision));
+      });
+    });
+  }
+
+  function updateToolCard(item) {
+    if (!item) return;
+    const id = item.id || '';
+    let approval = id ? state.agentApprovalCards.get(id) : null;
+    if (!approval) {
+      approval = AgentUI.createApprovalState({ id, name: item.name, args: item.args, description: item.description });
+      approval.status = 'running';
+      approval.el = renderApprovalCard(approval);
+      const host = state.agentToolHost || $('chat-messages');
+      if (host) host.appendChild(approval.el);
+      if (id) state.agentApprovalCards.set(id, approval);
+    }
+    if (item.decision === 'deny' || item.approved === false && !item.error) {
+      approval.status = 'denied';
+      approval.decision = 'deny';
+      approval.result = item.result || 'Tool call denied by the user.';
+    } else {
+      AgentUI.completeApproval(approval, item.result != null ? item.result : (item.error || ''), !!(item.isError || item.error));
+    }
+    updateApprovalCard(approval);
+  }
+
+  function promptToolApproval(name, args, toolCall) {
+    return new Promise(resolve => {
+      const box = BMUtil.el('div', { class: 'tool-approval glass' }, [
+        BMUtil.el('div', { class: 'tool-approval-title', text: 'MCP tool call needs approval' }),
+        BMUtil.el('div', { class: 'tool-approval-name', text: name || 'tool' }),
+        BMUtil.el('div', { class: 'tool-approval-args', text: JSON.stringify(args || {}, null, 2) })
+      ]);
+      const done = (decision) => { box.remove(); resolve(decision); };
+      box.appendChild(BMUtil.el('div', { class: 'tool-approval-actions' }, [
+        BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Allow once', onclick: () => done('once') }),
+        BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Always allow', onclick: () => done('always') }),
+        BMUtil.el('button', { class: 'btn btn-danger btn-sm', text: 'Deny', onclick: () => done('deny') })
+      ]));
+      $('chat-messages').appendChild(box);
+      $('chat-messages').scrollTop = $('chat-messages').scrollHeight;
+    });
   }
 
   function updateStats(m) {
@@ -502,12 +1304,30 @@ const ChatView = (() => {
   }
 
   function wireSide() {
-    $('chat-search').addEventListener('input', BMUtil.debounce(() => renderConvList(), 200));
+    $('chat-search').addEventListener('input', BMUtil.debounce(async () => {
+      const q = ($('chat-search').value || '').trim();
+      if (!q) {
+        state.searchHits = null;
+        renderConvList();
+        return;
+      }
+      try { state.searchHits = await window.Bridge.chat.search(q); }
+      catch (_) { state.searchHits = []; }
+      renderConvList();
+    }, 180));
     $('thinking-toggle').addEventListener('click', () => {
       const c = $('thinking-content');
       c.style.display = c.style.display === 'none' ? 'block' : 'none';
     });
   }
 
-  return { init };
+  return {
+    init,
+    newConversation: () => newConv(),
+    focusComposer: () => { const el = $('composer-input'); if (el) el.focus(); }
+  };
 })();
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { ChatView, AgentUI };
+}

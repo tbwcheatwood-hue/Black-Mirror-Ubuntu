@@ -13,6 +13,32 @@
  */
 const { findExecutable, findInstalledBinary } = require('../core/util');
 
+/** Split a CLI flag string, honouring simple single/double quotes. */
+function splitArgs(text) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) { quote = null; continue; }
+      if (ch === '\\' && i + 1 < s.length) { cur += s[++i]; continue; }
+      cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+    } else if (ch === '\\' && i + 1 < s.length) {
+      cur += s[++i];
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 /**
  * Parameter schema shared by all engines (used to build the Settings UI).
  * Each field: id, label, type, min, max, step, default, engineKey.
@@ -33,10 +59,12 @@ const PARAM_SCHEMA = [
   { id: 'useMmap', label: 'Memory-map model file', type: 'bool', default: true },
   { id: 'flashAttention', label: 'Flash attention', type: 'bool', default: false },
   { id: 'thinkingMode', label: 'Thinking mode', type: 'enum', options: ['auto', 'on', 'off'], default: 'auto' },
+  { id: 'toolCalling', label: 'Tool calling (--jinja)', type: 'bool', default: true },
   { id: 'cpuMoeLayers', label: 'CPU expert offload (MoE layers, 0=off)', type: 'int', min: 0, max: 999, step: 1, default: 0 },
   { id: 'mainGpu', label: 'Main GPU index (--main-gpu, -1 = engine default)', type: 'int', min: -1, max: 16, step: 1, default: -1 },
   { id: 'tensorSplit', label: 'Tensor split (comma ratios, e.g. 3,1)', type: 'string', default: '' },
   { id: 'splitMode', label: 'Multi-GPU split mode', type: 'enum', options: ['none', 'layer', 'row'], default: 'none' },
+  { id: 'gpuDeviceIds', label: 'Visible GPU indices (0,1 → CUDA/HIP/Vulkan visibility env)', type: 'string', default: '' },
   { id: 'gpuDevices', label: 'GPU devices (--device, engine-specific names)', type: 'string', default: '' },
   { id: 'mmprojPath', label: 'Multimodal projector (mmproj file)', type: 'path', default: null },
   { id: 'extraArgs', label: 'Extra launch arguments (advanced, space-separated)', type: 'string', default: '' }
@@ -48,6 +76,33 @@ class EngineError extends Error {
     this.name = 'EngineError';
     this.code = code || 'engine';
   }
+}
+
+/** Parse a comma/space separated GPU index list ("0,1" or "1 2"). */
+function parseGpuDeviceIndices(value) {
+  if (Array.isArray(value)) return value.map(Number).filter(n => Number.isInteger(n) && n >= 0);
+  return String(value == null ? '' : value)
+    .split(/[,\s]+/)
+    .map(s => s.trim())
+    .filter(s => /^\d+$/.test(s))
+    .map(Number);
+}
+
+/**
+ * Environment variables that restrict an engine backend to selected GPU
+ * indices. llama.cpp respects CUDA_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES and
+ * GGML_VK_VISIBLE_DEVICES (Vulkan); an empty/invalid selection emits nothing.
+ */
+function gpuSelectionEnv(engine, params) {
+  const ids = parseGpuDeviceIndices(params && (params.gpuDeviceIds ?? params.visibleGpuIds));
+  if (!ids.length) return {};
+  const accel = String((engine && engine.acceleration) || '').toLowerCase();
+  const id = String((engine && engine.id) || '').toLowerCase();
+  const joined = ids.join(',');
+  if (accel.includes('cuda') || id.includes('cuda')) return { CUDA_VISIBLE_DEVICES: joined };
+  if (accel.includes('rocm') || accel.includes('hip') || id.includes('rocm')) return { HIP_VISIBLE_DEVICES: joined };
+  if (accel.includes('vulkan') || id.includes('vulkan')) return { GGML_VK_VISIBLE_DEVICES: joined };
+  return {};
 }
 
 /** Family: llama.cpp — llama-server with CLI flags. */
@@ -105,7 +160,16 @@ class LlamaCppAdapter {
     const p = params || {};
     const num = (v, dflt) => (typeof v === 'number' && !isNaN(v) ? v : dflt);
     const args = ['-m', modelPath, '--host', network.bind, '--port', String(network.port)];
-    const jinja = this._flag('jinja', '--jinja');
+    // Default flags registered with a custom binary apply before explicit
+    // profile flags, so a user's launch/profile parameters can override them.
+    if (this.installed && this.installed.customDefaultFlags) {
+      args.push(...splitArgs(this.installed.customDefaultFlags));
+    }
+    // Tool calling needs llama.cpp's Jinja chat-template path so the model
+    // receives tool definitions and emits OpenAI-format tool_calls. Enabled
+    // by default; an explicit toolCalling:false keeps the legacy template.
+    const toolCalling = p.toolCalling !== false;
+    const jinja = toolCalling ? this._flag('jinja', '--jinja') : null;
     if (jinja) args.push(...jinja);
 
     args.push('--ctx-size', String(num(p.contextLength, 8192)));
@@ -117,10 +181,14 @@ class LlamaCppAdapter {
       const par = this._flag('parallelSlots', '--parallel', p.parallelSlots);
       if (par) args.push(...par);
     }
-    if (p.kvCacheType && p.kvCacheType !== 'f16') {
-      const k = this._flag('kvCacheK', '--cache-type-k', p.kvCacheType);
+    const kType = p.kvCacheTypeK || p.kvCacheType;
+    const vType = p.kvCacheTypeV || p.kvCacheType;
+    if (kType && kType !== 'f16') {
+      const k = this._flag('kvCacheK', '--cache-type-k', kType);
       if (k) args.push(...k);
-      const v = this._flag('kvCacheV', '--cache-type-v', p.kvCacheType);
+    }
+    if (vType && vType !== 'f16') {
+      const v = this._flag('kvCacheV', '--cache-type-v', vType);
       if (v) args.push(...v);
     }
     if (p.useMmap === false) args.push('--no-mmap');
@@ -142,8 +210,8 @@ class LlamaCppAdapter {
       if (rs) args.push(...rs);
       const rb = this._flag('reasoningBudget', '--reasoning-budget', 0);
       if (rb) args.push(...rb);
-      // Always keep jinja so chat_template_kwargs / budget interact with templates.
-      if (!args.includes('--jinja')) {
+      // Keep jinja for chat_template_kwargs / budget when tool calling is on.
+      if (toolCalling && !args.includes('--jinja')) {
         const jinjaOff = this._flag('jinja', '--jinja');
         if (jinjaOff) args.push(...jinjaOff);
       }
@@ -176,6 +244,14 @@ class LlamaCppAdapter {
       for (const a of String(p.extraArgs).split(/\s+/).filter(Boolean)) args.push(a);
     }
     return args;
+  }
+
+  /**
+   * Backend-specific environment for the spawned process. GPU selection uses
+   * the visibility variables understood by CUDA, ROCm/HIP and Vulkan builds.
+   */
+  buildServerEnv(network, dataDir, params, descriptor) {
+    return gpuSelectionEnv(descriptor || this.d, params || {});
   }
 
   /**
@@ -244,7 +320,11 @@ class OllamaAdapter {
     throw new EngineError('Ollama not found. Install it (Inference Engines → Install) or set a custom path.', 'binary-missing');
   }
 
-  buildServerArgs() { return ['serve']; }
+  buildServerArgs() {
+    const args = ['serve'];
+    if (this.installed && this.installed.customDefaultFlags) args.push(...splitArgs(this.installed.customDefaultFlags));
+    return args;
+  }
 
   /**
    * Isolate a Black Mirror-managed Ollama from any system install.
@@ -326,6 +406,7 @@ class LemonadeAdapter {
   buildServerArgs(modelName, params, network) {
     const args = ['serve'];
     if (network && network.port) args.push('--port', String(network.port));
+    if (this.installed && this.installed.customDefaultFlags) args.push(...splitArgs(this.installed.customDefaultFlags));
     if (network && network.bind && network.bind !== '127.0.0.1') args.push('--host', network.bind);
     if (params && params.extraArgs) {
       for (const a of String(params.extraArgs).split(/\s+/).filter(Boolean)) args.push(a);
@@ -442,4 +523,4 @@ function createAdapter(descriptor, installed, capabilities) {
   return new Cls(descriptor, installed, capabilities);
 }
 
-module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES };
+module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES, parseGpuDeviceIndices, gpuSelectionEnv, splitArgs };

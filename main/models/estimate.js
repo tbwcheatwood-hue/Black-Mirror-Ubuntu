@@ -21,7 +21,11 @@ const BPW = {
   TQ1_0: 1.69, TQ2_0: 2.06, MXFP4: 4.25
 };
 
-const KV_BYTES = { f16: 2, bf16: 2, q8_0: 1, q4_0: 0.5 };
+// llama.cpp KV-cache block formats: q8_0 stores 32 values in 34 bytes
+// (8.5 bits/value), q4_0 stores 32 values in 18 bytes (4.5 bits/value).
+// Using the real block sizes matters: q8_0 is ~53% of f16, not exactly 50%.
+const KV_BITS = { f16: 16, bf16: 16, q8_0: 8.5, q4_0: 4.5 };
+const KV_BYTES = Object.fromEntries(Object.entries(KV_BITS).map(([k, bits]) => [k, bits / 8]));
 
 function bitsPerWeight(quant) {
   if (!quant) return null;
@@ -53,9 +57,15 @@ function estimateMemory(model, opts = {}) {
   const ctx = opts.contextLength || model.ctxTrain || 4096;
   const weights = model.sizeBytes || 0;
   const layers = model.nLayers || 0;
-  const kvPerTokenPerLayer = kvBytesPerTokenPerLayer(model, opts.kvCacheType);
+  const kvCacheType = KV_BYTES[opts.kvCacheType] ? opts.kvCacheType : 'f16';
+  const kvPerTokenPerLayer = kvBytesPerTokenPerLayer(model, kvCacheType);
   const kvTotalPerToken = layers * kvPerTokenPerLayer;
   const kv = kvTotalPerToken * ctx;
+  // Baseline f16 cache lets the UI show the real saving from q8_0/q4_0.
+  const kvF16PerToken = layers * kvBytesPerTokenPerLayer(model, 'f16');
+  const kvBytesF16 = kvF16PerToken * ctx;
+  const kvSavingsBytes = Math.max(0, kvBytesF16 - kv);
+  const kvSavingsPct = kvBytesF16 > 0 ? Number(((kvSavingsBytes / kvBytesF16) * 100).toFixed(1)) : 0;
   // Compute buffers: llama.cpp graph reserves scale with context and arch;
   // a pragmatic constant of 0.75–2 GB covers most modern models.
   const isMoE = model.isMoE;
@@ -67,6 +77,11 @@ function estimateMemory(model, opts = {}) {
   return {
     weightsBytes: weights + mmproj,
     kvBytes: kv,
+    kvBytesF16,
+    kvSavingsBytes,
+    kvSavingsPct,
+    kvCacheType,
+    kvBitsPerElement: KV_BITS[kvCacheType],
     computeBufBytes: overhead,
     overheadBytes: overhead, // legacy field name
     mmprojBytes: mmproj,
@@ -82,6 +97,35 @@ function estimateMemory(model, opts = {}) {
 }
 
 /**
+ * Largest context that fits within availableBytes under the same estimate
+ * model used before launch. Returns 0 when even a 1-token context cannot fit,
+ * or null when no budget was supplied. This is a ceiling estimate, not a
+ * measurement and never blocks the user.
+ */
+function maxContextForMemory(model, availableBytes, opts = {}) {
+  const budget = Number(availableBytes);
+  if (!Number.isFinite(budget) || budget <= 0) return null;
+  const ctxTrain = Math.max(1, Number(opts.ctxTrain || model.ctxTrain || 131072));
+  const kvCacheType = KV_BYTES[opts.kvCacheType] ? opts.kvCacheType : 'f16';
+  const slots = Math.max(1, Number(opts.parallelSlots) || 1);
+  const mmprojBytes = opts.mmprojBytes || 0;
+  const fits = ctx => {
+    const est = estimateMemory({ ...model, ctxTrain }, { contextLength: ctx, kvCacheType, mmprojBytes });
+    const needed = est.weightsBytes + est.kvBytes * slots + est.computeBufBytes;
+    return needed <= budget;
+  };
+  if (fits(ctxTrain)) return ctxTrain;
+  if (!fits(1)) return 0;
+  let lo = 1;
+  let hi = ctxTrain;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid; else hi = mid - 1;
+  }
+  return lo;
+}
+
+/**
  * Pre-load assessment. Returns a structured warning, never a block.
  * @param {object} model  gguf summary
  * @param {object} memory estimateMemory() result
@@ -89,12 +133,20 @@ function estimateMemory(model, opts = {}) {
  * @param {number} contextLength chosen context
  * @param {number} parallelSlots n_parallel value (scales KV cache)
  */
-function assess(model, memory, avail, contextLength, parallelSlots = 1) {
+function assess(model, memory, avail, contextLength, parallelSlots = 1, opts = {}) {
   const notes = [];
   let level = 'ok';
   const need = memory.totalBytes * Math.max(1, parallelSlots * 0.92 + 0.08); // KV shared but not fully
   const free = avail.freeBytes ?? avail.totalBytes ?? 0;
   const ratio = avail.totalBytes ? need / avail.totalBytes : null;
+  const kvCacheType = (opts && opts.kvCacheType) || memory.kvCacheType || 'f16';
+  const requestedCtx = Number(contextLength) || 0;
+  const maxContextTokens = maxContextForMemory(model, free, {
+    kvCacheType,
+    parallelSlots,
+    mmprojBytes: memory.mmprojBytes || 0
+  });
+  const ctxTrain = model.ctxTrain || null;
 
   if (free && need > free * 0.95) {
     level = 'danger';
@@ -105,6 +157,11 @@ function assess(model, memory, avail, contextLength, parallelSlots = 1) {
   } else if (ratio !== null && ratio > 0.7) {
     level = 'caution';
     notes.push(`Estimated ${fmtGB(need)} is a large share of your ${fmtGB(avail.totalBytes)} RAM. Close other heavy applications before loading.`);
+  }
+
+  if (maxContextTokens != null && requestedCtx > maxContextTokens) {
+    if (level === 'ok') level = 'warning';
+    notes.push(`Requested context ${requestedCtx.toLocaleString()} tokens exceeds the estimated ceiling of ${maxContextTokens.toLocaleString()} tokens for ${fmtGB(free)} free memory (${kvCacheType} KV cache). Reduce context, quantize the KV cache, or free memory.`);
   }
 
   if (avail.totalBytes && avail.totalBytes < 8 * 1024 ** 3) {
@@ -130,6 +187,14 @@ function assess(model, memory, avail, contextLength, parallelSlots = 1) {
   return {
     level, need, free, notes,
     fitsProbably: level !== 'danger',
+    maxContextTokens,
+    maxContextCeiling: maxContextTokens,
+    maxContextLimitedBy: maxContextTokens == null ? null : (ctxTrain && maxContextTokens >= ctxTrain ? 'training context' : 'available memory'),
+    requestedContextTokens: requestedCtx,
+    requestedContextExceedsCeiling: maxContextTokens != null && requestedCtx > maxContextTokens,
+    kvCacheType,
+    kvSavingsBytes: memory.kvSavingsBytes || 0,
+    kvSavingsPct: memory.kvSavingsPct || 0,
     estimateBasis: 'file size (quantized weights) + KV cache model + graph overhead allowance — an estimate, not a measurement'
   };
 }
@@ -138,4 +203,4 @@ function fmtGB(b) {
   return (b / (1024 ** 3)).toFixed(1) + ' GB';
 }
 
-module.exports = { BPW, KV_BYTES, bitsPerWeight, estimateMemory, assess, kvBytesPerTokenPerLayer };
+module.exports = { BPW, KV_BITS, KV_BYTES, bitsPerWeight, estimateMemory, maxContextForMemory, assess, kvBytesPerTokenPerLayer };

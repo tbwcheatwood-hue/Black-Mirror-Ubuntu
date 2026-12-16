@@ -31,6 +31,9 @@
         <button class="nav-item" data-view="settings"><span class="nav-ico">⚙</span> Settings</button>
       </nav>
       <div class="sidebar-foot">
+        <button id="btn-command-palette" class="command-trigger" title="Command palette (Ctrl+K)">
+          <span>⌘ Commands</span><kbd>Ctrl K</kbd>
+        </button>
         <div id="api-endpoint-chip" class="chip mono" title="Current API endpoint">—</div>
         <div class="brand-version mono">v1.2.2</div>
       </div>
@@ -52,6 +55,12 @@
                   <select id="chat-model-select" title="Model served by the current server"></select>
                 </div>
                 <div id="chat-server-badge" class="badge badge-off">no server</div>
+                <button id="btn-agent-toggle" class="agent-toggle" type="button" aria-pressed="false" title="Use MCP tools from tim-mcp-bridge in this chat">
+                  <span class="agent-toggle-dot"></span><span class="agent-toggle-label">Agent Mode</span>
+                </button>
+                <button id="mcp-bridge-status" class="mcp-bridge-status disconnected" type="button" title="MCP bridge status">
+                  <span class="mcp-status-dot off"></span><span class="mcp-status-label">tim-mcp-bridge: Disconnected</span>
+                </button>
                 <div class="spacer"></div>
                 <div id="chat-stats" class="chat-stats mono"></div>
               </div>
@@ -65,12 +74,19 @@
               <div id="composer-warn" class="composer-warn hidden"></div>
               <div class="composer-row">
                 <button id="btn-attach" class="btn btn-ghost" title="Attach text or image">📎</button>
-                <input id="attach-input" type="file" multiple class="hidden" accept=".txt,.md,.json,.csv,.py,.js,.ts,.log,.xml,.yaml,.yml,image/*" />
+                <input id="attach-input" type="file" multiple class="hidden" accept=".txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.c,.h,.cc,.cpp,.hpp,.cs,.java,.go,.rs,.rb,.php,.sh,.bash,.sql,.html,.htm,.css,.scss,.xml,.yaml,.yml,.toml,.ini,.cfg,.conf,.env,image/*" />
                 <textarea id="composer-input" rows="1" placeholder="Speak into the mirror…  (Enter to send, Shift+Enter for newline)"></textarea>
                 <button id="btn-send" class="btn btn-primary">Send</button>
                 <button id="btn-stop" class="btn btn-danger hidden">■ Stop</button>
               </div>
               <div id="attachments-preview" class="attachments-preview"></div>
+              <div id="context-budget" class="context-budget" title="Estimated token use of system prompt + attachments + chat history against the active context size">
+                <div class="context-budget-head">
+                  <span>Context budget</span>
+                  <span id="context-budget-text" class="mono">—</span>
+                </div>
+                <div class="context-budget-track"><div id="context-budget-fill" class="context-budget-fill"></div></div>
+              </div>
             </footer>
           </div>
           <aside class="chat-side glass">
@@ -99,6 +115,51 @@
           <label class="check"><input type="checkbox" id="lib-fav" /> Favorites only</label>
           <div id="lib-summary" class="mono dim"></div>
         </div>
+        <details id="hf-panel" class="panel glass hf-panel">
+          <summary><strong>Hugging Face GGUF Hub</strong> <span class="dim small">Search, check memory fit, download with resume + SHA256</span></summary>
+          <div class="library-toolbar hf-toolbar">
+            <input id="hf-query" type="search" placeholder="Search Hugging Face GGUF models…" />
+            <select id="hf-param" aria-label="Parameter size filter">
+              <option value="">Any parameter size</option>
+              <option value="0.5B">0.5B</option>
+              <option value="1B">1B</option>
+              <option value="1.5B">1.5B</option>
+              <option value="3B">3B</option>
+              <option value="4B">4B</option>
+              <option value="7B">7B</option>
+              <option value="8B">8B</option>
+              <option value="13B">13B</option>
+              <option value="14B">14B</option>
+              <option value="30B">30B</option>
+              <option value="32B">32B</option>
+              <option value="70B">70B</option>
+            </select>
+            <select id="hf-quant" aria-label="Quantization filter">
+              <option value="">Any quant</option>
+              <option value="Q8_0">Q8_0</option>
+              <option value="Q6_K">Q6_K</option>
+              <option value="Q5_K_M">Q5_K_M</option>
+              <option value="Q4_K_M">Q4_K_M</option>
+              <option value="Q4_K_S">Q4_K_S</option>
+              <option value="Q4_0">Q4_0</option>
+              <option value="Q3_K_M">Q3_K_M</option>
+              <option value="IQ3_XS">IQ3_XS</option>
+              <option value="IQ2_XS">IQ2_XS</option>
+              <option value="Q2_K">Q2_K</option>
+              <option value="F16">F16</option>
+              <option value="BF16">BF16</option>
+            </select>
+            <button id="btn-hf-search" class="btn btn-primary">Search HF</button>
+          </div>
+          <div class="hf-dest-row">
+            <span class="small dim">Download to:</span>
+            <select id="hf-dest"></select>
+            <button id="btn-hf-choose-dest" class="btn btn-ghost btn-sm">Choose folder…</button>
+            <span id="hf-fit-context" class="small dim mono"></span>
+          </div>
+          <div id="hf-results" class="hf-results"><div class="dim small">Search the Hub for GGUF models. Filter by parameter size or quantization, then open a repository to see memory-fit badges and download files.</div></div>
+          <div id="hf-downloads" class="hf-downloads"></div>
+        </details>
         <div id="library-grid" class="library-grid"></div>
         <div id="scan-dirs" class="scan-dirs"></div>
       </section>
@@ -241,7 +302,7 @@
           <div class="panel glass">
             <h3>Network & API</h3>
             <div id="settings-network"></div>
-            <p class="dim small">Bind 127.0.0.1 keeps the API private to this machine. Bind 0.0.0.0 exposes the API to your local network — any device that can reach this computer could use your models. There is no authentication by design; change the bind only on trusted networks.</p>
+            <p class="dim small">Bind 127.0.0.1 keeps direct model servers private to this machine. Bind 0.0.0.0 exposes those servers to your local network without authentication; change the bind only on trusted networks. The unified gateway has its own bind and optional Bearer API key in the gateway panel.</p>
           </div>
           <div class="panel glass">
             <h3>Default inference parameters</h3>
@@ -252,12 +313,26 @@
             <div id="settings-chat"></div>
           </div>
           <div class="panel glass">
+            <h3>MCP tools</h3>
+            <div id="settings-mcp"></div>
+            <p class="dim small">Model Context Protocol servers add tools the model can call. Every call asks for approval in chat unless you choose Always Allow. Transport configs are stored locally in config.json.</p>
+          </div>
+          <div class="panel glass">
             <h3>Diagnostics</h3>
             <div id="settings-diag"></div>
           </div>
         </div>
       </section>
     </main>
+  </div>
+
+  <div id="command-palette" class="command-palette hidden" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="command-palette-box glass">
+      <div class="command-palette-head"><span>Command palette</span><kbd>Esc</kbd></div>
+      <input id="command-palette-input" type="text" placeholder="Type a command…" autocomplete="off" spellcheck="false" />
+      <div id="command-palette-list" class="command-palette-list"></div>
+      <div class="command-palette-foot"><span>↑↓ navigate</span><span>↵ run</span><span>Esc close</span></div>
+    </div>
   </div>
 
   <div id="toasts"></div>
@@ -267,8 +342,16 @@
   <script src="vendor/highlight.min.js"></script>
   <script src="js/util.js"></script>
   <script src="js/streamclient.js"></script>
+  <script src="js/contextbudget.js"></script>
+  <script src="js/toolloop.js"></script>
+  <script src="js/virtual.js"></script>
+  <script src="js/logtail.js"></script>
+  <script src="js/bridge-mock.js"></script>
+  <script src="js/bridge-http.js"></script>
   <script src="js/bridge.js"></script>
+  <script src="js/agentloop.js"></script>
   <script src="js/markdown.js"></script>
+  <script src="js/commandpalette.js"></script>
   <script src="js/views/chat.js"></script>
   <script src="js/views/library.js"></script>
   <script src="js/views/engines.js"></script>

@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
   setParams: (patch) => invoke('config:setParams', patch),
   pickDirectory: () => invoke('dialog:directory'),
   pickFile: () => invoke('dialog:file'),
+  pickExecutable: () => invoke('dialog:executable'),
   openDataDir: () => invoke('shell:dataDir'),
 
   // model library
@@ -40,7 +41,16 @@ contextBridge.exposeInMainWorld('blackMirror', {
     getProfile: (p) => invoke('library:getProfile', p),
     saveProfile: (p, prof) => invoke('library:saveProfile', p, prof),
     deleteProfile: (p) => invoke('library:deleteProfile', p),
-    assess: (p, contextLength, slots) => invoke('library:assess', p, contextLength, slots)
+    assess: (p, contextLength, slots, opts) => invoke('library:assess', p, contextLength, slots, opts),
+    linkMmproj: (modelPath, mmprojPath) => invoke('library:linkMmproj', modelPath, mmprojPath),
+    hfSearch: (opts) => invoke('library:hfSearch', opts),
+    hfRepoFiles: (repoId, opts) => invoke('library:hfRepoFiles', repoId, opts),
+    hfEstimate: (file, opts) => invoke('library:hfEstimate', file, opts),
+    hfDownloadStart: (opts) => invoke('library:hfDownloadStart', opts),
+    hfDownloadPause: (id) => invoke('library:hfDownloadPause', id),
+    hfDownloadCancel: (id) => invoke('library:hfDownloadCancel', id),
+    hfDownloadResume: (id) => invoke('library:hfDownloadResume', id),
+    hfDownloads: () => invoke('library:hfDownloads')
   },
 
   // engines
@@ -51,6 +61,9 @@ contextBridge.exposeInMainWorld('blackMirror', {
     install: (id) => invoke('engines:install', id),
     uninstall: (id, tag) => invoke('engines:uninstall', id, tag),
     setActive: (id, tag) => invoke('engines:setActive', id, tag),
+    rollback: (id, tag) => invoke('engines:rollback', id, tag),
+    registerCustomBinary: (id, opts) => invoke('engines:registerCustomBinary', id, opts),
+    clearCustomBinary: (id) => invoke('engines:clearCustomBinary', id),
     setCustomPath: (id, p) => invoke('engines:setCustomPath', id, p),
     updateSettings: (id, s) => invoke('engines:updateSettings', id, s),
     paramSchema: () => invoke('engines:paramSchema')
@@ -63,6 +76,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
     start: (opts) => invoke('servers:start', opts),
     stop: (id) => invoke('servers:stop', id),
     restart: (id) => invoke('servers:restart', id),
+    retryLowerNgl: (id, opts) => invoke('servers:retryLowerNgl', id, opts),
     logs: (id) => invoke('servers:logs', id),
     engineModels: (engineId, override) => invoke('servers:engineModels', engineId, override),
     addRemote: (opts) => invoke('servers:addRemote', opts),
@@ -70,8 +84,26 @@ contextBridge.exposeInMainWorld('blackMirror', {
     testRemote: (idOrUrl) => invoke('servers:testRemote', idOrUrl)
   },
 
+  // unified OpenAI-compatible gateway
+  gateway: {
+    status: () => invoke('gateway:status'),
+    start: () => invoke('gateway:start'),
+    stop: () => invoke('gateway:stop'),
+    restart: () => invoke('gateway:restart'),
+    applyConfig: () => invoke('gateway:applyConfig'),
+    generateKey: () => invoke('gateway:generateKey'),
+    rotateKey: () => invoke('gateway:rotateKey'),
+    clearKey: () => invoke('gateway:clearKey')
+  },
+
   // monitoring
   monitorSample: () => invoke('monitor:sample'),
+
+  // GPU inventory + multi-GPU auto-balance
+  gpu: {
+    inventory: () => invoke('gpu:inventory'),
+    autoBalance: (opts) => invoke('gpu:autoBalance', opts)
+  },
 
   // compatibility lab
   lab: {
@@ -84,7 +116,8 @@ contextBridge.exposeInMainWorld('blackMirror', {
   // recommended profiles
   profiles: {
     list: (opts) => invoke('profiles:list', opts),
-    goals: () => invoke('profiles:goals')
+    goals: () => invoke('profiles:goals'),
+    saveOptimalProfile: (opts) => invoke('profiles:saveOptimalProfile', opts)
   },
 
   // diagnostics
@@ -97,30 +130,55 @@ contextBridge.exposeInMainWorld('blackMirror', {
     checkUpdate: (id) => invoke('engines:checkUpdate', id)
   },
 
+  // headless daemon / systemd user service controls
+  daemon: {
+    status: () => invoke('daemon:status'),
+    service: (action, opts) => invoke('daemon:service', action, opts)
+  },
+
   // conversations
   chat: {
     list: () => invoke('chat:list'),
     get: (id) => invoke('chat:get', id),
     create: (opts) => invoke('chat:create', opts),
-    append: (id, msg) => invoke('chat:append', id, msg),
+    append: (id, msg, opts) => invoke('chat:append', id, msg, opts),
     updateMessage: (id, msgId, patch) => invoke('chat:updateMessage', id, msgId, patch),
+    editMessage: (id, msgId, patch, opts) => invoke('chat:editMessage', id, msgId, patch, opts),
+    selectVariant: (id, msgId, action) => invoke('chat:selectVariant', id, msgId, action),
     truncateFrom: (id, msgId, opts) => invoke('chat:truncateFrom', id, msgId, opts),
     setMeta: (id, patch) => invoke('chat:setMeta', id, patch),
     remove: (id) => invoke('chat:remove', id),
     search: (q) => invoke('chat:search', q)
   },
 
+  // MCP tools
+  mcp: {
+    list: () => invoke('mcp:list'),
+    refresh: () => invoke('mcp:refresh'),
+    tools: () => invoke('mcp:tools'),
+    status: () => invoke('mcp:status'),
+    connect: (url, token) => invoke('mcp:connect', url, token),
+    oauthConnect: () => invoke('mcp:oauthConnect'),
+    disconnect: () => invoke('mcp:disconnect'),
+    listTools: () => invoke('mcp:listTools'),
+    callTool: (name, args, opts) => invoke('mcp:callTool', name, args, opts),
+    setServers: (servers) => invoke('mcp:setServers', servers),
+    setApproval: (name, allowed) => invoke('mcp:setApproval', name, allowed)
+  },
+
   // benchmark
   bench: {
     results: () => invoke('bench:results'),
     run: (cfg) => invoke('bench:run', cfg),
+    runSweep: (cfg) => invoke('bench:runSweep', cfg),
+    csv: (ids) => invoke('bench:csv', ids),
     remove: (id) => invoke('bench:remove', id),
     trackPid: (pid) => ipcRenderer.send('bench:track-pid', pid)
   },
 
   // push events from main
   on: (channel, handler) => {
-    const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'bench-progress', 'recovery-report', 'lab-progress'];
+    const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'library-download-progress', 'bench-progress', 'recovery-report', 'lab-progress', 'gateway-event', 'mcp-event'];
     if (!allowed.includes(channel)) throw new Error(`channel not allowed: ${channel}`);
     const wrapped = (_e, payload) => handler(payload);
     ipcRenderer.on(channel, wrapped);
@@ -129,7 +187,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
 
   platform: process.platform,
   versions: {
-    app: '1.2.1',
+    app: '1.2.2',
     electron: process.versions.electron || null,
     node: process.versions.node || null
   }

@@ -2,18 +2,55 @@
 /* Servers view: launch form, lifecycle controls, live logs, external processes. */
 const ServersView = (() => {
   const $ = id => document.getElementById(id);
-  const state = { servers: [], paramSchema: [], config: null, selectedId: null, logTimer: null };
+  const state = { servers: [], gateway: null, paramSchema: [], config: null, selectedId: null, logTimer: null, logTail: null };
 
   async function init() {
     state.config = await window.Bridge.getConfig();
     state.paramSchema = await window.Bridge.engines.paramSchema();
+    if (window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function') {
+      try { state.gateway = await window.Bridge.gateway.status(); } catch (_) { /* gateway optional in previews */ }
+    }
     $('btn-new-server').addEventListener('click', showLaunchForm);
     $('btn-connect-remote').addEventListener('click', showRemoteForm);
     await reload();
     window.Bridge.on('server-state', onServerState);
     window.Bridge.on('server-event', onServerEvent);
     window.Bridge.on('server-log', onServerLog);
+    if (window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function') {
+      window.Bridge.on('gateway-event', onGatewayEvent);
+    }
+    window.Bridge.on('monitor-sample', renderGpuWarnings);
+    setupGpuWarnings();
+    try { const sample = await window.Bridge.monitorSample(); if (sample) renderGpuWarnings(sample); } catch (_) { /* preview */ }
     onServerState(await window.Bridge.servers.list());
+  }
+
+  async function onGatewayEvent() {
+    try {
+      if (window.Bridge.gateway && window.Bridge.gateway.status) state.gateway = await window.Bridge.gateway.status();
+    } catch (_) { /* keep last known state */ }
+    render();
+  }
+
+  function setupGpuWarnings() {
+    if ($('server-gpu-warnings')) return;
+    const grid = $('servers-grid');
+    if (!grid) return;
+    grid.parentNode.insertBefore(BMUtil.el('div', { id: 'server-gpu-warnings', style: 'margin-bottom:10px' }), grid);
+  }
+
+  function renderGpuWarnings(sample) {
+    const box = $('server-gpu-warnings');
+    if (!box) return;
+    const warnings = (sample && sample.gpu && sample.gpu.warnings) || [];
+    if (!warnings.length) { box.innerHTML = ''; return; }
+    box.innerHTML = '';
+    for (const w of warnings) {
+      box.appendChild(BMUtil.el('div', { class: `assess-box assess-${w.severity === 'danger' ? 'danger' : 'warning'}`, style: 'margin-bottom:6px;font-size:12px' }, [
+        BMUtil.el('strong', { text: w.type === 'thermal' ? '⚠ GPU thermal warning: ' : '⚠ GPU VRAM warning: ' }),
+        BMUtil.el('span', { text: w.message || '' })
+      ]));
+    }
   }
 
   /* ---------- remote endpoint connect (never owned) ---------- */
@@ -55,7 +92,13 @@ const ServersView = (() => {
   }
 
   function onServerEvent(e) {
-    if (e.event === 'server-exit') {
+    if (e.event === 'server-oom') {
+      toast(`GPU out-of-memory (${e.backend || 'GPU'}) detected${e.suggestedGpuLayers != null ? ` — retry with -ngl ${e.suggestedGpuLayers}` : ''}`, 'warn');
+      reload();
+    } else if (e.event === 'server-oom-retry') {
+      toast(`Retrying after OOM: lowering -ngl ${e.fromGpuLayers} → ${e.toGpuLayers} (attempt ${e.attempt}/${e.maxRetries})`, 'warn');
+      reload();
+    } else if (e.event === 'server-exit') {
       reload();
     }
   }
@@ -66,7 +109,12 @@ const ServersView = (() => {
   }
 
   async function reload() {
-    state.servers = await window.Bridge.servers.list();
+    const gwPromise = window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function'
+      ? window.Bridge.gateway.status().catch(() => state.gateway)
+      : Promise.resolve(state.gateway);
+    const [servers, gateway] = await Promise.all([window.Bridge.servers.list(), gwPromise]);
+    state.servers = servers;
+    if (gateway) state.gateway = gateway;
     render();
     renderExternal();
   }
@@ -74,10 +122,57 @@ const ServersView = (() => {
   function render() {
     const grid = $('servers-grid');
     grid.innerHTML = '';
+    if (state.gateway) grid.appendChild(gatewayCard());
     if (!state.servers.length) {
       grid.appendChild(BMUtil.el('div', { class: 'dim', text: 'No servers. Use “Launch model server” to load a model from your library.' }));
     }
     for (const s of state.servers) grid.appendChild(card(s));
+  }
+
+  function gatewayCard() {
+    const g = state.gateway || {};
+    const running = !!g.running;
+    const c = BMUtil.el('div', { class: 'server-card glass gateway-card' });
+    const head = BMUtil.el('div', { class: 'server-head' }, [
+      BMUtil.el('span', { class: 'server-name', text: 'Unified OpenAI gateway' }),
+      BMUtil.el('span', { class: `badge ${running ? 'badge-on' : g.error ? 'badge-err' : ''}`, text: running ? 'running' : 'stopped' }),
+      BMUtil.el('span', { class: 'badge', text: g.authEnabled ? 'Bearer auth on' : 'auth off' }),
+      BMUtil.el('span', { class: 'badge', text: g.autoLoad ? 'auto-load on' : 'auto-load off' }),
+      running ? BMUtil.el('span', {
+        class: 'server-addr mono', text: g.baseUrl, title: 'Copy API base URL',
+        onclick: () => {
+          if (navigator.clipboard) navigator.clipboard.writeText(g.baseUrl).catch(() => {});
+          toast('Gateway URL copied', 'ok');
+        }
+      }) : null
+    ]);
+    c.appendChild(head);
+    c.appendChild(BMUtil.el('div', {
+      class: 'dim small',
+      text: running
+        ? `Routes /v1/models, /v1/chat/completions, /v1/completions and /v1/embeddings by model ID · idle unload ${g.idleTtlSeconds || 0}s · load timeout ${Math.round((g.requestTimeoutMs || 0) / 1000)}s`
+        : (g.error || 'Gateway is stopped. Start it here or configure it in Settings → Unified OpenAI gateway.')
+    }));
+    if (g.error && running) c.appendChild(BMUtil.el('div', { class: 'model-err small', text: g.error }));
+    const actions = BMUtil.el('div', { class: 'server-actions' });
+    const act = (label, fn, cls = 'btn-ghost') => {
+      const b = BMUtil.el('button', { class: `btn ${cls} btn-sm`, text: label, onclick: fn });
+      actions.appendChild(b);
+    };
+    if (running) {
+      act('■ Stop gateway', async () => {
+        try { await window.Bridge.gateway.stop(); toast('Gateway stopped', 'ok'); await reload(); }
+        catch (e) { toast(e.message, 'err'); }
+      }, 'btn-danger');
+    } else {
+      act('▶ Start gateway', async () => {
+        try { await window.Bridge.gateway.start(); toast('Gateway started', 'ok'); await reload(); }
+        catch (e) { toast(e.message, 'err'); }
+      }, 'btn-primary');
+    }
+    act('⚙ Gateway settings', () => { location.hash = 'settings'; });
+    c.appendChild(actions);
+    return c;
   }
 
   function card(s) {
@@ -94,6 +189,31 @@ const ServersView = (() => {
     ]);
     head.addEventListener('click', () => selectServer(s));
     c.appendChild(head);
+
+    if (s.oom) {
+      const warn = BMUtil.el('div', { class: 'assess-box assess-warning', style: 'margin:8px 0' });
+      warn.appendChild(BMUtil.el('strong', { text: `⚠ GPU out-of-memory (${s.oom.backend || 'GPU'})` }));
+      warn.appendChild(BMUtil.el('div', { class: 'small', text: s.oom.message || 'The engine reported a GPU memory allocation failure.' }));
+      if (s.canRetryLowerNgl && s.suggestedParams) {
+        const fromNgL = s.params && s.params.gpuLayers != null ? s.params.gpuLayers : '?';
+        const toNgL = s.suggestedParams.gpuLayers;
+        warn.appendChild(BMUtil.el('div', { class: 'small', text: `Current offload: ${fromNgL} layers. Suggested retry: ${toNgL} layers.` }));
+        warn.appendChild(BMUtil.el('button', {
+          class: 'btn btn-primary btn-sm', style: 'margin-top:6px',
+          text: `↘ Retry with -ngl ${toNgL}`,
+          onclick: async () => {
+            try {
+              await window.Bridge.servers.retryLowerNgl(s.id);
+              toast(`Restarted with -ngl ${toNgL}`, 'ok');
+              reload();
+            } catch (e) { toast(e.message, 'err'); }
+          }
+        }));
+      } else {
+        warn.appendChild(BMUtil.el('div', { class: 'small', text: 'No lower -ngl step is available (offload is already 0). Try a smaller model or lower context.' }));
+      }
+      c.appendChild(warn);
+    }
 
     const actions = BMUtil.el('div', { class: 'server-actions' });
     const act = (label, fn, cls = 'btn-ghost', disabled) => {
@@ -138,15 +258,27 @@ const ServersView = (() => {
     $('log-server-title').textContent = `${s.displayName || s.model} (${s.id})`;
     render();
     window.Bridge.servers.logs(s.id).then(lines => {
-      $('server-log').textContent = lines.join('\n') || '(no log lines yet)';
-      $('server-log').scrollTop = $('server-log').scrollHeight;
+      ensureLogTail().setLines(lines);
     });
   }
 
+  function ensureLogTail() {
+    if (!state.logTail) {
+      state.logTail = new LogTail({
+        limit: 2000,
+        render: lines => {
+          const pre = $('server-log');
+          if (!pre) return;
+          pre.textContent = lines.join('\n') || '(no log lines yet)';
+          pre.scrollTop = pre.scrollHeight;
+        }
+      });
+    }
+    return state.logTail;
+  }
+
   function appendLog(line) {
-    const pre = $('server-log');
-    pre.textContent += (pre.textContent ? '\n' : '') + line;
-    pre.scrollTop = pre.scrollHeight;
+    ensureLogTail().push(line);
   }
 
   async function renderExternal() {
@@ -185,6 +317,7 @@ const ServersView = (() => {
       }
       // model select (library models for gguf-path engines; server model list for ollama/lemonade)
       const modelSel = BMUtil.el('select');
+      let gpuRow = null;
       const fillModels = async () => {
         modelSel.innerHTML = '';
         const eng = usable.find(e => e.id === engineSel.value);
@@ -195,6 +328,7 @@ const ServersView = (() => {
         paramsGrid.style.display = attach ? 'none' : '';
         assessBox.style.display = attach ? 'none' : '';
         attachNote.style.display = attach ? '' : 'none';
+        if (gpuRow) gpuRow.style.display = attach ? 'none' : '';
         if (attach || eng.family === 'ollama' || eng.family === 'lemonade') {
           try {
             const list = await window.Bridge.servers.engineModels(eng.id, attach ? { port: Number(portInput.value) } : undefined);
@@ -239,6 +373,34 @@ const ServersView = (() => {
         const label = BMUtil.el('label', {}, [BMUtil.el('span', { text: f.label }), input]);
         paramsGrid.appendChild(label);
       }
+      // Multi-GPU helper: reads live per-card free VRAM from the monitor.
+      gpuRow = BMUtil.el('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 4px' });
+      const gpuInfo = BMUtil.el('span', { class: 'dim small', text: 'Multi-GPU: set GPU indices, --main-gpu, --tensor-split, or let auto-balance read live VRAM.' });
+      const autoGpuBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '⚖ Auto-balance GPUs' });
+      autoGpuBtn.addEventListener('click', async () => {
+        autoGpuBtn.disabled = true; autoGpuBtn.textContent = '⟳ Reading GPU telemetry…';
+        try {
+          const res = await window.Bridge.gpu.autoBalance();
+          if (!res || !res.tensorSplit) {
+            gpuInfo.textContent = (res && res.note) || 'No GPU VRAM telemetry is available.';
+            toast(gpuInfo.textContent, 'warn');
+            return;
+          }
+          if (inputs.tensorSplit) inputs.tensorSplit.value = res.tensorSplit;
+          if (inputs.mainGpu) inputs.mainGpu.value = String(res.mainGpu ?? 0);
+          if (inputs.splitMode) inputs.splitMode.value = 'layer';
+          if (inputs.gpuDeviceIds) inputs.gpuDeviceIds.value = (res.deviceIndices || []).join(',');
+          gpuInfo.textContent = `Split ${res.tensorSplit} across GPU(s) ${res.deviceIndices.join(', ')} by ${res.basis === 'free-vram' ? 'free VRAM' : 'total VRAM'}; main GPU ${res.mainGpu}. ${res.note || ''}`;
+          toast('Multi-GPU fields filled from live VRAM', 'ok');
+        } catch (e) {
+          gpuInfo.textContent = e.message;
+          toast(e.message, 'err');
+        } finally {
+          autoGpuBtn.disabled = false; autoGpuBtn.textContent = '⚖ Auto-balance GPUs';
+        }
+      });
+      gpuRow.appendChild(autoGpuBtn);
+      gpuRow.appendChild(gpuInfo);
       // populate mmproj candidates when a model is picked
       const refreshMmproj = async () => {
         if (!mmprojSel) return;
@@ -257,8 +419,12 @@ const ServersView = (() => {
         BMUtil.el('option', { value: '127.0.0.1', text: '127.0.0.1 — this machine only (recommended)' }),
         BMUtil.el('option', { value: '0.0.0.0', text: '0.0.0.0 — expose to LAN (no auth!)' })
       ]);
+      const idleDefault = state.config.gateway && state.config.gateway.idleTtlSeconds !== undefined
+        ? state.config.gateway.idleTtlSeconds : 600;
+      const idleInput = BMUtil.el('input', { type: 'number', min: 0, step: 1, value: idleDefault });
       netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'API port' }), portInput]));
       netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Network binding' }), bindSel]));
+      netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Idle unload after (s, 0 = never)' }), idleInput]));
 
       // assessment box
       const assessBox = BMUtil.el('div', { class: 'assess-box assess-ok' });
@@ -266,20 +432,36 @@ const ServersView = (() => {
         const model = models.find(m => m.path === modelSel.value);
         if (!model) { assessBox.className = 'assess-box assess-ok'; assessBox.textContent = 'Select a model to see the pre-load memory assessment.'; return; }
         try {
-          const { estimate, verdict } = await window.Bridge.library.assess(model.path, Number(inputs.contextLength.value) || 8192, Number(inputs.parallelSlots.value) || 1);
+          const assessOpts = {
+            kvCacheType: inputs.kvCacheType ? inputs.kvCacheType.value : 'f16',
+            flashAttention: !!(inputs.flashAttention && inputs.flashAttention.checked)
+          };
+          const { estimate, verdict } = await window.Bridge.library.assess(model.path, Number(inputs.contextLength.value) || 8192, Number(inputs.parallelSlots.value) || 1, assessOpts);
           assessBox.className = `assess-box assess-${verdict.level}`;
           assessBox.innerHTML = '';
           assessBox.appendChild(BMUtil.el('strong', { text: `${verdict.level === 'ok' ? '✓ Fits comfortably' : verdict.level === 'caution' ? '◔ Heavier load' : verdict.level === 'warning' ? '⚠ High memory pressure' : '⚠ Likely to fail'} — estimated ${BMUtil.formatBytes(verdict.need)} (free: ${BMUtil.formatBytes(verdict.free)})` }));
+          if (estimate && estimate.kvSavingsPct != null) {
+            assessBox.appendChild(BMUtil.el('div', { class: 'small', text: estimate.kvCacheType === 'f16' ? 'KV cache is f16 (baseline).' : `KV cache ${estimate.kvCacheType}: ${BMUtil.formatBytes(estimate.kvBytes)} (${estimate.kvSavingsPct}% smaller than f16 ${BMUtil.formatBytes(estimate.kvBytesF16)}).` }));
+          }
+          if (verdict.maxContextTokens != null) {
+            assessBox.appendChild(BMUtil.el('div', { class: 'small', text: `Estimated max context at current memory: ${verdict.maxContextTokens.toLocaleString()} tokens (limited by ${verdict.maxContextLimitedBy || 'available memory'}).` }));
+          }
+          if (verdict.requestedContextExceedsCeiling) {
+            assessBox.appendChild(BMUtil.el('div', { class: 'small model-err', text: `Requested context ${Number(inputs.contextLength.value).toLocaleString()} exceeds the estimated ceiling.` }));
+          }
           if (verdict.notes.length) assessBox.appendChild(BMUtil.el('ul', {}, verdict.notes.map(n => BMUtil.el('li', { text: n }))));
         } catch (_) { /* preview */ }
       };
       inputs.contextLength.addEventListener('change', assessNow);
       inputs.parallelSlots.addEventListener('change', assessNow);
+      if (inputs.kvCacheType) inputs.kvCacheType.addEventListener('change', assessNow);
+      if (inputs.flashAttention) inputs.flashAttention.addEventListener('change', assessNow);
       modelSel.addEventListener('change', assessNow);
 
       form.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Inference engine' }), engineSel]));
       form.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Model' }), modelSel]));
       form.appendChild(paramsGrid);
+      form.appendChild(gpuRow);
       form.appendChild(netGrid);
       form.appendChild(assessBox);
       const attachNote = BMUtil.el('p', { class: 'dim small', style: 'display:none', text: 'This engine runs its own server and manages model loading and runtime settings itself — Black Mirror only attaches to it, so the launch parameters do not apply and nothing in the engine is started, stopped, loaded or unloaded.' });
@@ -307,6 +489,7 @@ const ServersView = (() => {
             port: Number(portInput.value),
             bind: bindSel.value,
             params,
+            idleTtlSeconds: Math.max(0, Number(idleInput.value) || 0),
             modelDisplayName: model ? model.split(/[\\/]/).pop().replace(/\.gguf$/, '') : 'engine-managed'
           });
           closeModal();
@@ -322,5 +505,17 @@ const ServersView = (() => {
     wrap.appendChild(form);
   }
 
-  return { init, reload };
+  return {
+    init,
+    reload,
+    openLaunchForm: showLaunchForm,
+    focusServer: id => {
+      const s = state.servers.find(x => x.id === id);
+      if (!s) return false;
+      selectServer(s);
+      const card = Array.from($('servers-grid').children).find(el => el.textContent.includes(s.displayName || s.model || s.id));
+      if (card && card.scrollIntoView) card.scrollIntoView({ block: 'center' });
+      return true;
+    }
+  };
 })();

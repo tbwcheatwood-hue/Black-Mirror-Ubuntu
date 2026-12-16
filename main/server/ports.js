@@ -10,21 +10,46 @@ function checkPort(port, host = '127.0.0.1', timeoutMs = 800) {
   return new Promise(resolve => {
     const srv = net.createServer();
     let settled = false;
-    const done = r => { if (!settled) { settled = true; resolve(r); } };
-    srv.once('error', err => {
-      done(err.code === 'EADDRINUSE' || err.code === 'EACCES'
+    let timer = null;
+    const cleanupTimer = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      cleanupTimer();
+      resolve(result);
+    };
+    srv.on('error', err => {
+      if (settled) return;
+      try { srv.close(); } catch (_) { /* already closed */ }
+      finish(err.code === 'EADDRINUSE' || err.code === 'EACCES'
         ? { free: false, reason: err.code === 'EACCES' ? 'no-permission' : 'in-use' }
         : { free: false, reason: err.code });
     });
-    srv.once('listening', () => {
-      srv.close(() => done({ free: true, reason: null }));
+    srv.on('listening', () => {
+      if (settled) {
+        try { srv.close(); } catch (_) { /* timed out earlier */ }
+        return;
+      }
+      settled = true;
+      cleanupTimer();
+      srv.close(() => resolve({ free: true, reason: null }));
     });
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      timer = null;
+      // Close the probe if listen completes after the deadline, and resolve now.
+      try { srv.close(); } catch (_) { /* not listening yet */ }
+      resolve({ free: false, reason: 'timeout' });
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
     try {
       srv.listen({ port, host, exclusive: true });
     } catch (e) {
-      done({ free: false, reason: e.code });
+      finish({ free: false, reason: e.code });
     }
-    setTimeout(() => done({ free: false, reason: 'timeout' }), timeoutMs);
   });
 }
 
@@ -37,6 +62,23 @@ async function findFreePort(preferred, host = '127.0.0.1', span = 20) {
   return null;
 }
 
-const isPrivileged = port => port < 1024;
+/**
+ * Find a free port while also skipping ports reserved by the caller (for
+ * example the gateway port and already running managed servers).
+ */
+async function findFreePortExcluding(preferred, host = '127.0.0.1', reservedPorts = [], span = 40) {
+  const reserved = new Set((reservedPorts || []).map(Number).filter(n => Number.isFinite(n) && n > 0));
+  const start = Math.max(1, Number(preferred) || 1);
+  const end = Math.min(65535, start + Math.max(1, Number(span) || 1));
+  for (let p = start; p <= end; p++) {
+    if (reserved.has(p)) continue;
+    const st = await checkPort(p, host);
+    if (st.free) return p;
+  }
+  return null;
+}
 
-module.exports = { checkPort, findFreePort, isPrivileged };
+const isPrivileged = port => port < 1024;
+const isLoopbackHost = host => ['127.0.0.1', 'localhost', '::1'].includes(String(host || '').trim().toLowerCase());
+
+module.exports = { checkPort, findFreePort, findFreePortExcluding, isPrivileged, isLoopbackHost };

@@ -71,15 +71,20 @@ function assessCompatibility(input) {
     return { status: STATUS.INFO, reasons: [`Engine probe failed: ${engine.error || 'unknown error'}.`], checks };
   }
 
+  const suggest = () => suggestOptimalParams({
+    model, engine, hardware, requested, accel, caps: engine.probedCapabilities || null
+  });
+  const withSuggestion = result => ({ ...result, suggestedProfile: suggest() });
+
   // Saved-result evidence (highest evidentiary value, staleness pre-checked)
   if (savedResult && !savedResult.stale) {
     checks.push({ id: 'saved-test', ok: savedResult.outcome === 'pass', detail: `lab test ${savedResult.outcome} at ${new Date(savedResult.at).toISOString()} (model mtime, engine version and app version unchanged)` });
     if (savedResult.outcome === 'fail') {
       const failedStages = (savedResult.stages || []).filter(s => s.ok === false).map(s => s.stage);
-      return { status: STATUS.FAILED, reasons: [`The manual compatibility test FAILED for exactly this configuration (failed stage(s): ${failedStages.join(', ') || 'unknown'}). See the saved diagnostics. Re-run the test after changing the configuration.`], checks, measured: savedResult.measured || null };
+      return withSuggestion({ status: STATUS.FAILED, reasons: [`The manual compatibility test FAILED for exactly this configuration (failed stage(s): ${failedStages.join(', ') || 'unknown'}). See the saved diagnostics. Re-run the test after changing the configuration.`], checks, measured: savedResult.measured || null });
     }
     if (savedResult.outcome === 'pass' && (savedResult.stages || []).some(s => s.stage === 'inference')) {
-      return { status: STATUS.VERIFIED, reasons: ['A manual compatibility test passed for exactly this model, engine version, acceleration and profile — including real model load and inference. Evidence saved in this lab.'], checks, measured: savedResult.measured || null };
+      return withSuggestion({ status: STATUS.VERIFIED, reasons: ['A manual compatibility test passed for exactly this model, engine version, acceleration and profile — including real model load and inference. Evidence saved in this lab.'], checks, measured: savedResult.measured || null });
     }
   }
 
@@ -106,58 +111,58 @@ function assessCompatibility(input) {
     if (v === 'available' || v === 'likely') {
       reasons.push(`Vulkan runtime detected on this machine (${v}) — GPU offload is plausible but only a lab test proves model+driver cooperation for THIS model size.`);
       checks.push({ id: 'accel', ok: true, detail: `vulkan ${v}` });
-      if (!savedResult) return { status: STATUS.EXPERIMENTAL, reasons, checks };
+      if (!savedResult) return withSuggestion({ status: STATUS.EXPERIMENTAL, reasons, checks });
     } else {
       reasons.push('No confirmed Vulkan runtime on this machine — treat GPU offload as experimental at best; the serve attempt may fail with a clear driver error.');
       checks.push({ id: 'accel', ok: null, detail: `vulkan ${v || 'unknown'}` });
-      if (!savedResult) return { status: STATUS.EXPERIMENTAL, reasons, checks };
+      if (!savedResult) return withSuggestion({ status: STATUS.EXPERIMENTAL, reasons, checks });
     }
   } else if (accel === 'gpu-sycl') {
     const sz = hardware && hardware.sycl;
     if (sz !== 'runtime-present') {
       reasons.push('Intel Level Zero / SYCL runtime not detected — SYCL acceleration will likely fail to initialize. CPU engines remain unaffected.');
       checks.push({ id: 'accel', ok: false, detail: `sycl ${sz || 'missing'}` });
-      if (!savedResult) return { status: STATUS.EXPERIMENTAL, reasons, checks };
+      if (!savedResult) return withSuggestion({ status: STATUS.EXPERIMENTAL, reasons, checks });
     } else {
       reasons.push('sycl-ls (or an equivalent probe) reported a device. That is not a completed inference test.');
       checks.push({ id: 'accel', ok: true, detail: 'sycl runtime-present' });
-      if (!savedResult) return { status: STATUS.EXPERIMENTAL, reasons, checks };
+      if (!savedResult) return withSuggestion({ status: STATUS.EXPERIMENTAL, reasons, checks });
     }
   } else if (accel === 'gpu-cuda') {
     if (hardware && hardware.legacyNvidia && engine.modernCudaMinCC) {
       const devs = (hardware.legacyNvidiaDevices || []).map(g => `${g.name || 'GPU'} cc ${g.computeCapability}`).join(', ');
       reasons.push(`This engine requires NVIDIA compute capability >= ${engine.modernCudaMinCC}. Detected legacy device(s): ${devs || 'cc < 5.0'}. CUDA 12/13 llama.cpp builds do not support Kepler (Tesla K80 is cc 3.7). Use a custom executable path to an older CUDA 11 build compiled for that card. No inference was claimed.`);
       checks.push({ id: 'accel', ok: false, detail: 'legacy NVIDIA vs modern CUDA build' });
-      return { status: STATUS.UNSUPPORTED, reasons, checks };
+      return withSuggestion({ status: STATUS.UNSUPPORTED, reasons, checks });
     }
     if (hardware && hardware.mixedVendors && params.tensorSplit) {
       reasons.push('Tensor split was requested but this machine reports GPUs from more than one vendor. A single llama.cpp process cannot mix CUDA and ROCm/Vulkan devices. Pick one backend and one vendor.');
       checks.push({ id: 'accel', ok: false, detail: 'mixed vendors with tensor split' });
-      return { status: STATUS.UNSUPPORTED, reasons, checks };
+      return withSuggestion({ status: STATUS.UNSUPPORTED, reasons, checks });
     }
     if (hardware && hardware.cuda === 'runtime-present') {
       reasons.push('nvidia-smi returned a device. CUDA runtime presence is not proof this model loads on this GPU — run Compatibility Lab.');
       checks.push({ id: 'accel', ok: true, detail: 'cuda runtime-present' });
-      if (!savedResult) return { status: STATUS.EXPERIMENTAL, reasons, checks };
+      if (!savedResult) return withSuggestion({ status: STATUS.EXPERIMENTAL, reasons, checks });
     } else {
       reasons.push('CUDA runtime was not confirmed (nvidia-smi did not report a usable device). Do not treat this engine as functional.');
       checks.push({ id: 'accel', ok: null, detail: `cuda ${(hardware && hardware.cuda) || 'unknown'}` });
-      if (!savedResult) return { status: STATUS.EXPERIMENTAL, reasons, checks };
+      if (!savedResult) return withSuggestion({ status: STATUS.EXPERIMENTAL, reasons, checks });
     }
   } else if (accel === 'gpu-rocm') {
     if (hardware && hardware.mixedVendors && params.tensorSplit) {
       reasons.push('Tensor split across different GPU vendors is not supported in one process.');
       checks.push({ id: 'accel', ok: false, detail: 'mixed vendors' });
-      return { status: STATUS.UNSUPPORTED, reasons, checks };
+      return withSuggestion({ status: STATUS.UNSUPPORTED, reasons, checks });
     }
     if (hardware && hardware.rocm === 'runtime-present') {
       reasons.push('rocminfo responded. That does not prove HIP/ROCm inference for this model. Run Compatibility Lab.');
       checks.push({ id: 'accel', ok: true, detail: 'rocm runtime-present' });
-      if (!savedResult) return { status: STATUS.EXPERIMENTAL, reasons, checks };
+      if (!savedResult) return withSuggestion({ status: STATUS.EXPERIMENTAL, reasons, checks });
     } else {
       reasons.push('ROCm runtime was not confirmed (rocminfo missing or did not list a GPU). AMD GPU sysfs entries, if any, are not a working ROCm stack.');
       checks.push({ id: 'accel', ok: null, detail: `rocm ${(hardware && hardware.rocm) || 'unknown'}` });
-      if (!savedResult) return { status: STATUS.EXPERIMENTAL, reasons, checks };
+      if (!savedResult) return withSuggestion({ status: STATUS.EXPERIMENTAL, reasons, checks });
     }
   } else {
     checks.push({ id: 'accel', ok: true, detail: 'cpu — no special runtime required' });
@@ -170,7 +175,7 @@ function assessCompatibility(input) {
     checks.push({ id: 'memory', ok: ratio < 0.9, detail: `estimated ${fmt(needBytes)} vs ${fmt(memory.freeBytes)} free (estimate = weights + KV + compute allowance, uncertainty ±15%)` });
     if (ratio > 1.1) {
       reasons.push(`Estimated memory need (${fmt(needBytes)}) exceeds currently free RAM (${fmt(memory.freeBytes)}). Loading will very likely fail or thrash.`);
-      return { status: STATUS.UNSUPPORTED, reasons, checks };
+      return withSuggestion({ status: STATUS.UNSUPPORTED, reasons, checks });
     }
     if (ratio > 0.85) reasons.push(`Estimated need (${fmt(needBytes)}) is close to or above 85% of free RAM (${fmt(memory.freeBytes)}) — feasible but tight; close other applications.`);
     if (memory.commitFreeBytes != null && needBytes > memory.commitFreeBytes) {
@@ -196,7 +201,7 @@ function assessCompatibility(input) {
   if (!reasons.length) {
     reasons.push('Static analysis found no blockers: the model metadata parses, the engine binary is installed and probeable, the requested acceleration needs no unverified runtime, and the estimated memory fits comfortably.');
   }
-  return { status: STATUS.LIKELY, reasons, checks };
+  return withSuggestion({ status: STATUS.LIKELY, reasons, checks });
 }
 
 /** Total estimated need = weights (+mmproj) + KV + documented compute allowance. */
@@ -212,4 +217,83 @@ function estimateNeed({ model }) {
 
 function fmt(b) { return (b / (1024 ** 3)).toFixed(1) + ' GB'; }
 
-module.exports = { assessCompatibility, STATUS, estimateNeed };
+/**
+ * Derive a concrete launch-profile suggestion from the requested parameters,
+ * detected capabilities and engine/hardware identity. Used by the assessor to
+ * offer a one-click "Save Optimal Profile" action. Nothing is applied automatically.
+ */
+function suggestOptimalParams({ model, engine, hardware, requested, accel, caps } = {}) {
+  const req = (requested && requested.params) || {};
+  const help = (engine && engine.probedHelpFlags) || {};
+  const pc = caps || (engine && engine.probedCapabilities) || {};
+  const train = model && Number(model.ctxTrain) > 0 ? Math.floor(Number(model.ctxTrain)) : null;
+  const requestedCtx = req.contextLength !== undefined && req.contextLength !== null && req.contextLength !== ''
+    ? Number(req.contextLength) : null;
+  let contextLength = requestedCtx !== null && Number.isFinite(requestedCtx)
+    ? Math.max(512, Math.round(requestedCtx))
+    : Math.min(8192, train || 8192);
+  if (train) contextLength = Math.min(contextLength, train);
+
+  const allowedKv = ['f16', 'q8_0', 'q4_0'];
+  const kvCacheType = req.kvCacheType && allowedKv.includes(req.kvCacheType) ? req.kvCacheType : 'f16';
+  const gpuAccel = typeof accel === 'string' && accel.startsWith('gpu');
+  const legacyGpu = !!(hardware && hardware.legacyNvidia);
+  let gpuLayers;
+  if (req.gpuLayers !== undefined && req.gpuLayers !== null && req.gpuLayers !== '') {
+    gpuLayers = Math.max(0, Number(req.gpuLayers) || 0);
+  } else if (gpuAccel && !legacyGpu) {
+    gpuLayers = (model && model.nLayers) || 999;
+  } else {
+    gpuLayers = 0;
+  }
+  const faSupported = !!(help.flashAttention || pc.flashAttention === true);
+  const flashAttention = req.flashAttention !== undefined
+    ? !!req.flashAttention
+    : !!(faSupported && gpuLayers > 0);
+  const logical = (hardware && Number(hardware.logicalCores)) || 8;
+  const threads = req.threads !== undefined && req.threads !== null && req.threads !== ''
+    ? Number(req.threads) : Math.max(2, Math.min(logical - 2 || 6, 8));
+  const batchSize = req.batchSize !== undefined && req.batchSize !== null && req.batchSize !== ''
+    ? Number(req.batchSize) : 512;
+  const parallelSlots = req.parallelSlots !== undefined && req.parallelSlots !== null && req.parallelSlots !== ''
+    ? Number(req.parallelSlots) : 1;
+  const mainGpu = req.mainGpu !== undefined && req.mainGpu !== null && req.mainGpu !== ''
+    ? Number(req.mainGpu) : -1;
+  const splitMode = req.splitMode && ['none', 'layer', 'row'].includes(req.splitMode) ? req.splitMode : 'none';
+  const tensorSplit = req.tensorSplit !== undefined && req.tensorSplit !== null
+    ? String(req.tensorSplit).trim() : '';
+  const params = {
+    contextLength,
+    threads,
+    batchSize,
+    parallelSlots,
+    gpuLayers,
+    kvCacheType,
+    flashAttention,
+    mainGpu,
+    splitMode,
+    tensorSplit,
+    useMmap: req.useMmap !== undefined ? !!req.useMmap : true
+  };
+  for (const key of ['threadsBatch', 'cpuMoeLayers', 'thinkingMode', 'gpuDevices', 'mmprojPath', 'extraArgs']) {
+    if (req[key] !== undefined && req[key] !== null) params[key] = req[key];
+  }
+  const notes = [];
+  if (train && requestedCtx !== null && requestedCtx > train) {
+    notes.push(`Context length clamped to the model training context (${train}).`);
+  }
+  if (req.gpuLayers === undefined && gpuAccel && !legacyGpu) {
+    notes.push(`GPU layers defaulted to ${gpuLayers} from model metadata for this GPU backend.`);
+  }
+  if (req.flashAttention === undefined && flashAttention) notes.push('Flash attention enabled because this binary advertises -fa.');
+  if (!req.kvCacheType) notes.push(`KV cache kept at ${kvCacheType} (no quantized cache requested).`);
+  return {
+    engineId: (engine && engine.id) || null,
+    engineTag: (engine && engine.activeTag) || null,
+    accel: accel || (engine && engine.acceleration) || null,
+    params,
+    notes
+  };
+}
+
+module.exports = { assessCompatibility, STATUS, estimateNeed, suggestOptimalParams };

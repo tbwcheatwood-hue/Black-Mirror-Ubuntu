@@ -14,6 +14,117 @@
 const fs = require('fs');
 
 const GGUF_MAGIC = 0x46554747; // "GGUF" little-endian
+const GGUF_METADATA_VERSION = 2;
+
+// Common reasoning/thinking delimiters emitted by chat templates. Each entry
+// is checked literally against the embedded tokenizer.chat_template so the
+// library can report the convention without guessing from model names.
+const REASONING_TAG_CONVENTIONS = [
+  { name: 'think', open: '<think>', close: '</think>' },
+  { name: 'thinking', open: '<thinking>', close: '</thinking>' },
+  { name: 'thought', open: '<|thought|>', close: '<|/thought|>' },
+  { name: 'thought_plain', open: '<thought>', close: '</thought>' },
+  { name: 'reasoning', open: '<reasoning>', close: '</reasoning>' },
+  { name: 'reasoning_pipe', open: '<|reasoning|>', close: '<|/reasoning|>' },
+  { name: 'begin_of_thought', open: '<|begin_of_thought|>', close: '<|end_of_thought|>' },
+  { name: 'thinking_pipe', open: '<|thinking|>', close: '<|/thinking|>' },
+  { name: 'reflection', open: '<|reflection|>', close: '<|/reflection|>' },
+  { name: 'analysis', open: '<analysis>', close: '</analysis>' },
+  { name: 'harmony-analysis', open: '<|channel|>analysis', close: '<|end|>' }
+];
+
+const TOOL_CALL_MARKERS = [
+  '<tool_call>', '</tool_call>', '<|tool_call|>', '<|tool_call_start|>', '<|tool_call_end|>',
+  '<|tool_calls_section_begin|>', '<function_call>', '</function_call>', '<|python_tag|>',
+  '<|recipient|>'
+];
+
+function plainNumber(v) {
+  if (typeof v === 'bigint') {
+    return v <= BigInt(Number.MAX_SAFE_INTEGER) && v >= BigInt(Number.MIN_SAFE_INTEGER)
+      ? Number(v) : v.toString();
+  }
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  return null;
+}
+
+function tokenIdValue(v) {
+  if (Array.isArray(v)) return [...v].map(plainNumber).filter(x => x !== null);
+  return plainNumber(v);
+}
+
+function stringTags(md) {
+  const raw = md['general.tags'];
+  if (!Array.isArray(raw)) return [];
+  return [...raw].filter(v => typeof v === 'string');
+}
+
+function detectReasoningTags(chatTemplate, md) {
+  const hay = typeof chatTemplate === 'string' ? chatTemplate : '';
+  const tags = stringTags(md);
+  const reasoningTags = REASONING_TAG_CONVENTIONS
+    .filter(c => hay.includes(c.open) || (c.close && hay.includes(c.close)))
+    .map(c => ({ name: c.name, open: c.open, close: c.close }));
+  const tagHint = tags.some(t => /think|reason|thought/i.test(t));
+  const templateHint = /enable_thinking|<think|<\|thought|reasoning/i.test(hay);
+  return {
+    reasoningTags,
+    reasoningConventions: reasoningTags.map(t => t.name),
+    supportsThinking: reasoningTags.length > 0 || tagHint || templateHint
+  };
+}
+
+function detectToolCapabilities(chatTemplate, md) {
+  const hay = typeof chatTemplate === 'string' ? chatTemplate : '';
+  const tags = stringTags(md);
+  const markers = TOOL_CALL_MARKERS.filter(m => hay.includes(m));
+  const tagHint = tags.some(t => /tool|function.?call|function-calling/i.test(t));
+  const keyHint = Object.keys(md).some(k => /tool.?call|function.?call/i.test(k));
+  const templateHint = /\btools\b|tool_call|tool_calls|tool_call_id|function_call|<\|tool/i.test(hay);
+  const supported = markers.length > 0 || tagHint || keyHint || templateHint;
+  let style = 'none';
+  if (markers.some(m => /^<tool_call>|<\|tool_call|<function_call>|<\|tool_calls/i.test(m))) style = 'xml';
+  else if (supported) style = /tojson|\bjson\b/i.test(hay) ? 'json' : 'template';
+  return { supported, style, markers };
+}
+
+/** Extract UI/library metadata from raw GGUF key/value pairs. */
+function extractMetadata(md = {}) {
+  const chatTemplate = typeof md['tokenizer.chat_template'] === 'string' ? md['tokenizer.chat_template'] : null;
+  const arch = md['general.architecture'] || 'unknown';
+  const tags = stringTags(md);
+  const tool = detectToolCapabilities(chatTemplate, md);
+  const reasoning = detectReasoningTags(chatTemplate, md);
+  const keys = Object.keys(md);
+  const hasVision = !!(
+    md['clip.has_vision_encoder'] === true ||
+    keys.some(k => k.startsWith('clip.') || k.startsWith('vision.') || k.startsWith('mmproj.')) ||
+    /(?:^|[-_])(?:vl|vision|llava|mllama|multimodal)(?:$|[-_])/i.test(String(arch)) ||
+    tags.some(t => /vision|multimodal|image-text/i.test(t))
+  );
+  return {
+    metadataVersion: GGUF_METADATA_VERSION,
+    chatTemplate,
+    chatTemplateLength: chatTemplate ? chatTemplate.length : 0,
+    tags,
+    bosTokenId: tokenIdValue(md['tokenizer.ggml.bos_token_id']),
+    eosTokenId: tokenIdValue(md['tokenizer.ggml.eos_token_id']),
+    eotTokenId: tokenIdValue(md['tokenizer.ggml.eot_token_id']),
+    eomTokenId: tokenIdValue(md['tokenizer.ggml.eom_token_id']),
+    paddingTokenId: tokenIdValue(md['tokenizer.ggml.padding_token_id']),
+    addBosToken: typeof md['tokenizer.ggml.add_bos_token'] === 'boolean' ? md['tokenizer.ggml.add_bos_token'] : null,
+    addEosToken: typeof md['tokenizer.ggml.add_eos_token'] === 'boolean' ? md['tokenizer.ggml.add_eos_token'] : null,
+    hasVision,
+    supportsTools: tool.supported,
+    toolCallStyle: tool.style,
+    toolCallMarkers: tool.markers,
+    toolCallCapabilities: tool,
+    reasoningTags: reasoning.reasoningTags,
+    reasoningConventions: reasoning.reasoningConventions,
+    supportsThinking: reasoning.supportsThinking,
+    hasThinking: reasoning.supportsThinking
+  };
+}
 
 const T = {
   UINT8: 0, INT8: 1, UINT16: 2, INT16: 3, UINT32: 4, INT32: 5,
@@ -194,6 +305,7 @@ function summarize(filePath, stat) {
 
   const name = md['general.name'] || require('path').basename(filePath, '.gguf');
   const sizeBytes = stat ? stat.size : require('fs').statSync(filePath).size;
+  const extra = extractMetadata(md);
 
   return {
     path: filePath,
@@ -220,7 +332,9 @@ function summarize(filePath, stat) {
     tokenizerModel: md['tokenizer.ggml.model'] || null,
     license: md['general.license'] || null,
     fineTune: md['general.fine_tune'] || null,
-    parameters: md['general.size_label'] || null
+    parameters: md['general.size_label'] || null,
+    parameterSize: md['general.size_label'] || null,
+    ...extra
   };
 }
 
@@ -244,4 +358,8 @@ function isMmprojFile(fileName) {
   return /mmproj/i.test(String(fileName));
 }
 
-module.exports = { GgufParseError, GgufReader, parseGguf, summarize, FILE_TYPE_MAP, T, detectSplit, isMmprojFile };
+module.exports = {
+  GgufParseError, GgufReader, parseGguf, summarize, FILE_TYPE_MAP, T, detectSplit, isMmprojFile,
+  GGUF_METADATA_VERSION, REASONING_TAG_CONVENTIONS, TOOL_CALL_MARKERS, extractMetadata,
+  detectReasoningTags, detectToolCapabilities
+};

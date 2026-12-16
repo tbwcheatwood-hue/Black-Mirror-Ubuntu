@@ -20,6 +20,19 @@ const DEFAULTS = {
     bind: '127.0.0.1',       // localhost only by default; 0.0.0.0 enables LAN
     defaultPort: 8081
   },
+  // Single-port OpenAI-compatible gateway. It routes requests by model ID to
+  // a running backend, can auto-load library models on demand and unload idle
+  // managed models. An empty apiKey means authentication is off.
+  gateway: {
+    enabled: true,
+    bind: '127.0.0.1',
+    port: 11435,
+    apiKey: null,
+    autoLoad: true,
+    requestTimeoutMs: 180000,
+    idleTtlSeconds: 600,
+    swapOnLoad: true
+  },
   params: defaultParams(),
   chat: {
     stream: true,
@@ -28,6 +41,27 @@ const DEFAULTS = {
   },
   benchmark: { promptTokens: 512, genTokens: 128, reps: 2 },
   monitor: { intervalMs: 2000 },
+  guardrails: {
+    autoRetryOOM: true,
+    maxRetries: 3,
+    stepDownFactor: 0.5,
+    vramWarnPct: 90,
+    tempWarnC: 80
+  },
+  mcp: {
+    servers: [],            // stdio/HTTP MCP servers (see main/mcp/manager.js)
+    approvals: {},          // "Always Allow" tool approvals by OpenAI tool name
+    bridgeUrl: 'http://127.0.0.1:8790/mcp', // running tim-mcp-bridge endpoint
+    bridgeToken: null,      // optional bearer token for an OAuth-protected bridge
+    bridgeRefreshToken: null, // lets the client renew an expired access token
+    bridgeClientId: null,   // OAuth client that owns the refresh token
+    bridgeClientSecret: null,
+    maxAgentSteps: 12       // safety cap for the agent tool loop
+  },
+  daemon: {
+    host: '127.0.0.1',      // loopback only by default
+    port: 8788              // headless daemon RPC/API port
+  },
   logging: { level: 'info' }
 };
 
@@ -40,11 +74,71 @@ class Config {
 
   /** v1.0.0 → v1.1.0: thinkingMode bool → 'auto'|'on'|'off' enum. */
   _migrate() {
+    let changed = false;
     const p = this.store.data.params;
     if (p && typeof p.thinkingMode === 'boolean') {
       p.thinkingMode = p.thinkingMode ? 'on' : 'auto';
-      this.store.save();
+      changed = true;
     }
+    // Add gateway defaults to older config files without overwriting user values.
+    if (!this.store.data.gateway || typeof this.store.data.gateway !== 'object') {
+      this.store.data.gateway = structuredClone(DEFAULTS.gateway);
+      changed = true;
+    } else {
+      for (const [k, v] of Object.entries(DEFAULTS.gateway)) {
+        if (this.store.data.gateway[k] === undefined) {
+          this.store.data.gateway[k] = structuredClone(v);
+          changed = true;
+        }
+      }
+    }
+    // Ensure the MCP section exists for configs created before MCP support.
+    if (!this.store.data.mcp || typeof this.store.data.mcp !== 'object') {
+      this.store.data.mcp = structuredClone(DEFAULTS.mcp);
+      changed = true;
+    } else {
+      if (!Array.isArray(this.store.data.mcp.servers)) { this.store.data.mcp.servers = []; changed = true; }
+      if (!this.store.data.mcp.approvals || typeof this.store.data.mcp.approvals !== 'object' || Array.isArray(this.store.data.mcp.approvals)) {
+        this.store.data.mcp.approvals = {};
+        changed = true;
+      }
+      if (typeof this.store.data.mcp.bridgeUrl !== 'string' || !this.store.data.mcp.bridgeUrl.trim()) {
+        this.store.data.mcp.bridgeUrl = DEFAULTS.mcp.bridgeUrl;
+        changed = true;
+      } else if (this.store.data.mcp.bridgeUrl === 'http://127.0.0.1:8765/mcp') {
+        // The old default pointed at a port the HTTP bridge does not use.
+        this.store.data.mcp.bridgeUrl = DEFAULTS.mcp.bridgeUrl;
+        changed = true;
+      }
+      for (const key of ['bridgeToken', 'bridgeRefreshToken', 'bridgeClientId', 'bridgeClientSecret']) {
+        const value = this.store.data.mcp[key];
+        if (value !== undefined && value !== null && typeof value !== 'string') {
+          this.store.data.mcp[key] = null;
+          changed = true;
+        }
+        if (value === undefined) {
+          this.store.data.mcp[key] = null;
+          changed = true;
+        }
+      }
+      const steps = Number(this.store.data.mcp.maxAgentSteps);
+      if (!Number.isInteger(steps) || steps < 1) {
+        this.store.data.mcp.maxAgentSteps = DEFAULTS.mcp.maxAgentSteps;
+        changed = true;
+      }
+    }
+    // Ensure the daemon section exists for older configs.
+    if (this.store.data.daemon === undefined || this.store.data.daemon === null) {
+      this.store.data.daemon = { ...DEFAULTS.daemon };
+      changed = true;
+    } else if (typeof this.store.data.daemon === 'object') {
+      const merged = { ...DEFAULTS.daemon, ...this.store.data.daemon };
+      if (JSON.stringify(merged) !== JSON.stringify(this.store.data.daemon)) {
+        this.store.data.daemon = merged;
+        changed = true;
+      }
+    }
+    if (changed) this.store.save();
   }
 
   get data() { return this.store.data; }
@@ -85,6 +179,10 @@ class Config {
   }
 
   network() { return { ...DEFAULTS.network, ...(this.store.data.network || {}) }; }
+
+  gateway() { return { ...DEFAULTS.gateway, ...(this.store.data.gateway || {}) }; }
+  mcp() { return { ...DEFAULTS.mcp, ...(this.store.data.mcp || {}) }; }
+  daemon() { return { ...DEFAULTS.daemon, ...(this.store.data.daemon || {}) }; }
 
   markFirstRunDone() {
     this.store.data.firstRunDone = true;

@@ -3,35 +3,56 @@
  * Model library: indexes existing GGUF files in place.
  *
  * Core invariants:
- *  - NEVER copy, move, rename or delete model files. The library stores path
- *    references and a metadata cache only.
+ *  - NEVER copy, move, rename or delete existing model files. The library
+ *    stores path references and a metadata cache only. Hub downloads are new
+ *    files requested by the user; only their own `.part` file is removed on
+ *    cancel or checksum failure.
  *  - User-added directories are scanned recursively (bounded depth).
  *  - Imports without copying: any .gguf path can be registered directly.
  *
- * Persistence: models.json in the app data dir.
+ * Persistence: models.json in the app data dir; download state lives in
+ * downloads.json (managed by GgufDownloader).
  */
 const fs = require('fs');
 const path = require('path');
 const { JsonStore } = require('../core/store');
 const gguf = require('./gguf');
+const huggingface = require('./huggingface');
+const { GgufDownloader } = require('./downloader');
 const { estimateMemory } = require('./estimate');
 
 const DEFAULTS = {
+  schemaVersion: 2,
   scanDirs: [],          // user-chosen directories
   importedFiles: [],     // individually imported .gguf paths (no copy)
   models: {},            // path -> cached metadata summary
   favorites: [],         // paths
   categories: {},        // category name -> [paths]
-  profiles: {}           // path -> per-model config overrides
+  profiles: {},          // path -> per-model config overrides
+  mmprojLinks: {},       // model path -> explicitly linked mmproj path
+  origins: {}            // model path -> download provenance (HF repo/file)
 };
+
+const AUTO_MMPROJ_MIN_SCORE = 3;
 
 class ModelLibrary {
   constructor(dataDir, logger, opts = {}) {
     this.logger = logger;
     this.maxDepth = opts.maxDepth ?? 6;
+    this._onIndex = opts.onIndex; // callback after refresh
+    this._onDownload = opts.onDownload || null;
+    this._hfFetch = opts.fetchImpl || ((...a) => fetch(...a));
+    this._hfBaseUrl = opts.hfBaseUrl || huggingface.HF_API_BASE;
     this.store = new JsonStore(path.join(dataDir, 'models.json'), DEFAULTS);
     this.store.load();
-    this._onIndex = opts.onIndex; // callback after refresh
+    if (!this.data.mmprojLinks || typeof this.data.mmprojLinks !== 'object') this.data.mmprojLinks = {};
+    if (!this.data.origins || typeof this.data.origins !== 'object') this.data.origins = {};
+    this.downloader = new GgufDownloader(dataDir, logger, {
+      fetchImpl: opts.downloadFetchImpl || this._hfFetch,
+      progressIntervalMs: opts.downloadProgressIntervalMs,
+      onProgress: p => { if (this._onDownload) this._onDownload(p); },
+      onComplete: rec => this._handleDownloadComplete(rec)
+    });
   }
 
   get data() { return this.store.data; }
@@ -66,8 +87,8 @@ class ModelLibrary {
   }
 
   /**
-   * Index one file: parse GGUF metadata (cached by path+mtime+size).
-   * Invalid files are reported in the result, not thrown.
+   * Index one file: parse GGUF metadata (cached by path+mtime+size and
+   * metadata schema version). Invalid files are reported, not thrown.
    */
   indexFile(filePath, opts = {}) {
     let stat;
@@ -75,7 +96,9 @@ class ModelLibrary {
     if (!stat.isFile()) return null;
     if (!filePath.toLowerCase().endsWith('.gguf')) return null;
     const cached = this.data.models[filePath];
-    if (!opts.force && cached && cached.sizeBytes === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    if (!opts.force && cached && cached.sizeBytes === stat.size && cached.mtimeMs === stat.mtimeMs &&
+        (cached.invalid || cached.metadataVersion === gguf.GGUF_METADATA_VERSION)) {
+      if (this.data.origins[filePath]) cached.origin = this.data.origins[filePath];
       return cached;
     }
     try {
@@ -88,8 +111,11 @@ class ModelLibrary {
         split: gguf.detectSplit(fileName), // null for single-file models
         mtimeMs: stat.mtimeMs,
         indexedAt: Date.now(),
-        error: null
+        error: null,
+        invalid: false,
+        origin: this.data.origins[filePath] || null
       };
+      if (model.kind === 'mmproj') model.hasVision = true;
       this.data.models[filePath] = model;
       return model;
     } catch (e) {
@@ -152,7 +178,7 @@ class ModelLibrary {
     for (const p of Object.keys(this.data.models)) {
       if (!paths.has(p)) delete this.data.models[p];
     }
-    // Prune dangling favorites / categories / profiles.
+    // Prune dangling favorites / categories / profiles / links / origins.
     this.data.favorites = this.data.favorites.filter(p => paths.has(p));
     for (const cat of Object.keys(this.data.categories)) {
       this.data.categories[cat] = this.data.categories[cat].filter(p => paths.has(p));
@@ -160,6 +186,13 @@ class ModelLibrary {
     for (const p of Object.keys(this.data.profiles)) {
       if (!paths.has(p)) delete this.data.profiles[p];
     }
+    for (const [p, target] of Object.entries(this.data.mmprojLinks || {})) {
+      if (typeof target !== 'string' || !paths.has(p) || !paths.has(path.resolve(target))) delete this.data.mmprojLinks[p];
+    }
+    for (const p of Object.keys(this.data.origins || {})) {
+      if (!paths.has(p)) delete this.data.origins[p];
+    }
+    this._annotateMmprojLinks();
     this.store.save();
     const result = {
       total: Object.keys(this.data.models).length,
@@ -195,8 +228,6 @@ class ModelLibrary {
         s.splitTotalBytes = groupBytes;
         s.splitMissingShards = missing;
         s.splitComplete = missing.length === 0;
-        // Weight memory of a split model = whole group (KV/overhead unchanged).
-        s.sizeBytes = s.sizeBytes; // per-file size stays truthful
       }
       void key;
     }
@@ -207,26 +238,210 @@ class ModelLibrary {
     return Object.values(this.data.models).filter(m => m.kind === 'mmproj' && !m.invalid);
   }
 
+  _mmprojCandidates(model) {
+    if (!model || model.kind === 'mmproj' || model.invalid) return [];
+    const dir = path.dirname(model.path);
+    const projectors = this.listMmproj();
+    const sameDirCount = projectors.filter(p => path.dirname(p.path) === dir).length;
+    const modelName = model.split ? `${model.split.base}.gguf` : model.fileName;
+    return projectors
+      .map(pm => {
+        const pdir = path.dirname(pm.path);
+        const sameDir = pdir === dir;
+        const score = huggingface.scoreMmprojPair(modelName, pm.fileName, {
+          sameDir,
+          mmprojCount: sameDir ? sameDirCount : undefined
+        });
+        return { model: pm, score };
+      })
+      .filter(x => x.score > 0)
+      .sort((a, b) => b.score - a.score || huggingface.mmprojPreference(a.model.fileName) - huggingface.mmprojPreference(b.model.fileName) || a.model.fileName.localeCompare(b.model.fileName));
+  }
+
   /**
-   * Projector candidates for a model: mmproj files in the same directory,
-   * or sharing the model's base name prefix. Nearest match first.
+   * Projector candidates for a model: generic single projectors in the same
+   * directory, plus name-matched projectors. Nearest match first.
    */
   mmprojForModel(modelPath) {
     const model = this.data.models[path.resolve(modelPath)];
     if (!model) return [];
-    const dir = path.dirname(model.path);
-    const base = (model.split ? model.split.base : model.fileName.replace(/\.gguf$/i, '')).toLowerCase();
-    return this.listMmproj()
-      .map(m => {
-        const name = m.fileName.toLowerCase();
-        let score = path.dirname(m.path) === dir ? 2 : 0;
-        if (name.startsWith('mmproj') && base && base.split('-')[0] && name.includes(base.split('-')[0])) score += 1;
-        return { model: m, score };
-      })
-      .filter(x => x.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .map(x => x.model);
+    return this._mmprojCandidates(model).map(x => x.model);
   }
+
+  /** Recompute auto/explicit mmproj links for every indexed model. */
+  _annotateMmprojLinks() {
+    const links = this.data.mmprojLinks || (this.data.mmprojLinks = {});
+    for (const m of Object.values(this.data.models)) {
+      m.mmprojPath = null;
+      m.mmprojFileName = null;
+      m.mmprojAuto = false;
+      m.mmprojScore = null;
+      if (m.kind === 'mmproj') delete m.pairedModelPath;
+    }
+    for (const m of Object.values(this.data.models)) {
+      if (!m || m.invalid || m.kind === 'mmproj') continue;
+      const explicitPath = links[m.path] ? path.resolve(links[m.path]) : null;
+      const explicit = explicitPath ? this.data.models[explicitPath] : null;
+      if (explicit && !explicit.invalid && explicit.kind === 'mmproj') {
+        m.mmprojPath = explicit.path;
+        m.mmprojFileName = explicit.fileName;
+        m.mmprojAuto = false;
+        m.mmprojScore = 1000;
+        explicit.pairedModelPath = m.path;
+        continue;
+      }
+      if (links[m.path]) delete links[m.path]; // stale explicit link
+      const candidates = this._mmprojCandidates(m);
+      const best = candidates[0];
+      if (best && best.score >= AUTO_MMPROJ_MIN_SCORE) {
+        m.mmprojPath = best.model.path;
+        m.mmprojFileName = best.model.fileName;
+        m.mmprojAuto = true;
+        m.mmprojScore = best.score;
+        if (!best.model.pairedModelPath) best.model.pairedModelPath = m.path;
+      }
+    }
+  }
+
+  /** Resolve the projector that should be passed as --mmproj for this model. */
+  linkedMmprojFor(modelPath) {
+    const p = path.resolve(modelPath);
+    const model = this.data.models[p];
+    if (!model || model.invalid || model.kind === 'mmproj') return null;
+    const links = this.data.mmprojLinks || {};
+    if (links[p]) {
+      const explicitPath = path.resolve(links[p]);
+      const explicit = this.data.models[explicitPath];
+      if (explicit && !explicit.invalid && explicit.kind === 'mmproj' && fs.existsSync(explicitPath)) return explicitPath;
+    }
+    if (model.mmprojPath) {
+      const linkedPath = path.resolve(model.mmprojPath);
+      const linked = this.data.models[linkedPath];
+      if (linked && !linked.invalid && linked.kind === 'mmproj' && fs.existsSync(linkedPath)) return linkedPath;
+    }
+    const best = this._mmprojCandidates(model)[0];
+    return best && best.score >= AUTO_MMPROJ_MIN_SCORE && fs.existsSync(best.model.path) ? best.model.path : null;
+  }
+
+  /**
+   * Persist an explicit model → projector link. Pass a falsy mmprojPath to
+   * clear the override and return to automatic pairing.
+   */
+  linkMmproj(modelPath, mmprojPath) {
+    const mp = path.resolve(modelPath);
+    const model = this.data.models[mp];
+    if (!model) throw new Error(`Model not indexed: ${mp}`);
+    if (!this.data.mmprojLinks) this.data.mmprojLinks = {};
+    if (!mmprojPath) {
+      delete this.data.mmprojLinks[mp];
+      this._annotateMmprojLinks();
+      this.store.save();
+      return this.linkedMmprojFor(mp);
+    }
+    const pj = path.resolve(mmprojPath);
+    const projector = this.data.models[pj];
+    if (!projector || projector.invalid || projector.kind !== 'mmproj') {
+      throw new Error(`Projector not indexed as mmproj: ${pj}`);
+    }
+    this.data.mmprojLinks[mp] = pj;
+    this._annotateMmprojLinks();
+    this.store.save();
+    return pj;
+  }
+
+  _handleDownloadComplete(rec) {
+    if (!rec || rec.status !== 'completed' || !rec.destPath) return;
+    try {
+      if (!this.data.importedFiles.includes(rec.destPath)) this.data.importedFiles.push(rec.destPath);
+      if (!this.data.origins) this.data.origins = {};
+      this.data.origins[rec.destPath] = {
+        source: 'huggingface',
+        repoId: rec.repoId || null,
+        path: rec.path || null,
+        url: rec.url || null,
+        sha256: rec.sha256 || null,
+        verified: !!rec.verified,
+        downloadedAt: rec.completedAt || Date.now()
+      };
+      const model = this.indexFile(rec.destPath, { force: true });
+      if (model) {
+        model.origin = this.data.origins[rec.destPath];
+      }
+      this._annotateSplits();
+      this._annotateMmprojLinks();
+      this.store.save();
+      if (this._onIndex) {
+        this._onIndex({ total: Object.keys(this.data.models).length, added: 1, models: this.list(), refreshNeeded: true });
+      }
+    } catch (e) {
+      if (this.logger && this.logger.warn) this.logger.warn('library', `download finalize failed: ${e.message}`);
+    }
+  }
+
+  /* ---------- Hugging Face Hub ---------- */
+
+  async searchHuggingFace(opts = {}) {
+    return huggingface.searchModels(opts, {
+      fetchImpl: opts.fetchImpl || this._hfFetch,
+      baseUrl: opts.baseUrl || this._hfBaseUrl
+    });
+  }
+
+  async listHuggingFaceFiles(repoId, opts = {}) {
+    const files = await huggingface.listRepoFiles(repoId, {
+      fetchImpl: opts.fetchImpl || this._hfFetch,
+      baseUrl: opts.baseUrl || this._hfBaseUrl,
+      revision: opts.revision,
+      token: opts.token
+    });
+    const availableBytes = opts.availableBytes != null ? Number(opts.availableBytes) : null;
+    for (const f of files) {
+      if (f.sizeBytes == null) continue;
+      const est = huggingface.estimateHFFile(f, {
+        availableBytes,
+        contextLength: opts.contextLength || 8192,
+        kvCacheType: opts.kvCacheType || 'f16',
+        mmprojBytes: f.pairedMmprojSizeBytes || 0,
+        source: opts.source || opts.memoryKind || undefined
+      });
+      f.estimate = est.estimate;
+      f.fit = est.fit;
+      f.estimatedParamsB = est.estimatedParamsB;
+    }
+    return files;
+  }
+
+  estimateHFFile(file, opts = {}) {
+    const merged = { ...opts };
+    if (merged.mmprojBytes == null && file && file.pairedMmprojSizeBytes != null) {
+      merged.mmprojBytes = file.pairedMmprojSizeBytes;
+    }
+    return huggingface.estimateHFFile(file, merged);
+  }
+
+  startHuggingFaceDownload(opts = {}) {
+    const repoId = opts.repoId;
+    const filePath = opts.path || opts.filePath || opts.fileName;
+    let url = opts.url || opts.downloadUrl;
+    if (!url && repoId && filePath) {
+      const repo = String(repoId).split('/').map(encodeURIComponent).join('/');
+      const encodedPath = String(filePath).split('/').filter(Boolean).map(encodeURIComponent).join('/');
+      url = `${this._hfBaseUrl || huggingface.HF_API_BASE}/${repo}/resolve/${encodeURIComponent(opts.revision || 'main')}/${encodedPath}`;
+    }
+    return this.downloader.start({
+      ...opts,
+      repoId,
+      path: filePath,
+      fileName: opts.fileName || (filePath ? path.posix.basename(String(filePath).replace(/\\/g, '/')) : undefined),
+      url,
+      expectedSha256: opts.expectedSha256 || opts.sha256 || null
+    });
+  }
+
+  pauseDownload(id) { return this.downloader.pause(id); }
+  cancelDownload(id) { return this.downloader.cancel(id); }
+  resumeDownload(id) { return this.downloader.resume(id); }
+  listDownloads() { return this.downloader.list(); }
 
   list(filter = {}) {
     let models = Object.values(this.data.models);
@@ -262,7 +477,13 @@ class ModelLibrary {
     const m = this.get(filePath);
     if (!m || m.invalid) throw new Error('Model not indexed or invalid');
     const effective = m.splitTotalBytes ? { ...m, sizeBytes: m.splitTotalBytes } : m;
-    return estimateMemory(effective, opts);
+    const merged = { ...(opts || {}) };
+    if (merged.mmprojBytes == null) {
+      const projectorPath = this.linkedMmprojFor(filePath);
+      const projector = projectorPath ? this.data.models[projectorPath] : null;
+      if (projector && !projector.invalid) merged.mmprojBytes = projector.sizeBytes || 0;
+    }
+    return estimateMemory(effective, merged);
   }
 
   toggleFavorite(filePath) {
@@ -309,4 +530,4 @@ class ModelLibrary {
   }
 }
 
-module.exports = { ModelLibrary, DEFAULTS };
+module.exports = { ModelLibrary, DEFAULTS, AUTO_MMPROJ_MIN_SCORE };

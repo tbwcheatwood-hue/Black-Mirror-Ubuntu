@@ -23,6 +23,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { JsonStore } = require('../core/store');
+const { findExecutable } = require('../core/util');
 const { EngineError, createAdapter } = require('./adapters');
 
 const DEFAULT_ENGINE_STORE = {};
@@ -76,10 +77,13 @@ class EngineRegistry {
   /** Installed-state record for an engine (creates lazily). */
   state(engineId) {
     if (!this.store.data[engineId]) {
-      this.store.data[engineId] = { customPath: null, versions: [], activeTag: null, settings: {} };
+      this.store.data[engineId] = { customPath: null, customBinary: null, versions: [], activeTag: null, previousGoodTag: null, settings: {} };
       this.store.save();
     }
-    return this.store.data[engineId];
+    const st = this.store.data[engineId];
+    if (st.customBinary === undefined) st.customBinary = null;
+    if (st.previousGoodTag === undefined) st.previousGoodTag = null;
+    return st;
   }
 
   activeVersionDir(engineId) {
@@ -92,6 +96,7 @@ class EngineRegistry {
   /** Register an installed version and optionally make it active. */
   registerVersion(engineId, tag, dir, { activate = true, label } = {}) {
     const st = this.state(engineId);
+    const previousActive = st.activeTag;
     const existing = st.versions.find(v => v.tag === tag);
     if (existing) {
       existing.dir = dir;
@@ -99,7 +104,12 @@ class EngineRegistry {
     } else {
       st.versions.push({ tag, dir, installedAt: Date.now(), label: label || tag });
     }
-    if (activate || !st.activeTag) st.activeTag = tag;
+    if (activate || !st.activeTag) {
+      if (activate && previousActive && previousActive !== tag && st.versions.some(v => v.tag === previousActive)) {
+        st.previousGoodTag = previousActive;
+      }
+      st.activeTag = tag;
+    }
     this.store.save();
     return this.state(engineId);
   }
@@ -107,8 +117,12 @@ class EngineRegistry {
   removeVersion(engineId, tag) {
     const st = this.state(engineId);
     st.versions = st.versions.filter(v => v.tag !== tag);
+    if (st.previousGoodTag === tag) st.previousGoodTag = null;
     if (st.activeTag === tag) {
-      st.activeTag = st.versions.length ? st.versions[st.versions.length - 1].tag : null;
+      const fallback = st.previousGoodTag && st.versions.find(v => v.tag === st.previousGoodTag)
+        ? st.previousGoodTag
+        : (st.versions.length ? st.versions[st.versions.length - 1].tag : null);
+      st.activeTag = fallback;
     }
     this.store.save();
     return st;
@@ -120,14 +134,104 @@ class EngineRegistry {
     if (!st.versions.find(v => v.tag === tag)) {
       throw new EngineError(`Version ${tag} of ${engineId} is not installed`, 'not-installed');
     }
+    const previousActive = st.activeTag;
+    if (previousActive && previousActive !== tag && st.versions.some(v => v.tag === previousActive)) {
+      st.previousGoodTag = previousActive;
+    }
     st.activeTag = tag;
+    // Activating an installed version makes it the executable again, even if
+    // a custom binary override was registered earlier.
+    st.customPath = null;
+    st.customBinary = null;
     this.store.save();
     return st;
   }
 
+  /** One-click rollback to the previous known-good installed version. */
+  rollback(engineId, targetTag) {
+    const st = this.state(engineId);
+    let target = targetTag || null;
+    if (!target && st.previousGoodTag && st.previousGoodTag !== st.activeTag && st.versions.some(v => v.tag === st.previousGoodTag)) {
+      target = st.previousGoodTag;
+    }
+    if (!target && st.customPath) {
+      // A custom binary was overriding the installed version: fall back to the
+      // active installed version, or the newest installed one.
+      target = st.activeTag && st.versions.some(v => v.tag === st.activeTag)
+        ? st.activeTag
+        : ([...st.versions].sort((a, b) => (b.installedAt || 0) - (a.installedAt || 0))[0] || {}).tag || null;
+    }
+    if (!target) {
+      const others = st.versions.filter(v => v.tag !== st.activeTag).sort((a, b) => (b.installedAt || 0) - (a.installedAt || 0));
+      target = others.length ? others[0].tag : null;
+    }
+    if (!target) throw new EngineError(`No previous installed version of ${engineId} is available for rollback`, 'no-rollback');
+    const version = st.versions.find(v => v.tag === target);
+    if (!version) throw new EngineError(`Version ${target} of ${engineId} is not installed`, 'not-installed');
+    if (version.dir && !fs.existsSync(version.dir)) {
+      throw new EngineError(`Rollback directory for ${engineId} ${target} is missing: ${version.dir}`, 'missing-version');
+    }
+    const from = st.activeTag;
+    st.activeTag = target;
+    st.customPath = null;
+    st.customBinary = null;
+    st.previousGoodTag = null;
+    this.store.save();
+    return { engineId, from, to: target, version: { ...version, active: true }, state: st };
+  }
+
   setCustomPath(engineId, customPath) {
     const st = this.state(engineId);
-    st.customPath = customPath || null;
+    if (!customPath) {
+      st.customPath = null;
+      st.customBinary = null;
+    } else if (st.customPath === customPath && st.customBinary) {
+      // Preserve label/default flags when the path did not change.
+    } else {
+      st.customPath = customPath;
+      st.customBinary = { path: customPath, label: path.basename(customPath), defaultFlags: '', registeredAt: Date.now() };
+    }
+    this.store.save();
+    return st;
+  }
+
+  /** Register a locally built executable with a custom label/default flags. */
+  registerCustomBinary(engineId, opts = {}) {
+    this.descriptor(engineId); // unknown engine raises a clear error
+    const raw = String(opts.path || '').trim();
+    if (!raw) throw new EngineError('Custom binary path is required.', 'binary-missing');
+    let resolved = raw;
+    if (!path.isAbsolute(raw) && !raw.includes('/') && !raw.includes('\\')) {
+      resolved = findExecutable(raw) || raw;
+    } else {
+      resolved = path.resolve(raw);
+    }
+    if (!fs.existsSync(resolved)) {
+      throw new EngineError(`Custom binary not found: ${resolved}`, 'binary-missing');
+    }
+    let stat;
+    try { stat = fs.statSync(resolved); } catch (e) { throw new EngineError(`Cannot read custom binary: ${e.message}`, 'binary-missing'); }
+    if (!stat.isFile()) throw new EngineError(`Custom binary is not a file: ${resolved}`, 'binary-missing');
+    if (process.platform !== 'win32') {
+      try { fs.accessSync(resolved, fs.constants.X_OK); }
+      catch (_) { throw new EngineError(`Custom binary is not executable (chmod +x): ${resolved}`, 'not-executable'); }
+    }
+    const st = this.state(engineId);
+    st.customPath = resolved;
+    st.customBinary = {
+      path: resolved,
+      label: String(opts.label || '').trim() || path.basename(resolved),
+      defaultFlags: String(opts.defaultFlags || '').trim(),
+      registeredAt: Date.now()
+    };
+    this.store.save();
+    return st;
+  }
+
+  clearCustomBinary(engineId) {
+    const st = this.state(engineId);
+    st.customPath = null;
+    st.customBinary = null;
     this.store.save();
     return st;
   }
@@ -142,8 +246,10 @@ class EngineRegistry {
   /** Create the right adapter bound to current install state (capability-probed). */
   adapter(engineId, capabilities) {
     const d = this.descriptor(engineId);
+    const st = this.state(engineId);
     const installed = {
-      customPath: this.store.data[engineId]?.customPath || null,
+      customPath: st.customPath || null,
+      customDefaultFlags: st.customBinary?.defaultFlags || '',
       activeVersionDir: this.activeVersionDir(engineId)
     };
     return createAdapter(d, installed, capabilities);
@@ -152,8 +258,10 @@ class EngineRegistry {
   /** Probe the engine version via its CLI. Returns null when unavailable. */
   probeVersion(engineId) {
     const d = this.descriptor(engineId);
+    const st = this.state(engineId);
     const installed = {
-      customPath: this.store.data[engineId]?.customPath || null,
+      customPath: st.customPath || null,
+      customDefaultFlags: st.customBinary?.defaultFlags || '',
       activeVersionDir: this.activeVersionDir(engineId)
     };
     const adapter = createAdapter(d, installed);
@@ -177,12 +285,15 @@ class EngineRegistry {
     const hardware = this.hardwareInfo();
     const out = [];
     for (const d of this.descriptors()) {
-      const st = this.store.data[d.id] || {};
+      const st = this.state(d.id);
       const versions = st.versions || [];
       const installed = {
         customPath: st.customPath || null,
+        customDefaultFlags: st.customBinary?.defaultFlags || '',
         activeVersionDir: this.activeVersionDir(d.id)
       };
+      const previousGoodTag = st.previousGoodTag && st.previousGoodTag !== st.activeTag && versions.some(v => v.tag === st.previousGoodTag) ? st.previousGoodTag : null;
+      const canRollback = versions.length > 0 && (!!st.customPath || versions.some(v => v.tag !== st.activeTag) || !!previousGoodTag);
       let adapter = null;
       let executable = null;
       let version = null;
@@ -226,9 +337,14 @@ class EngineRegistry {
         defaultPort: d.defaultPort,
         defaultBind: d.defaultBind,
         installed: versions.length > 0 || !!st.customPath,
-        versions: versions.map(v => ({ tag: v.tag, label: v.label || v.tag, installedAt: v.installedAt, active: v.tag === st.activeTag })),
+        versions: versions.map(v => ({ tag: v.tag, label: v.label || v.tag, installedAt: v.installedAt, active: v.tag === st.activeTag, previousGood: v.tag === previousGoodTag })),
         activeTag: st.activeTag || null,
+        previousGoodTag,
+        canRollback,
         customPath: st.customPath || null,
+        customBinary: st.customBinary || null,
+        customLabel: st.customBinary?.label || null,
+        customDefaultFlags: st.customBinary?.defaultFlags || '',
         executable,
         version,
         error,

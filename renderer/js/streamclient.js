@@ -26,6 +26,30 @@ class StreamClient {
     let usage = null;
     let stopped = false;
     let serverDone = false;
+    let finishReason = null;
+    const toolCallMap = new Map();
+    const mergeToolCall = (tc) => {
+      if (!tc || typeof tc !== 'object') return;
+      const idx = Number.isInteger(tc.index)
+        ? tc.index
+        : (tc.index != null && !Number.isNaN(Number(tc.index)) ? Number(tc.index) : toolCallMap.size);
+      let cur = toolCallMap.get(idx);
+      if (!cur) {
+        cur = { id: null, type: 'function', function: { name: '', arguments: '' } };
+        toolCallMap.set(idx, cur);
+      }
+      if (tc.id && !cur.id) cur.id = String(tc.id);
+      if (tc.type) cur.type = tc.type;
+      const fn = tc.function || {};
+      if (fn.name) cur.function.name += String(fn.name);
+      if (fn.arguments !== undefined && fn.arguments !== null) {
+        cur.function.arguments += typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments);
+      }
+      if (!fn.name && tc.name) cur.function.name += String(tc.name);
+      if (fn.arguments === undefined && tc.arguments !== undefined && tc.arguments !== null) {
+        cur.function.arguments += typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments);
+      }
+    };
 
     const thinking = opts.thinking
       || (opts.params && opts.params.thinkingMode)
@@ -42,6 +66,12 @@ class StreamClient {
     // the engine default untouched.
     // llama.cpp streams include usage only when explicitly requested.
     if (opts.engineFamily === 'llama.cpp') body.stream_options = { include_usage: true };
+    if (Array.isArray(opts.tools) && opts.tools.length) {
+      body.tools = opts.tools;
+      if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
+    } else if (opts.toolChoice !== undefined) {
+      body.tool_choice = opts.toolChoice;
+    }
     if (thinking === 'on') {
       body.think = true;
       body.chat_template_kwargs = { enable_thinking: true };
@@ -92,6 +122,22 @@ class StreamClient {
           if (j.error) throw new Error(j.error.message || 'engine error');
           const choice = (j.choices && j.choices[0]) || {};
           const delta = choice.delta || {};
+          if (choice.finish_reason) finishReason = choice.finish_reason;
+          if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+            if (firstTokenAt === null) firstTokenAt = Date.now();
+            for (const tc of delta.tool_calls) mergeToolCall(tc);
+          }
+          if (Array.isArray(choice.message && choice.message.tool_calls)) {
+            for (const tc of choice.message.tool_calls) mergeToolCall(tc);
+          }
+          // Legacy single function_call shape (older OpenAI-compatible servers).
+          if (delta.function_call) {
+            if (firstTokenAt === null) firstTokenAt = Date.now();
+            mergeToolCall({ index: 0, type: 'function', function: delta.function_call });
+          }
+          if (choice.message && choice.message.function_call) {
+            mergeToolCall({ index: 0, type: 'function', function: choice.message.function_call });
+          }
           // reasoning channel: llama.cpp deepseek format / ollama
           const rChunk = delta.reasoning_content !== undefined ? delta.reasoning_content
             : (delta.reasoning !== undefined ? delta.reasoning : null);
@@ -157,6 +203,19 @@ class StreamClient {
     // Clamp to at least 1ms so instantaneous mock streams still yield a finite tps.
     const rawGenMs = firstTokenAt ? (Date.now() - firstTokenAt) : elapsedMs;
     const genElapsedMs = Math.max(rawGenMs > 0 ? rawGenMs : elapsedMs, 1);
+    const toolCalls = [...toolCallMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, tc]) => ({
+        id: tc.id || null,
+        type: tc.type || 'function',
+        function: {
+          name: tc.function && tc.function.name ? String(tc.function.name) : '',
+          arguments: tc.function && tc.function.arguments != null
+            ? String(tc.function.arguments)
+            : ''
+        }
+      }))
+      .filter(tc => tc.function.name);
     return {
       content,
       reasoning: reasoning || null,
@@ -166,6 +225,8 @@ class StreamClient {
       tps: genTokens != null ? genTokens / (genElapsedMs / 1000) : null,
       stopped,
       serverDone,
+      finishReason,
+      toolCalls,
       thinkingMode: thinking
     };
   }
@@ -173,10 +234,15 @@ class StreamClient {
   /** Non-streaming helper (benchmarks, connection tests). */
   static async complete(opts) {
     const fetchImpl = opts.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+    const body = { model: opts.model || 'default', messages: opts.messages || [], stream: false, ...buildSampling(opts.params) };
+    if (Array.isArray(opts.tools) && opts.tools.length) {
+      body.tools = opts.tools;
+      if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
+    }
     const res = await fetchImpl(`${opts.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: opts.model || 'default', messages: opts.messages || [], stream: false, ...buildSampling(opts.params) }),
+      body: JSON.stringify(body),
       signal: opts.signal
     });
     if (!res.ok) throw new Error(`Request failed: HTTP ${res.status}`);
@@ -214,6 +280,101 @@ function normalizeUsage(u) {
   return out;
 }
 
+/**
+ * Frame scheduler used by streaming and log-tail renderers. Browser builds
+ * use requestAnimationFrame; Node tests can inject a deterministic scheduler.
+ */
+function createFrameScheduler(opts = {}) {
+  const request = opts.requestFrame || (typeof requestAnimationFrame === 'function'
+    ? cb => requestAnimationFrame(cb)
+    : cb => setTimeout(() => cb(Date.now()), 16));
+  const cancel = opts.cancelFrame || (typeof cancelAnimationFrame === 'function'
+    ? id => cancelAnimationFrame(id)
+    : id => clearTimeout(id));
+  return { request, cancel };
+}
+
+/**
+ * Coalesces high-frequency token deltas into at most one render per frame.
+ * The minimum interval keeps a 100+ tok/s stream near 30 fps instead of
+ * forcing a Markdown parse for every token. A max delay guarantees visible
+ * progress even when frames are scarce.
+ */
+class StreamBatcher {
+  constructor(opts = {}) {
+    this.onFlush = opts.onFlush || (() => {});
+    this.minIntervalMs = opts.minIntervalMs == null ? 33 : opts.minIntervalMs;
+    this.maxDelayMs = opts.maxDelayMs == null ? 100 : opts.maxDelayMs;
+    this._now = opts.now || (() => Date.now());
+    const scheduler = createFrameScheduler(opts);
+    this._requestFrame = scheduler.request;
+    this._cancelFrame = scheduler.cancel;
+    this._buffer = '';
+    this._frame = null;
+    this._lastFlush = -Infinity;
+    this._firstPendingAt = null;
+    this._disposed = false;
+  }
+
+  push(text) {
+    if (text == null || text === '' || this._disposed) return;
+    this._buffer += String(text);
+    if (this._firstPendingAt === null) this._firstPendingAt = this._now();
+    this._schedule();
+  }
+
+  _schedule() {
+    if (this._frame !== null || this._disposed) return;
+    this._frame = this._requestFrame(() => {
+      this._frame = null;
+      this._tick();
+    });
+  }
+
+  _tick() {
+    if (this._disposed) return;
+    if (!this._buffer) return;
+    const now = this._now();
+    const sinceFlush = now - this._lastFlush;
+    const pendingFor = this._firstPendingAt === null ? 0 : now - this._firstPendingAt;
+    if (sinceFlush >= this.minIntervalMs || pendingFor >= this.maxDelayMs) {
+      this.flush();
+      return;
+    }
+    this._schedule();
+  }
+
+  flush() {
+    if (!this._buffer) return '';
+    const text = this._buffer;
+    this._buffer = '';
+    this._firstPendingAt = null;
+    this._lastFlush = this._now();
+    this.onFlush(text);
+    return text;
+  }
+
+  flushNow() {
+    if (this._frame !== null) {
+      this._cancelFrame(this._frame);
+      this._frame = null;
+    }
+    return this.flush();
+  }
+
+  get pending() { return this._buffer; }
+
+  dispose() {
+    this._disposed = true;
+    if (this._frame !== null) {
+      this._cancelFrame(this._frame);
+      this._frame = null;
+    }
+    this._buffer = '';
+    this._firstPendingAt = null;
+  }
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { StreamClient, normalizeUsage, buildSampling };
+  module.exports = { StreamClient, normalizeUsage, buildSampling, StreamBatcher, createFrameScheduler };
 }

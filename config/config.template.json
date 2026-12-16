@@ -25,6 +25,10 @@
     "stream": true,
     "showThinking": true
   },
+  "mcp": {
+    "servers": [],
+    "approvals": {}
+  },
   "logging": {
     "level": "info"
   }

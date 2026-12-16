@@ -1,16 +1,60 @@
 'use strict';
 /* Settings view + shared UI helpers (toast, modal). */
+
+const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790/mcp';
+const DEFAULT_MAX_AGENT_STEPS = 12;
+
+function normalizeBridgeSettings(input = {}) {
+  const rawUrl = String(input.bridgeUrl == null ? '' : input.bridgeUrl).trim() || DEFAULT_BRIDGE_URL;
+  let parsed = null;
+  try { parsed = new URL(rawUrl); } catch (_) { parsed = null; }
+  if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+    throw new Error('Bridge URL must start with http:// or https://');
+  }
+  const rawToken = String(input.bridgeToken == null ? '' : input.bridgeToken).trim();
+  const rawRefreshToken = String(input.bridgeRefreshToken == null ? '' : input.bridgeRefreshToken).trim();
+  const rawClientId = String(input.bridgeClientId == null ? '' : input.bridgeClientId).trim();
+  const rawClientSecret = String(input.bridgeClientSecret == null ? '' : input.bridgeClientSecret).trim();
+  const rawSteps = Number(input.maxAgentSteps);
+  const maxAgentSteps = Number.isFinite(rawSteps)
+    ? Math.max(1, Math.min(50, Math.round(rawSteps)))
+    : DEFAULT_MAX_AGENT_STEPS;
+  return {
+    bridgeUrl: rawUrl,
+    bridgeToken: rawToken || null,
+    bridgeRefreshToken: rawRefreshToken || null,
+    bridgeClientId: rawClientId || null,
+    bridgeClientSecret: rawClientSecret || null,
+    maxAgentSteps
+  };
+}
+
+async function saveBridgeSettings(bridge, input = {}) {
+  const settings = normalizeBridgeSettings(input);
+  if (!bridge || typeof bridge.setConfig !== 'function') throw new Error('Settings bridge is unavailable');
+  await bridge.setConfig('mcp.bridgeUrl', settings.bridgeUrl);
+  await bridge.setConfig('mcp.bridgeToken', settings.bridgeToken);
+  await bridge.setConfig('mcp.bridgeRefreshToken', settings.bridgeRefreshToken);
+  await bridge.setConfig('mcp.bridgeClientId', settings.bridgeClientId);
+  await bridge.setConfig('mcp.bridgeClientSecret', settings.bridgeClientSecret);
+  await bridge.setConfig('mcp.maxAgentSteps', settings.maxAgentSteps);
+  return settings;
+}
+
 const SettingsView = (() => {
   const $ = id => document.getElementById(id);
-  const state = { config: null, schema: [] };
+  const state = { config: null, schema: [], mcpServers: [] };
 
   async function init() {
     state.config = await window.Bridge.getConfig();
     state.schema = await window.Bridge.engines.paramSchema();
     renderNetwork();
+    await renderGateway();
     renderParams();
     renderChat();
+    renderMcp();
     renderDiag();
+    await renderDaemon();
   }
 
   function renderNetwork() {
@@ -36,6 +80,182 @@ const SettingsView = (() => {
       BMUtil.el('span', { class: 'hint', text: 'llama.cpp builds default to 8081/8082/8083 per engine; Ollama uses 11434 and Lemonade 8000. Ports in use are detected before launch.' })
     ]));
     box.appendChild(save);
+  }
+
+  async function renderGateway() {
+    const layout = document.querySelector('.settings-layout');
+    if (!layout) return;
+    let panel = $('settings-gateway-panel');
+    if (!panel) {
+      panel = BMUtil.el('div', { class: 'panel glass', id: 'settings-gateway-panel' });
+      layout.insertBefore(panel, layout.children[1] || null);
+    }
+    panel.innerHTML = '';
+    panel.appendChild(BMUtil.el('h3', { text: 'Unified OpenAI gateway' }));
+
+    const cfg = {
+      enabled: true, bind: '127.0.0.1', port: 11435, apiKey: null, autoLoad: true,
+      requestTimeoutMs: 180000, idleTtlSeconds: 600, swapOnLoad: true, ...(state.config.gateway || {})
+    };
+
+    let status = null;
+    if (window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function') {
+      try { status = await window.Bridge.gateway.status(); } catch (_) { /* preview/error */ }
+    }
+    const statusBox = BMUtil.el('div', {});
+    const paintStatus = (st) => {
+      status = st || status;
+      statusBox.innerHTML = '';
+      const running = !!(status && status.running);
+      statusBox.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { class: `badge ${running ? 'badge-on' : (status && status.error ? 'badge-err' : '')}`, text: running ? 'running' : 'stopped' }),
+        BMUtil.el('span', { class: 'mono small', text: (status && status.baseUrl) || `http://${cfg.bind === '0.0.0.0' ? '127.0.0.1' : cfg.bind}:${cfg.port}/v1` }),
+        BMUtil.el('span', { class: 'badge', text: status && status.authEnabled ? 'Bearer auth on' : 'no auth' })
+      ]));
+      if (status && status.error) statusBox.appendChild(BMUtil.el('div', { class: 'model-err small', text: status.error }));
+      if (running) {
+        statusBox.appendChild(BMUtil.el('div', { class: 'hint', text: `Active requests: ${status.activeRequests || 0} · loaded servers: ${(status.activeServers || []).length}` }));
+      }
+    };
+    paintStatus(status);
+    panel.appendChild(statusBox);
+
+    panel.appendChild(BMUtil.el('p', { class: 'hint', text: 'One port for every client. Routes /v1/models, /v1/chat/completions (streaming or not), /v1/completions and /v1/embeddings by the requested model ID. Unloaded library models can be loaded automatically; idle managed models are stopped to free VRAM.' }));
+
+    const enabled = BMUtil.el('input', { type: 'checkbox' }); enabled.checked = cfg.enabled !== false;
+    const portInput = BMUtil.el('input', { type: 'number', min: 1, max: 65535, value: cfg.port || 11435 });
+    const bindSel = BMUtil.el('select');
+    for (const [value, label] of [
+      ['127.0.0.1', '127.0.0.1 — this machine only (recommended)'],
+      ['0.0.0.0', '0.0.0.0 — LAN / Tailscale reachable'],
+      ['__custom', 'Specific interface IP…']
+    ]) bindSel.appendChild(BMUtil.el('option', { value, text: label }));
+    const listedBind = ['127.0.0.1', '0.0.0.0'].includes(cfg.bind || '');
+    bindSel.value = listedBind ? (cfg.bind || '127.0.0.1') : '__custom';
+    const customBind = BMUtil.el('input', { type: 'text', placeholder: 'e.g. 100.64.0.10 or 192.168.1.20', value: listedBind ? '' : (cfg.bind || '') });
+    customBind.style.display = listedBind ? 'none' : '';
+    bindSel.addEventListener('change', () => {
+      customBind.style.display = bindSel.value === '__custom' ? '' : 'none';
+      if (bindSel.value !== '__custom') customBind.value = bindSel.value;
+    });
+
+    const autoLoad = BMUtil.el('input', { type: 'checkbox' }); autoLoad.checked = cfg.autoLoad !== false;
+    const swapOnLoad = BMUtil.el('input', { type: 'checkbox' }); swapOnLoad.checked = cfg.swapOnLoad !== false;
+    const idleInput = BMUtil.el('input', { type: 'number', min: 0, step: 1, value: cfg.idleTtlSeconds !== undefined ? cfg.idleTtlSeconds : 600 });
+    const timeoutInput = BMUtil.el('input', { type: 'number', min: 1, step: 5, value: Math.max(1, Math.round((cfg.requestTimeoutMs || 180000) / 1000)) });
+
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('label', { class: 'check' }, [enabled, BMUtil.el('span', { text: 'Start the unified gateway with the app' })]),
+      BMUtil.el('span', { class: 'hint', text: 'Disable to keep the port closed; running model servers remain unchanged.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Gateway port' }), portInput,
+      BMUtil.el('span', { class: 'hint', text: 'Default 11435. Clients use http://HOST:PORT/v1 as their OpenAI base URL.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Bind address' }), bindSel,
+      BMUtil.el('span', { class: 'hint', text: 'Use 127.0.0.1 for local-only access, 0.0.0.0 for LAN, or a specific interface/Tailscale IP.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [customBind, BMUtil.el('span', { class: 'hint', text: 'Required only when “Specific interface IP” is selected.' })]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('label', { class: 'check' }, [autoLoad, BMUtil.el('span', { text: 'Auto-load unloaded library models on request' })]),
+      BMUtil.el('span', { class: 'hint', text: `Requests wait up to the load timeout for the model to become ready.` })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('label', { class: 'check' }, [swapOnLoad, BMUtil.el('span', { text: 'Unload idle auto-loaded models before loading another' })]),
+      BMUtil.el('span', { class: 'hint', text: 'Frees VRAM for the newly requested model; servers with active requests are never stopped.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Load timeout (s)' }), timeoutInput,
+      BMUtil.el('span', { text: 'Idle unload (s, 0 = never)' }), idleInput
+    ]));
+
+    let apiKey = cfg.apiKey || '';
+    const keyInput = BMUtil.el('input', { type: 'text', class: 'mono', placeholder: 'Not set — authentication is off' });
+    keyInput.value = apiKey;
+    keyInput.readOnly = true;
+    const keyBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: apiKey ? '⟳ Rotate key' : 'Generate API key' });
+    const copyBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Copy key' });
+    const clearBtn = BMUtil.el('button', { class: 'btn btn-danger btn-sm', text: 'Disable auth' });
+    clearBtn.disabled = !apiKey;
+    const syncKeyUi = () => {
+      keyInput.value = apiKey;
+      keyBtn.textContent = apiKey ? '⟳ Rotate key' : 'Generate API key';
+      clearBtn.disabled = !apiKey;
+      state.config.gateway = { ...(state.config.gateway || {}), apiKey: apiKey || null };
+    };
+    const refreshStatus = async () => {
+      if (!window.Bridge.gateway || !window.Bridge.gateway.status) return;
+      try { paintStatus(await window.Bridge.gateway.status()); } catch (_) { /* keep old */ }
+    };
+    keyBtn.addEventListener('click', async () => {
+      try {
+        const k = await window.Bridge.gateway[apiKey ? 'rotateKey' : 'generateKey']();
+        apiKey = k || '';
+        syncKeyUi();
+        await refreshStatus();
+        toast(apiKey ? 'API key generated — copy it before rotating again' : 'No key returned', apiKey ? 'ok' : 'err', 5000);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    copyBtn.addEventListener('click', async () => {
+      if (!apiKey) { toast('No API key set', 'warn'); return; }
+      try { await navigator.clipboard.writeText(apiKey); toast('API key copied', 'ok'); }
+      catch (_) { toast('Clipboard unavailable — select and copy the key field', 'warn'); }
+    });
+    clearBtn.addEventListener('click', async () => {
+      try {
+        await window.Bridge.gateway.clearKey();
+        apiKey = '';
+        syncKeyUi();
+        await refreshStatus();
+        toast('Authentication disabled — gateway accepts unauthenticated requests from the bound interface', 'warn', 5000);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Bearer API key' }), keyInput,
+      BMUtil.el('span', { class: 'hint', text: 'Sent as Authorization: Bearer <key>. Leave unset to disable authentication on loopback. LAN/tailnet binds require a key.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px' }, [keyBtn, copyBtn, clearBtn]));
+
+    const saveBtn = BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save & apply gateway settings' });
+    const startBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '▶ Start' });
+    const stopBtn = BMUtil.el('button', { class: 'btn btn-danger btn-sm', text: '■ Stop' });
+    saveBtn.addEventListener('click', async () => {
+      const rawBind = bindSel.value === '__custom' ? customBind.value.trim() : bindSel.value;
+      const port = Number(portInput.value);
+      if (!rawBind) { toast('Enter a bind address first', 'warn'); return; }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) { toast('Gateway port must be between 1 and 65535', 'warn'); return; }
+      const idleTtlSeconds = Math.max(0, Number(idleInput.value) || 0);
+      const requestTimeoutMs = Math.max(1, Math.round(Number(timeoutInput.value) || 180)) * 1000;
+      try {
+        await window.Bridge.setConfig('gateway.enabled', enabled.checked);
+        await window.Bridge.setConfig('gateway.bind', rawBind);
+        await window.Bridge.setConfig('gateway.port', port);
+        await window.Bridge.setConfig('gateway.autoLoad', autoLoad.checked);
+        await window.Bridge.setConfig('gateway.swapOnLoad', swapOnLoad.checked);
+        await window.Bridge.setConfig('gateway.requestTimeoutMs', requestTimeoutMs);
+        await window.Bridge.setConfig('gateway.idleTtlSeconds', idleTtlSeconds);
+        state.config.gateway = { ...(state.config.gateway || {}), enabled: enabled.checked, bind: rawBind, port, autoLoad: autoLoad.checked, swapOnLoad: swapOnLoad.checked, requestTimeoutMs, idleTtlSeconds };
+        let st = null;
+        if (window.Bridge.gateway && typeof window.Bridge.gateway.applyConfig === 'function') st = await window.Bridge.gateway.applyConfig();
+        else if (window.Bridge.gateway && window.Bridge.gateway.status) st = await window.Bridge.gateway.status();
+        paintStatus(st);
+        toast(enabled.checked ? 'Gateway settings saved and applied' : 'Gateway settings saved — gateway disabled', 'ok');
+        if (rawBind !== '127.0.0.1' && !apiKey) {
+          toast('The gateway requires an API key to bind beyond loopback. Generate a key, then save again.', 'warn', 6000);
+        }
+      } catch (e) { toast(e.message, 'err', 6000); await refreshStatus(); }
+    });
+    startBtn.addEventListener('click', async () => {
+      try { const st = await window.Bridge.gateway.start(); paintStatus(st); toast('Gateway started', 'ok'); }
+      catch (e) { toast(e.message, 'err', 6000); await refreshStatus(); }
+    });
+    stopBtn.addEventListener('click', async () => {
+      try { const st = await window.Bridge.gateway.stop(); paintStatus(st); toast('Gateway stopped', 'ok'); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+    panel.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-top:8px' }, [saveBtn, startBtn, stopBtn]));
+    panel.appendChild(BMUtil.el('p', { class: 'hint', style: 'margin-top:8px', text: 'Authentication, auto-load, idle TTL and swap behaviour apply immediately. Changing the port or bind restarts the gateway.' }));
   }
 
   function renderParams() {
@@ -76,6 +296,292 @@ const SettingsView = (() => {
     } }));
   }
 
+  function splitArgs(text) {
+    const out = [];
+    let cur = '';
+    let quote = null;
+    for (const ch of String(text || '')) {
+      if (quote) {
+        if (ch === quote) quote = null;
+        else cur += ch;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (/\s/.test(ch)) {
+        if (cur) { out.push(cur); cur = ''; }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function renderMcp() {
+    const box = $('settings-mcp');
+    if (!box) return;
+    box.innerHTML = '';
+    const cfgMcp = (state.config && state.config.mcp) || {};
+    const servers = Array.isArray(cfgMcp.servers) ? cfgMcp.servers.map(s => ({ ...s })) : [];
+    const rows = BMUtil.el('div');
+
+    const bridgeCfg = {
+      bridgeUrl: cfgMcp.bridgeUrl || DEFAULT_BRIDGE_URL,
+      bridgeToken: cfgMcp.bridgeToken || '',
+      bridgeRefreshToken: cfgMcp.bridgeRefreshToken || '',
+      bridgeClientId: cfgMcp.bridgeClientId || '',
+      bridgeClientSecret: cfgMcp.bridgeClientSecret || '',
+      maxAgentSteps: cfgMcp.maxAgentSteps || DEFAULT_MAX_AGENT_STEPS
+    };
+    const bridgeUrlInput = BMUtil.el('input', { type: 'text', class: 'mono', value: bridgeCfg.bridgeUrl, placeholder: DEFAULT_BRIDGE_URL });
+    const bridgeTokenInput = BMUtil.el('input', { type: 'password', class: 'mono', value: bridgeCfg.bridgeToken, placeholder: 'Optional bearer token' });
+    const bridgeRefreshTokenInput = BMUtil.el('input', { type: 'password', class: 'mono', value: bridgeCfg.bridgeRefreshToken, placeholder: 'Optional refresh token' });
+    const bridgeClientIdInput = BMUtil.el('input', { type: 'text', class: 'mono', value: bridgeCfg.bridgeClientId, placeholder: 'OAuth client ID' });
+    const bridgeClientSecretInput = BMUtil.el('input', { type: 'password', class: 'mono', value: bridgeCfg.bridgeClientSecret, placeholder: 'OAuth client secret' });
+    const maxStepsInput = BMUtil.el('input', { type: 'number', min: 1, max: 50, step: 1, value: bridgeCfg.maxAgentSteps });
+    const bridgeResult = BMUtil.el('div', { class: 'mcp-bridge-result small dim' });
+    const renderBridgeResult = (tools, status) => {
+      bridgeResult.innerHTML = '';
+      bridgeResult.appendChild(BMUtil.el('div', { class: 'mcp-tool-line' }, [
+        BMUtil.el('span', { class: 'badge ' + (status && status.connected ? 'badge-on' : 'badge-off'), text: status && status.connected ? 'connected' : 'disconnected' }),
+        BMUtil.el('span', { text: ` ${tools.length} tool(s)` })
+      ]));
+      for (const t of tools) {
+        const fn = t && t.function ? t.function : t;
+        bridgeResult.appendChild(BMUtil.el('div', { class: 'mcp-tool-line mono small', text: '  ' + (fn.name || 'tool') + (fn.description ? ' — ' + fn.description : '') }));
+      }
+      if (!tools.length) bridgeResult.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No tools discovered.' }));
+    };
+    const saveBridgeBtn = BMUtil.el('button', {
+      class: 'btn btn-primary btn-sm', text: 'Save bridge settings',
+      onclick: async () => {
+        try {
+          const saved = await saveBridgeSettings(window.Bridge, {
+            bridgeUrl: bridgeUrlInput.value,
+            bridgeToken: bridgeTokenInput.value,
+            bridgeRefreshToken: bridgeRefreshTokenInput.value,
+            bridgeClientId: bridgeClientIdInput.value,
+            bridgeClientSecret: bridgeClientSecretInput.value,
+            maxAgentSteps: maxStepsInput.value
+          });
+          state.config.mcp = { ...(state.config.mcp || {}), ...saved };
+          bridgeUrlInput.value = saved.bridgeUrl;
+          bridgeTokenInput.value = saved.bridgeToken || '';
+          bridgeRefreshTokenInput.value = saved.bridgeRefreshToken || '';
+          bridgeClientIdInput.value = saved.bridgeClientId || '';
+          bridgeClientSecretInput.value = saved.bridgeClientSecret || '';
+          maxStepsInput.value = saved.maxAgentSteps;
+          toast('MCP bridge settings saved', 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+      }
+    });
+    const oauthBridgeBtn = BMUtil.el('button', {
+      class: 'btn btn-primary btn-sm', text: 'Connect with OAuth',
+      onclick: async () => {
+        const mcp = (window.Bridge && window.Bridge.mcp) || {};
+        if (typeof mcp.oauthConnect !== 'function') {
+          toast('OAuth login is only available in the desktop app', 'err');
+          return;
+        }
+        const originalText = oauthBridgeBtn.textContent;
+        oauthBridgeBtn.disabled = true;
+        oauthBridgeBtn.textContent = 'Waiting for browser…';
+        bridgeResult.textContent = 'Opening the bridge consent page in your browser…';
+        try {
+          const existingMcp = (state.config && state.config.mcp) || {};
+          const settings = normalizeBridgeSettings({
+            bridgeUrl: bridgeUrlInput.value,
+            bridgeToken: existingMcp.bridgeToken,
+            bridgeRefreshToken: existingMcp.bridgeRefreshToken,
+            bridgeClientId: existingMcp.bridgeClientId,
+            bridgeClientSecret: existingMcp.bridgeClientSecret,
+            maxAgentSteps: maxStepsInput.value
+          });
+          await saveBridgeSettings(window.Bridge, settings);
+          state.config.mcp = { ...existingMcp, ...settings };
+          await mcp.oauthConnect();
+          const cfg = await window.Bridge.getConfig();
+          state.config = cfg;
+          const savedMcp = (cfg && cfg.mcp) || {};
+          bridgeUrlInput.value = savedMcp.bridgeUrl || settings.bridgeUrl;
+          bridgeTokenInput.value = savedMcp.bridgeToken || '';
+          bridgeRefreshTokenInput.value = savedMcp.bridgeRefreshToken || '';
+          bridgeClientIdInput.value = savedMcp.bridgeClientId || '';
+          bridgeClientSecretInput.value = savedMcp.bridgeClientSecret || '';
+          maxStepsInput.value = savedMcp.maxAgentSteps || settings.maxAgentSteps;
+          let listed = null;
+          if (typeof mcp.listTools === 'function') listed = await mcp.listTools();
+          const tools = Array.isArray(listed) ? listed : ((listed && listed.tools) || []);
+          const status = (listed && listed.status) || (typeof mcp.status === 'function' ? await mcp.status() : null);
+          renderBridgeResult(tools, status);
+          toast('Connected to tim-mcp-bridge', 'ok');
+        } catch (e) {
+          bridgeResult.textContent = 'OAuth connection failed: ' + e.message;
+          toast(e.message, 'err', 5000);
+        } finally {
+          oauthBridgeBtn.disabled = false;
+          oauthBridgeBtn.textContent = originalText;
+        }
+      }
+    });
+    const testBridgeBtn = BMUtil.el('button', {
+      class: 'btn btn-ghost btn-sm', text: 'Save & Test Connection',
+      onclick: async () => {
+        bridgeResult.textContent = 'Connecting…';
+        try {
+          const settings = normalizeBridgeSettings({
+            bridgeUrl: bridgeUrlInput.value,
+            bridgeToken: bridgeTokenInput.value,
+            bridgeRefreshToken: bridgeRefreshTokenInput.value,
+            bridgeClientId: bridgeClientIdInput.value,
+            bridgeClientSecret: bridgeClientSecretInput.value,
+            maxAgentSteps: maxStepsInput.value
+          });
+          await saveBridgeSettings(window.Bridge, settings);
+          state.config.mcp = { ...(state.config.mcp || {}), ...settings };
+          const mcp = (window.Bridge && window.Bridge.mcp) || {};
+          if (typeof mcp.connect === 'function') await mcp.connect(settings.bridgeUrl, settings.bridgeToken);
+          let listed = null;
+          if (typeof mcp.listTools === 'function') listed = await mcp.listTools();
+          else if (typeof mcp.tools === 'function') listed = { tools: await mcp.tools() };
+          const tools = Array.isArray(listed) ? listed : ((listed && listed.tools) || []);
+          const status = (listed && listed.status) || (typeof mcp.status === 'function' ? await mcp.status() : null);
+          renderBridgeResult(tools, status);
+        } catch (e) {
+          bridgeResult.textContent = 'Connection failed: ' + e.message;
+        }
+      }
+    });
+    box.appendChild(BMUtil.el('div', { class: 'mcp-bridge-section' }, [
+      BMUtil.el('h4', { text: 'MCP Bridge (tim-mcp-bridge)' }),
+      BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { text: 'Bridge URL' }), bridgeUrlInput,
+        BMUtil.el('span', { class: 'hint', text: 'Streamable HTTP endpoint. Default http://127.0.0.1:8790/mcp.' })
+      ]),
+      BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { text: 'Bridge token' }), bridgeTokenInput,
+        BMUtil.el('span', { class: 'hint', text: 'Optional OAuth bearer token for the HTTP bridge. It is stored in config.json.' })
+      ]),
+      BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { text: 'Refresh token' }), bridgeRefreshTokenInput,
+        BMUtil.el('span', { class: 'hint', text: 'Lets Black Mirror renew an expired access token automatically.' })
+      ]),
+      BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { text: 'OAuth client ID' }), bridgeClientIdInput,
+        BMUtil.el('span', { class: 'hint', text: 'The client that owns the refresh token.' })
+      ]),
+      BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { text: 'OAuth client secret' }), bridgeClientSecretInput,
+        BMUtil.el('span', { class: 'hint', text: 'Required only when the OAuth client has a secret.' })
+      ]),
+      BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { text: 'Max agent steps' }), maxStepsInput,
+        BMUtil.el('span', { class: 'hint', text: 'Safety cap for tool-call rounds (default 12).' })
+      ]),
+      BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px' }, [oauthBridgeBtn, saveBridgeBtn, testBridgeBtn]),
+      bridgeResult
+    ]));
+
+    function addRow(server = {}) {
+      const enabled = BMUtil.el('input', { type: 'checkbox', title: 'Enabled' });
+      enabled.checked = server.enabled !== false;
+      const id = BMUtil.el('input', { type: 'text', placeholder: 'id', value: server.id || server.label || '' });
+      const transport = BMUtil.el('select', {}, [
+        BMUtil.el('option', { value: 'stdio', text: 'stdio' }),
+        BMUtil.el('option', { value: 'http', text: 'http' })
+      ]);
+      transport.value = server.transport === 'http' || (!server.transport && server.url) ? 'http' : 'stdio';
+      const command = BMUtil.el('input', { type: 'text', placeholder: 'command (stdio)', value: server.command || '' });
+      const args = BMUtil.el('input', { type: 'text', placeholder: 'args (space-separated)', value: Array.isArray(server.args) ? server.args.join(' ') : (server.args || '') });
+      const url = BMUtil.el('input', { type: 'text', placeholder: 'http://127.0.0.1:3001/mcp', value: server.url || '' });
+      const remove = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '✕', title: 'Remove server', onclick: () => row.remove() });
+      const row = BMUtil.el('div', { class: 'mcp-server-row' }, [enabled, id, transport, command, args, url, remove]);
+      row._server = server;
+      rows.appendChild(row);
+    }
+    for (const s of servers) addRow(s);
+
+    const addBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '＋ Add server', onclick: () => addRow({}) });
+    const saveBtn = BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save MCP servers', onclick: async () => {
+      const next = [];
+      rows.querySelectorAll('.mcp-server-row').forEach(row => {
+        const inputs = row.querySelectorAll('input, select');
+        const isEnabled = inputs[0].checked;
+        const sid = inputs[1].value.trim();
+        const tr = inputs[2].value;
+        const cmd = inputs[3].value.trim();
+        const argStr = inputs[4].value.trim();
+        const link = inputs[5].value.trim();
+        if (!sid && !cmd && !link) return;
+        const server = {
+          ...(row._server || {}),
+          id: sid || ('server-' + (next.length + 1)),
+          label: sid || cmd || link || ('server-' + (next.length + 1)),
+          enabled: isEnabled,
+          transport: tr
+        };
+        if (tr === 'stdio') { server.command = cmd; server.args = splitArgs(argStr); }
+        else server.url = link;
+        next.push(server);
+      });
+      try {
+        let st = null;
+        if (window.Bridge.mcp && window.Bridge.mcp.setServers) st = await window.Bridge.mcp.setServers(next);
+        else await window.Bridge.setConfig('mcp.servers', next);
+        state.config.mcp = {
+          ...(cfgMcp || {}),
+          servers: next,
+          approvals: (st && st.approvals) || cfgMcp.approvals || {}
+        };
+        state.mcpServers = next;
+        toast('MCP servers saved' + (st ? ' and refreshed' : ''), 'ok');
+        renderMcp();
+      } catch (e) { toast(e.message, 'err'); }
+    } });
+    const refreshBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '⟳ Refresh tools', onclick: async () => {
+      try {
+        if (window.Bridge.mcp && window.Bridge.mcp.refresh) await window.Bridge.mcp.refresh();
+        renderMcp();
+        toast('MCP tools refreshed', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    } });
+
+    box.appendChild(rows);
+    box.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:8px 0' }, [addBtn, saveBtn, refreshBtn]));
+    const statusBox = BMUtil.el('div', { class: 'mcp-status-list' });
+    box.appendChild(statusBox);
+
+    if (window.Bridge.mcp && window.Bridge.mcp.list) {
+      window.Bridge.mcp.list().then(st => {
+        statusBox.innerHTML = '';
+        const list = (st && st.servers) || [];
+        if (!list.length) {
+          statusBox.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No MCP servers configured.' }));
+          return;
+        }
+        for (const srv of list) {
+          const badgeClass = srv.status === 'connected' ? 'badge-on' : (srv.status === 'error' ? 'badge-err' : 'badge-off');
+          statusBox.appendChild(BMUtil.el('div', { class: 'mcp-tool-line' }, [
+            BMUtil.el('span', { class: 'badge ' + badgeClass, text: srv.status }),
+            BMUtil.el('span', { text: '  ' + srv.label + ' · ' + (srv.toolCount || 0) + ' tool(s)' }),
+            srv.error ? BMUtil.el('span', { class: 'dim small', text: ' — ' + srv.error }) : null
+          ]));
+        }
+        const tools = (st && st.tools) || [];
+        if (tools.length) {
+          for (const t of tools) {
+            statusBox.appendChild(BMUtil.el('div', { class: 'mcp-tool-line mono small', text: '  ' + t.name + (t.description ? ' — ' + t.description : '') }));
+          }
+        } else {
+          statusBox.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No tools discovered yet. Check the server status, then refresh.' }));
+        }
+      }).catch(e => {
+        statusBox.innerHTML = '';
+        statusBox.appendChild(BMUtil.el('div', { class: 'dim small', text: 'MCP status unavailable: ' + e.message }));
+      });
+    }
+    box.appendChild(BMUtil.el('p', { class: 'hint', style: 'margin-top:6px', text: 'Advanced fields (env, headers, cwd, timeouts) can be edited in config.json under mcp.servers. Tool calls always ask for approval in chat unless allowed always.' }));
+  }
+
   function renderDiag() {
     const box = $('settings-diag');
     const levels = ['debug', 'info', 'warn', 'error'];
@@ -101,8 +607,86 @@ const SettingsView = (() => {
     } }));
   }
 
+  async function renderDaemon() {
+    let box = $('settings-daemon');
+    if (!box) {
+      const layout = document.querySelector('.settings-layout');
+      if (!layout) return;
+      box = BMUtil.el('div', { id: 'settings-daemon' });
+      layout.appendChild(BMUtil.el('div', { class: 'panel glass' }, [
+        BMUtil.el('h3', { text: 'Headless daemon (systemd user service)' }),
+        box
+      ]));
+    }
+    box.innerHTML = '';
+    let st;
+    try {
+      if (!window.Bridge.daemon) throw new Error('Daemon controls are unavailable in this bridge');
+      st = await window.Bridge.daemon.status();
+    } catch (err) {
+      box.appendChild(BMUtil.el('div', { class: 'model-err', text: 'Daemon status unavailable: ' + err.message }));
+      return;
+    }
+    const modeText = st.attached
+      ? `attached to daemon ${st.daemon && st.daemon.url ? st.daemon.url : ''}`.trim()
+      : (st.daemon ? `daemon ${st.daemon.url || ''}`.trim() : 'embedded backend (this window owns the servers)');
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Current mode' }),
+      BMUtil.el('span', { class: 'mono small', text: modeText }),
+      BMUtil.el('span', { class: 'hint', text: st.attached ? 'This window is using the running daemon. Closing the window leaves the daemon and its servers running.' : 'Start the systemd user service and restart Black Mirror to attach the GUI to the background daemon instead of spawning servers from the window.' })
+    ]));
+    if (!st.supported) {
+      box.appendChild(BMUtil.el('div', { class: 'small dim', text: 'Background service mode needs Linux with systemd user services.' }));
+      return;
+    }
+    const summary = [
+      st.installed ? 'unit installed' : 'unit not installed',
+      `service: ${st.state || (st.active ? 'active' : 'inactive')}`,
+      `enabled: ${st.enabledState || (st.enabled ? 'enabled' : 'disabled')}`
+    ].join(' · ');
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Service status' }),
+      BMUtil.el('span', { class: `mono small ${st.active ? '' : 'dim'}`, text: summary }),
+      BMUtil.el('span', { class: 'hint mono', text: st.unitFile || '' }),
+      st.error ? BMUtil.el('span', { class: 'hint', style: 'color:var(--warn)', text: st.error }) : null
+    ]));
+    const daemonCfg = (state.config && state.config.daemon) || { host: '127.0.0.1', port: 8788 };
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Daemon bind / RPC port' }),
+      BMUtil.el('span', { class: 'mono small', text: `${daemonCfg.host || '127.0.0.1'}:${daemonCfg.port || 8788}` }),
+      BMUtil.el('span', { class: 'hint', text: 'Edit daemon.host and daemon.port in config.json before installing the service, then reinstall the unit to update ExecStart.' })
+    ]));
+    const runAction = async (action, label) => {
+      try {
+        const r = await window.Bridge.daemon.service(action);
+        toast(`${label} completed${r && r.state ? ' — ' + r.state : ''}`, 'ok');
+        await renderDaemon();
+      } catch (err) { toast(err.message, 'err'); }
+    };
+    const btnRow = BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' });
+    const addBtn = (action, text, cls) => {
+      const b = BMUtil.el('button', { class: `btn ${cls || 'btn-ghost'} btn-sm`, text, onclick: () => runAction(action, text) });
+      if (!st.available) b.disabled = true;
+      btnRow.appendChild(b);
+    };
+    addBtn('install', 'Install user unit', 'btn-primary');
+    addBtn('enable', 'Enable at login');
+    addBtn('start', 'Start daemon', 'btn-primary');
+    addBtn('stop', 'Stop daemon');
+    addBtn('restart', 'Restart');
+    addBtn('status', 'Refresh status');
+    box.appendChild(btnRow);
+    if (!st.available) {
+      box.appendChild(BMUtil.el('p', { class: 'hint', text: st.error || 'systemctl --user is not available in this session.' }));
+    }
+  }
+
   return { init };
 })();
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { SettingsView, normalizeBridgeSettings, saveBridgeSettings, DEFAULT_BRIDGE_URL, DEFAULT_MAX_AGENT_STEPS };
+}
 
 /* ---------- shared toast & modal ---------- */
 function toast(message, kind = 'info', ms = 3500) {

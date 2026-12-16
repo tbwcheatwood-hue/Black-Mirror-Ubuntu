@@ -2,7 +2,7 @@
  * assessment and manually initiated staged verification tests. */
 const CompatLabView = (() => {
   const $ = id => document.getElementById(id);
-    const state = { models: [], engines: [], results: [], _timer: null };
+    const state = { models: [], engines: [], results: [], _timer: null, _lastAssessment: null };
 
   const STATUS_STYLE = {
     'verified-compatible': ['badge badge-on', 'VERIFIED COMPATIBLE'],
@@ -134,19 +134,79 @@ const CompatLabView = (() => {
   }
 
   /* ---------- compatibility assessment ---------- */
+  function suggestedSummary(r) {
+    const sp = r && r.suggestedProfile;
+    if (!sp || !sp.params) return null;
+    const p = sp.params;
+    return `Suggested profile: ${sp.engineId || 'engine'} · -ngl ${p.gpuLayers} · -c ${p.contextLength} · kv ${p.kvCacheType}` +
+      `${p.flashAttention ? ' · -fa' : ''}${p.tensorSplit ? ` · --tensor-split ${p.tensorSplit}` : ''}`;
+  }
+
+  async function saveOptimalFromAssessment() {
+    const last = state._lastAssessment;
+    if (!last) { toast('Assess a configuration first', 'warn'); return; }
+    const box = $('lab-assessment');
+    const btn = box.querySelector('[data-action="save-optimal"]');
+    if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+    try {
+      const saved = await window.Bridge.profiles.saveOptimalProfile({
+        modelPath: last.modelPath,
+        engineId: last.engineId,
+        engineTag: last.engineTag,
+        accel: last.accel,
+        params: last.params,
+        assessment: last.assessment
+      });
+      const modelName = String(last.modelPath || '').split(/[\\/]/).pop();
+      toast(`Optimal profile saved for ${modelName} — ${saved.engineId || last.engineId} · -ngl ${saved.gpuLayers} · -c ${saved.contextLength} · ${saved.kvCacheType}${saved.flashAttention ? ' · -fa' : ''}${saved.tensorSplit ? ` · split ${saved.tensorSplit}` : ''}`, 'ok', 6500);
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+    if (btn) { btn.disabled = false; btn.textContent = '★ Save Optimal Profile'; }
+  }
+
+  async function saveOptimalFromSaved(r) {
+    try {
+      const current = state.models.find(m => m.path === r.modelPath) || null;
+      const stale = r.stale || (r.modelMtimeMs != null && current && Number(r.modelMtimeMs) !== Number(current.mtimeMs));
+      const assessment = {
+        status: r.outcome === 'pass' ? (stale ? 'likely-compatible' : 'verified-compatible') : 'previously-failed',
+        key: { engineId: r.engineId, engineTag: r.engineTag, accel: r.accel, profileKey: r.profileKey, modelMtimeMs: r.modelMtimeMs },
+        savedResult: r,
+        reasons: r.reasons || []
+      };
+      const saved = await window.Bridge.profiles.saveOptimalProfile({
+        modelPath: r.modelPath,
+        engineId: r.engineId,
+        engineTag: r.engineTag,
+        accel: r.accel,
+        params: r.profileParams || {},
+        assessment
+      });
+      const modelName = String(r.modelPath || '').split(/[\\/]/).pop();
+      toast(`Optimal profile saved for ${modelName} — ${saved.engineId || r.engineId} · -ngl ${saved.gpuLayers} · -c ${saved.contextLength} · ${saved.kvCacheType}${saved.flashAttention ? ' · -fa' : ''}${saved.tensorSplit ? ` · split ${saved.tensorSplit}` : ''}`, 'ok', 6500);
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
   async function assess() {
     const modelPath = $('lab-model').value;
     const engineId = $('lab-engine').value;
+    const accel = $('lab-accel').value;
+    const params = {
+      contextLength: Number($('lab-ctx').value) || 8192,
+      kvCacheType: $('lab-kv').value,
+      flashAttention: $('lab-fa').checked,
+      cpuMoeLayers: Number($('lab-moe').value) || 0
+    };
+    const engineTag = (state.engines.find(e => e.id === engineId) || {}).activeTag || null;
     const box = $('lab-assessment');
     box.innerHTML = '';
     box.appendChild(BMUtil.el('div', { class: 'dim small', text: 'Assessing…' }));
     try {
       const r = await window.Bridge.lab.assess({
-        modelPath, engineId,
-        accel: $('lab-accel').value,
-        profileKey: 'manual',
-        params: { contextLength: Number($('lab-ctx').value) || 8192, kvCacheType: $('lab-kv').value, flashAttention: $('lab-fa').checked, cpuMoeLayers: Number($('lab-moe').value) || 0 }
+        modelPath, engineId, accel, profileKey: 'manual', params
       });
+      state._lastAssessment = { modelPath, engineId, engineTag, accel, params, assessment: r };
       box.innerHTML = '';
       const [cls, label] = STATUS_STYLE[r.status] || ['badge', r.status];
       box.appendChild(BMUtil.el('div', { class: 'lab-verdict', style: 'display:flex;gap:10px;align-items:center' }, [
@@ -163,10 +223,23 @@ const CompatLabView = (() => {
         ]));
       }
       box.appendChild(checks);
+      const suggestion = suggestedSummary(r);
+      if (suggestion) {
+        box.appendChild(BMUtil.el('div', { class: 'small mono dim', style: 'margin-top:8px', text: suggestion }));
+      }
       if (r.savedResult) {
         box.appendChild(BMUtil.el('div', { class: 'small dim', style: 'margin-top:8px', text: `Evidence: lab test ${r.savedResult.outcome}${r.savedResult.stale ? ` (STALE — ${r.savedResult.staleReason})` : ' (current)'} at ${new Date(r.savedResult.at).toLocaleString()}` }));
       }
+      if (!['unsupported', 'insufficient-information', 'previously-failed'].includes(r.status)) {
+        const saveBtn = BMUtil.el('button', {
+          class: 'btn btn-primary btn-sm', style: 'margin-top:10px',
+          text: '★ Save Optimal Profile', 'data-action': 'save-optimal',
+          onclick: saveOptimalFromAssessment
+        });
+        box.appendChild(saveBtn);
+      }
     } catch (e) {
+      state._lastAssessment = null;
       box.innerHTML = '';
       box.appendChild(BMUtil.el('div', { class: 'model-err', text: '⚠ ' + e.message }));
     }
@@ -217,16 +290,20 @@ const CompatLabView = (() => {
     box.innerHTML = '';
     if (!state.results.length) { box.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No saved compatibility tests yet.' })); return; }
     const tbl = BMUtil.el('table', { class: 'data-table' });
-    tbl.appendChild(BMUtil.el('thead', {}, [BMUtil.el('tr', {}, ['Model', 'Engine', 'Version', 'Outcome', 'Freshness', 'When'].map(h => BMUtil.el('th', { text: h })))]));
+    tbl.appendChild(BMUtil.el('thead', {}, [BMUtil.el('tr', {}, ['Model', 'Engine', 'Version', 'Outcome', 'Freshness', 'When', 'Optimal'].map(h => BMUtil.el('th', { text: h })))]));
     const tb = BMUtil.el('tbody');
     for (const r of state.results.slice(0, 30)) {
+      const action = r.outcome === 'pass'
+        ? BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '★ Save optimal', onclick: () => saveOptimalFromSaved(r) })
+        : BMUtil.el('span', { class: 'dim small', text: '—' });
       tb.appendChild(BMUtil.el('tr', {}, [
         BMUtil.el('td', { class: 'mono small', text: r.modelPath.split(/[\\/]/).pop() }),
         BMUtil.el('td', { text: r.engineId }),
         BMUtil.el('td', { class: 'mono small', text: r.engineTag || '—' }),
         BMUtil.el('td', {}, [BMUtil.el('span', { class: r.outcome === 'pass' ? 'badge badge-on' : 'badge badge-err', text: r.outcome })]),
         BMUtil.el('td', {}, [BMUtil.el('span', { class: r.stale ? 'badge badge-warn' : 'badge badge-on', text: r.stale ? 'stale' : 'current', title: r.staleReason || '' })]),
-        BMUtil.el('td', { class: 'small dim', text: new Date(r.at).toLocaleString() })
+        BMUtil.el('td', { class: 'small dim', text: new Date(r.at).toLocaleString() }),
+        BMUtil.el('td', {}, [action])
       ]));
     }
     tbl.appendChild(tb);

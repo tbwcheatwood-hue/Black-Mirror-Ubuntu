@@ -22,6 +22,7 @@
     "dist:verify": "node scripts/verify-dist.js"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "^2.5.0",
     "highlight.js": "^11.12.0",
     "marked": "^18.3.0"
   },

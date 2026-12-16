@@ -7,6 +7,9 @@ const path = require('path');
 const { EngineRegistry } = require('../main/engines/registry');
 const { LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, PARAM_SCHEMA, EngineError, createAdapter } = require('../main/engines/adapters');
 const { EngineInstaller } = require('../main/engines/installer');
+const { fakeExecutable } = require('./helpers/fakebin');
+const capabilities = require('../main/engines/capabilities');
+const { recommendProfile, buildAgentSystemPrompt, AGENT_TOOL_DIRECTIVE } = require('../main/profiles');
 
 function tmpdir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bm-eng-' + name + '-'));
@@ -141,6 +144,70 @@ describe('llama.cpp adapter argument mapping', () => {
   });
 });
 
+describe('Tool-calling flags and Agent Mode prompt', () => {
+  const d = { id: 'llamacpp-cpu', family: 'llama.cpp', serverBinary: 'llama-server' };
+  const caps = (jinja) => ({ probed: true, helpFlags: { jinja }, devices: [] });
+
+  test('llama-server gets --jinja by default when the binary supports it', () => {
+    const a = new LlamaCppAdapter(d, {}, caps(true));
+    const args = a.buildServerArgs('/m/x.gguf', { contextLength: 4096 }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(args.includes('--jinja'), 'default tool calling enables the Jinja template path');
+  });
+
+  test('toolCalling:true keeps --jinja; toolCalling:false omits it', () => {
+    const a = new LlamaCppAdapter(d, {}, caps(true));
+    const on = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, toolCalling: true }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(on.includes('--jinja'));
+    const off = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, toolCalling: false }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!off.includes('--jinja'), 'explicitly disabled tool calling does not force Jinja');
+  });
+
+  test('--jinja is gated by probed capability', () => {
+    const a = new LlamaCppAdapter(d, {}, caps(false));
+    const args = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, toolCalling: true }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!args.includes('--jinja'), 'unsupported flag is never sent');
+  });
+
+  test('recommended profiles serialize toolCalling for supported backends', () => {
+    const on = recommendProfile('cpu-performance', {
+      model: { ctxTrain: 8192 },
+      capabilities: { helpFlags: { jinja: true } },
+      logicalCores: 8
+    });
+    assert.equal(on.params.toolCalling, true);
+    const off = recommendProfile('cpu-performance', {
+      model: { ctxTrain: 8192 },
+      capabilities: { helpFlags: { jinja: false } },
+      logicalCores: 8
+    });
+    assert.equal(off.params.toolCalling, false, 'probed binary without --jinja disables tool calling');
+  });
+
+  test('capability summary exposes tool calling', () => {
+    const on = capabilities.summarize({ family: 'llama.cpp' }, caps(true));
+    assert.equal(on.toolCalling, true);
+    assert.equal(on.chatTemplate, 'jinja');
+    const off = capabilities.summarize({ family: 'llama.cpp' }, caps(false));
+    assert.equal(off.toolCalling, false);
+    assert.equal(capabilities.summarize({ family: 'llama.cpp' }, { probed: false }).toolCalling, null);
+    assert.equal(capabilities.summarize({ family: 'ollama' }, null).toolCalling, true);
+  });
+
+  test('Agent Mode prompt injects the tool list and the non-refusal directive', () => {
+    const prompt = buildAgentSystemPrompt([
+      { type: 'function', function: { name: 'read_file', description: 'Read a workspace file' } },
+      { name: 'write_file', description: 'Write a workspace file' }
+    ], 'You are a local assistant.');
+    assert.match(prompt, /You are a local assistant\./);
+    assert.ok(prompt.includes(AGENT_TOOL_DIRECTIVE), 'exact non-refusal sentence is present');
+    assert.match(prompt, /read_file: Read a workspace file/);
+    assert.match(prompt, /write_file: Write a workspace file/);
+    const empty = buildAgentSystemPrompt([], '');
+    assert.ok(empty.includes(AGENT_TOOL_DIRECTIVE));
+    assert.match(empty, /No MCP tools are connected/);
+  });
+});
+
 describe('Ollama adapter', () => {
   const d = { id: 'ollama', family: 'ollama', versionProbe: { args: ['--version'], regex: 'ollama version is\\s+(\\S+)' } };
   test('num_ctx passes exact context; thinking flag maps to request body', () => {
@@ -193,7 +260,7 @@ describe('Lemonade adapter', () => {
 describe('Param schema', () => {
   test('covers all required user-configurable parameters', () => {
     const ids = PARAM_SCHEMA.map(p => p.id);
-    for (const required of ['contextLength', 'threads', 'gpuLayers', 'batchSize', 'parallelSlots', 'temperature', 'topP', 'topK', 'repeatPenalty', 'maxTokens', 'kvCacheType', 'useMmap', 'flashAttention', 'thinkingMode']) {
+    for (const required of ['contextLength', 'threads', 'gpuLayers', 'batchSize', 'parallelSlots', 'temperature', 'topP', 'topK', 'repeatPenalty', 'maxTokens', 'kvCacheType', 'useMmap', 'flashAttention', 'thinkingMode', 'toolCalling']) {
       assert.ok(ids.includes(required), `schema includes ${required}`);
     }
   });
@@ -206,8 +273,8 @@ describe('Engine installer (mock network)', () => {
     // name matching the host platform (llama-server on POSIX, .exe on Windows).
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-zip-'));
     const exe = path.join(tmp, 'llama-server.exe');
-    fs.writeFileSync(exe, 'MZfakebinary');
-    fs.writeFileSync(path.join(tmp, 'llama-server'), '#!/bin/sh\nMZfakebinary');
+    fs.writeFileSync(exe, fakeExecutable({ platform: 'win32' }));
+    fs.writeFileSync(path.join(tmp, 'llama-server'), fakeExecutable({ platform: 'linux' }));
     const zip = path.join(tmp, 'fake.zip');
     const { spawnSync, execSync } = require('child_process');
     if (process.platform === 'win32') {
@@ -239,6 +306,7 @@ describe('Engine installer (mock network)', () => {
         type: 'github-release-zip',
         repo: 'ggml-org/llama.cpp',
         assetTemplate: 'llama-{tag}-bin-win-vulkan-x64.zip',
+        checksumTemplate: 'http://local/SHA256SUMS-{tag}.txt',
         stableTagPointer: 'http://local/nightly-tag.txt'
       },
       versionProbe: { type: 'cli', args: ['--version'], regex: 'version:\\s*(\\d+)' },
@@ -247,7 +315,14 @@ describe('Engine installer (mock network)', () => {
     fs.writeFileSync(path.join(descDir, 'test-vulkan.json'), JSON.stringify(descriptor));
 
     let tagFetches = 0;
-    const fetchImpl = async (url) => {
+    const crypto = require('crypto');
+    const zipDigest = crypto.createHash('sha256').update(fs.readFileSync(zip)).digest('hex');
+    const fetchImpl = async (url, init = {}) => {
+      if (url.includes('SHA256SUMS-')) {
+        const tag = (url.match(/SHA256SUMS-(.*)\.txt/) || [])[1] || 'b12359';
+        return { ok: true, status: 200, text: async () => `${zipDigest}  llama-${tag}-bin-win-vulkan-x64.zip\n` };
+      }
+      if (init && (init.method === 'HEAD' || init.method === 'head')) return { ok: true, status: 200 };
       if (url.includes('nightly-tag.txt')) {
         tagFetches++;
         return { ok: true, text: async () => 'b12359\n' };
