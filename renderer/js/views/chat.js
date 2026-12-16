@@ -4,18 +4,23 @@ const ChatView = (() => {
   const $ = id => document.getElementById(id);
   const TEXT_EXT = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|py|js|mjs|cjs|ts|tsx|jsx|c|h|cc|cpp|hpp|cs|java|go|rs|rb|php|sh|bash|zsh|sql|html|htm|css|scss|xml|yaml|yml|toml|ini|cfg|conf|env|dockerfile|makefile)$/i;
   const state = {
-    convs: [],
-    current: null,
-    streaming: false,
-    abort: null,
-    servers: [],
-    attachments: [],
-    convMessages: [],
-    lastPromptTokens: 0,
-    config: null,
-    searchHits: null,
-    mcp: { servers: [], tools: [], openAITools: [], approvals: {} }
+    convs: [], current: null, streaming: false, abort: null,
+    servers: [], attachments: [], convMessages: [], lastPromptTokens: 0,
+    config: null, searchHits: null,
+    mcp: { servers: [], tools: [], openAITools: [], approvals: {} },
+    windowStart: null, windowEnd: null
   };
+  const WINDOW_SIZE = 80;
+
+  function resetWindow() {
+    state.windowStart = null;
+    state.windowEnd = null;
+  }
+
+  function syncWindowToLatest() {
+    state.windowEnd = state.convMessages.length;
+    state.windowStart = Math.max(0, state.windowEnd - WINDOW_SIZE);
+  }
 
   async function init() {
     wireComposer();
@@ -49,6 +54,7 @@ const ChatView = (() => {
       if (search) search.value = '';
     }
     state.searchHits = null;
+    resetWindow();
     renderMessages();
     renderConvList();
     updateBudget();
@@ -63,6 +69,7 @@ const ChatView = (() => {
     });
     state.convMessages = [];
     state.searchHits = null;
+    resetWindow();
     renderMessages();
     if (!silent) renderConvList();
     updateBudget();
@@ -142,21 +149,60 @@ const ChatView = (() => {
   }
 
   /* ---------- message rendering ---------- */
-  function renderMessages() {
+  function renderMessages(opts = {}) {
     const box = $('chat-messages');
+    const total = state.convMessages.length;
     box.innerHTML = '';
-    if (!state.convMessages.length) {
+    if (!total) {
+      state.windowStart = 0;
+      state.windowEnd = 0;
       box.appendChild(BMUtil.el('div', { class: 'dim', style: 'margin:auto;text-align:center;padding:40px' }, [
         BMUtil.el('div', { style: 'font-size:34px;margin-bottom:10px' }),
         BMUtil.el('div', { text: 'Start a conversation. All inference runs locally — nothing leaves this machine.' })
       ]));
+      return;
     }
-    for (const m of state.convMessages) box.appendChild(renderMessage(m));
-    box.scrollTop = box.scrollHeight;
+    if (state.windowStart == null || state.windowEnd == null) {
+      const initial = windowRange(total, { size: WINDOW_SIZE });
+      state.windowStart = initial.start;
+      state.windowEnd = initial.end;
+    }
+    const range = windowRange(total, { size: WINDOW_SIZE, start: state.windowStart, end: state.windowEnd });
+    state.windowStart = range.start;
+    state.windowEnd = range.end;
+
+    if (range.hasEarlier) {
+      const earlier = BMUtil.el('button', {
+        class: 'btn btn-ghost btn-sm chat-window-nav',
+        text: `↑ Show earlier ${range.start} message${range.start === 1 ? '' : 's'}`,
+        onclick: () => {
+          state.windowEnd = range.start;
+          state.windowStart = Math.max(0, range.start - WINDOW_SIZE);
+          renderMessages();
+          box.scrollTop = 0;
+        }
+      });
+      box.appendChild(earlier);
+    }
+    for (let i = range.start; i < range.end; i++) box.appendChild(renderMessage(state.convMessages[i]));
+    if (range.hasLater) {
+      const later = BMUtil.el('button', {
+        class: 'btn btn-ghost btn-sm chat-window-nav',
+        text: `↓ Show later ${total - range.end} message${total - range.end === 1 ? '' : 's'}`,
+        onclick: () => {
+          state.windowStart = range.end;
+          state.windowEnd = Math.min(total, range.end + WINDOW_SIZE);
+          renderMessages();
+          box.scrollTop = box.scrollHeight;
+        }
+      });
+      box.appendChild(later);
+    }
+    if (!opts.keepScroll) box.scrollTop = box.scrollHeight;
   }
 
   function renderMessage(m, live) {
-    const wrap = BMUtil.el('div', { class: `msg msg-${m.role}` });
+    const wrap = BMUtil.el('div', { class: `msg msg-${m.role}`, 'data-message-id': m.id || '' });
     if (!live && m.variantCount > 1) wrap.appendChild(variantNav(m));
     if (m.attachments && m.attachments.length) {
       const atts = BMUtil.el('div', { class: 'msg-attachments' });
@@ -304,6 +350,8 @@ const ChatView = (() => {
     if (idx < 0) return;
     const orig = state.convMessages[idx];
     const textarea = BMUtil.el('textarea', { text: orig.content });
+    const target = Array.from(box.children).find(el => el.dataset && el.dataset.messageId === m.id);
+    if (!target) return;
     const editor = BMUtil.el('div', { class: 'msg msg-user msg-edit' }, [
       textarea,
       BMUtil.el('div', { style: 'display:flex;gap:8px;margin-top:6px;flex-wrap:wrap' }, [
@@ -343,7 +391,7 @@ const ChatView = (() => {
         BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Cancel', onclick: () => renderMessages() })
       ])
     ]);
-    box.replaceChild(editor, box.children[idx]);
+    box.replaceChild(editor, target);
     textarea.focus();
   }
 
@@ -559,6 +607,7 @@ const ChatView = (() => {
     renderAttachments();
     const userMsg = await window.Bridge.chat.append(state.current.id, { role: 'user', content: text, attachments });
     state.convMessages.push(userMsg);
+    resetWindow();
     renderMessages();
     updateBudget();
     await generate();
@@ -634,25 +683,44 @@ const ChatView = (() => {
     let firstReasoningAt = null;
     let firstContentAt = null;
 
+    // Coalesce token deltas: Markdown parsing and DOM replacement happen at
+    // most once per animation frame, not once per token.
+    const contentBatcher = new StreamBatcher({
+      minIntervalMs: 33,
+      maxDelayMs: 100,
+      onFlush: () => {
+        bubble.innerHTML = '';
+        bubble.appendChild(BMMarkdown.render(streamed));
+        bubble.appendChild(BMUtil.el('span', { class: 'stream-cursor' }));
+        box.scrollTop = box.scrollHeight;
+      }
+    });
+    const reasoningBatcher = new StreamBatcher({
+      minIntervalMs: 33,
+      maxDelayMs: 100,
+      onFlush: () => {
+        if (!showThinking) return;
+        const tp = $('chat-thinking');
+        tp.classList.remove('hidden');
+        $('thinking-content').textContent = streamedReasoning;
+        tp.scrollTop = tp.scrollHeight;
+        // Reasoning arriving before any content: show an explicit "thinking"
+        // state so the response does not look missing or stalled.
+        if (!streamed && state.streaming) {
+          bubble.innerHTML = '<span class="thinking-status">◈ thinking…</span><span class="stream-cursor"></span>';
+        }
+      }
+    });
+
     const onDelta = (d) => {
       if (firstContentAt === null) firstContentAt = Date.now();
       streamed += d;
-      bubble.innerHTML = '';
-      bubble.appendChild(BMMarkdown.render(streamed));
-      bubble.appendChild(BMUtil.el('span', { class: 'stream-cursor' }));
-      box.scrollTop = box.scrollHeight;
+      contentBatcher.push(d);
     };
     const onReasoning = (d) => {
       if (firstReasoningAt === null) firstReasoningAt = Date.now();
       streamedReasoning += d;
-      if (!showThinking) return;
-      const tp = $('chat-thinking');
-      tp.classList.remove('hidden');
-      $('thinking-content').textContent = streamedReasoning;
-      tp.scrollTop = tp.scrollHeight;
-      if (!streamed && state.streaming) {
-        bubble.innerHTML = '<span class="thinking-status">◈ thinking…</span><span class="stream-cursor"></span>';
-      }
+      reasoningBatcher.push(d);
     };
 
     const params = (server.params || {});
@@ -711,6 +779,8 @@ const ChatView = (() => {
         signal: state.abort.signal,
         onToolResult
       });
+      contentBatcher.flushNow();
+      reasoningBatcher.flushNow();
       const usage = result.usage || null;
       const tps = (result.tps != null && Number.isFinite(result.tps))
         ? result.tps
@@ -743,12 +813,14 @@ const ChatView = (() => {
         state.convMessages.push(saved);
       }
       state.current.messages = state.convMessages;
+      syncWindowToLatest();
       renderMessages();
       updateStats(saved);
       await reloadConvs(true);
       updateBudget();
     } catch (e) {
       if (e.name === 'AbortError' || /aborted/i.test(e.message || '')) {
+        contentBatcher.flushNow();
         bubble.textContent = streamed + '  (stopped)';
         if (streamed || streamedReasoning) {
           const saved = await window.Bridge.chat.append(state.current.id, {
@@ -771,6 +843,7 @@ const ChatView = (() => {
             state.convMessages.push(saved);
           }
           state.current.messages = state.convMessages;
+          syncWindowToLatest();
           renderMessages();
           updateStats(saved);
           await reloadConvs(true);
@@ -783,6 +856,8 @@ const ChatView = (() => {
         toast(e.message, 'err');
       }
     } finally {
+      contentBatcher.dispose();
+      reasoningBatcher.dispose();
       state.streaming = false;
       state.abort = null;
       $('btn-send').classList.remove('hidden');
@@ -860,5 +935,9 @@ const ChatView = (() => {
     });
   }
 
-  return { init };
+  return {
+    init,
+    newConversation: () => newConv(),
+    focusComposer: () => { const el = $('composer-input'); if (el) el.focus(); }
+  };
 })();

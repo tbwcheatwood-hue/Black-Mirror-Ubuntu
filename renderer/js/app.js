@@ -34,6 +34,72 @@
   await BenchmarksView.init();
   await SettingsView.init();
 
+  // Keyboard-first command palette. It reads live state each time it opens so
+  // running servers and the proxy setting are never stale.
+  const palette = new CommandPalette({
+    getCommands: async () => {
+      let servers = [];
+      let config = {};
+      try { servers = await window.Bridge.servers.list(); } catch (_) { /* preview */ }
+      try { config = await window.Bridge.getConfig(); } catch (_) { /* preview */ }
+      return CommandPaletteUtil.buildCommands({
+        servers,
+        config,
+        actions: {
+          navigate,
+          newChat: () => { navigate('chat'); ChatView.newConversation(); },
+          openLaunchForm: () => { navigate('servers'); ServersView.openLaunchForm(); },
+          focusServer: id => { navigate('servers'); ServersView.focusServer(id); },
+          stopServer: async id => {
+            await window.Bridge.servers.stop(id);
+            await ServersView.reload();
+            toast('Server stopped', 'ok');
+          },
+          stopAll: async () => {
+            const list = await window.Bridge.servers.list();
+            const running = list.filter(s => (s.status === 'running' || s.status === 'starting') && s.mode !== 'remote');
+            for (const s of running) {
+              try { await window.Bridge.servers.stop(s.id); } catch (_) { /* keep stopping the rest */ }
+            }
+            await ServersView.reload();
+            toast(running.length ? `Stopped ${running.length} server${running.length === 1 ? '' : 's'}` : 'No running servers', 'ok');
+          },
+          toggleProxy: async () => {
+            const b = window.Bridge;
+            if (b.proxy && typeof b.proxy.toggle === 'function') return b.proxy.toggle();
+            if (b.proxy && typeof b.proxy.status === 'function') {
+              const st = await b.proxy.status();
+              if (st && st.running && typeof b.proxy.stop === 'function') {
+                await b.proxy.stop();
+                toast('API proxy stopped', 'ok');
+                return;
+              }
+              if (typeof b.proxy.start === 'function') {
+                await b.proxy.start();
+                toast('API proxy started', 'ok');
+                return;
+              }
+            }
+            const cfg = await b.getConfig();
+            const enabled = !(cfg.proxy && cfg.proxy.enabled);
+            await b.setConfig('proxy.enabled', enabled);
+            toast(`API proxy ${enabled ? 'enabled' : 'disabled'} in settings`, 'ok');
+          }
+        }
+      });
+    },
+    onError: e => toast(e.message, 'err')
+  });
+  document.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 'k') {
+      e.preventDefault();
+      if (palette.isOpen) palette.close();
+      else palette.open();
+    }
+  });
+  const paletteTrigger = $('btn-command-palette');
+  if (paletteTrigger) paletteTrigger.addEventListener('click', () => palette.open());
+
   // First-run onboarding: a dismissible 3-step guide (engine → models → launch).
   const config = await window.Bridge.getConfig();
   if (!config.firstRunDone) showOnboarding();
