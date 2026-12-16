@@ -50,7 +50,13 @@ const DEFAULTS = {
   },
   mcp: {
     servers: [],            // stdio/HTTP MCP servers (see main/mcp/manager.js)
-    approvals: {}           // "Always Allow" tool approvals by OpenAI tool name
+    approvals: {},          // "Always Allow" tool approvals by OpenAI tool name
+    bridgeUrl: 'http://127.0.0.1:8790/mcp', // running tim-mcp-bridge endpoint
+    bridgeToken: null,      // optional bearer token for an OAuth-protected bridge
+    bridgeRefreshToken: null, // lets the client renew an expired access token
+    bridgeClientId: null,   // OAuth client that owns the refresh token
+    bridgeClientSecret: null,
+    maxAgentSteps: 12       // safety cap for the agent tool loop
   },
   daemon: {
     host: '127.0.0.1',      // loopback only by default
@@ -88,12 +94,36 @@ class Config {
     }
     // Ensure the MCP section exists for configs created before MCP support.
     if (!this.store.data.mcp || typeof this.store.data.mcp !== 'object') {
-      this.store.data.mcp = { servers: [], approvals: {} };
+      this.store.data.mcp = structuredClone(DEFAULTS.mcp);
       changed = true;
     } else {
       if (!Array.isArray(this.store.data.mcp.servers)) { this.store.data.mcp.servers = []; changed = true; }
       if (!this.store.data.mcp.approvals || typeof this.store.data.mcp.approvals !== 'object' || Array.isArray(this.store.data.mcp.approvals)) {
         this.store.data.mcp.approvals = {};
+        changed = true;
+      }
+      if (typeof this.store.data.mcp.bridgeUrl !== 'string' || !this.store.data.mcp.bridgeUrl.trim()) {
+        this.store.data.mcp.bridgeUrl = DEFAULTS.mcp.bridgeUrl;
+        changed = true;
+      } else if (this.store.data.mcp.bridgeUrl === 'http://127.0.0.1:8765/mcp') {
+        // The old default pointed at a port the HTTP bridge does not use.
+        this.store.data.mcp.bridgeUrl = DEFAULTS.mcp.bridgeUrl;
+        changed = true;
+      }
+      for (const key of ['bridgeToken', 'bridgeRefreshToken', 'bridgeClientId', 'bridgeClientSecret']) {
+        const value = this.store.data.mcp[key];
+        if (value !== undefined && value !== null && typeof value !== 'string') {
+          this.store.data.mcp[key] = null;
+          changed = true;
+        }
+        if (value === undefined) {
+          this.store.data.mcp[key] = null;
+          changed = true;
+        }
+      }
+      const steps = Number(this.store.data.mcp.maxAgentSteps);
+      if (!Number.isInteger(steps) || steps < 1) {
+        this.store.data.mcp.maxAgentSteps = DEFAULTS.mcp.maxAgentSteps;
         changed = true;
       }
     }
@@ -151,6 +181,7 @@ class Config {
   network() { return { ...DEFAULTS.network, ...(this.store.data.network || {}) }; }
 
   gateway() { return { ...DEFAULTS.gateway, ...(this.store.data.gateway || {}) }; }
+  mcp() { return { ...DEFAULTS.mcp, ...(this.store.data.mcp || {}) }; }
   daemon() { return { ...DEFAULTS.daemon, ...(this.store.data.daemon || {}) }; }
 
   markFirstRunDone() {

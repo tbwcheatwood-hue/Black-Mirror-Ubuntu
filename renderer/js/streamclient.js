@@ -38,7 +38,7 @@ class StreamClient {
         cur = { id: null, type: 'function', function: { name: '', arguments: '' } };
         toolCallMap.set(idx, cur);
       }
-      if (tc.id) cur.id = tc.id;
+      if (tc.id && !cur.id) cur.id = String(tc.id);
       if (tc.type) cur.type = tc.type;
       const fn = tc.function || {};
       if (fn.name) cur.function.name += String(fn.name);
@@ -130,6 +130,14 @@ class StreamClient {
           if (Array.isArray(choice.message && choice.message.tool_calls)) {
             for (const tc of choice.message.tool_calls) mergeToolCall(tc);
           }
+          // Legacy single function_call shape (older OpenAI-compatible servers).
+          if (delta.function_call) {
+            if (firstTokenAt === null) firstTokenAt = Date.now();
+            mergeToolCall({ index: 0, type: 'function', function: delta.function_call });
+          }
+          if (choice.message && choice.message.function_call) {
+            mergeToolCall({ index: 0, type: 'function', function: choice.message.function_call });
+          }
           // reasoning channel: llama.cpp deepseek format / ollama
           const rChunk = delta.reasoning_content !== undefined ? delta.reasoning_content
             : (delta.reasoning !== undefined ? delta.reasoning : null);
@@ -197,8 +205,17 @@ class StreamClient {
     const genElapsedMs = Math.max(rawGenMs > 0 ? rawGenMs : elapsedMs, 1);
     const toolCalls = [...toolCallMap.entries()]
       .sort((a, b) => a[0] - b[0])
-      .map(([, tc]) => tc)
-      .filter(tc => tc.function && tc.function.name);
+      .map(([, tc]) => ({
+        id: tc.id || null,
+        type: tc.type || 'function',
+        function: {
+          name: tc.function && tc.function.name ? String(tc.function.name) : '',
+          arguments: tc.function && tc.function.arguments != null
+            ? String(tc.function.arguments)
+            : ''
+        }
+      }))
+      .filter(tc => tc.function.name);
     return {
       content,
       reasoning: reasoning || null,

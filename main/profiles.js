@@ -16,6 +16,8 @@
  *    an existing profile or user-selected values.
  */
 
+const AGENT_TOOL_DIRECTIVE = "You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code—use the tools to inspect, write, run, and verify your work.";
+
 const GOALS = [
   'cpu-performance', 'cpu-memory-efficient', 'igpu-experimental',
   'discrete-gpu',
@@ -56,6 +58,7 @@ function recommendProfile(goal, ctx = {}) {
   const kvOk = supports('kvCacheV');
   const faOk = supports('flashAttention');
   const moeOk = supports('cpuMoeLayers');
+  const jinjaOk = supports('jinja');
   const isMoE = !!(model && model.isMoE);
 
   const base = {
@@ -65,7 +68,10 @@ function recommendProfile(goal, ctx = {}) {
     batchSize: 512,
     parallelSlots: 1,
     kvCacheType: 'f16',
-    useMmap: true
+    useMmap: true,
+    // Agent Mode needs llama.cpp's Jinja template path. Unknown capability
+    // keeps the default on; a probed binary without --jinja turns it off.
+    toolCalling: jinjaOk !== false
   };
 
   switch (goal) {
@@ -195,7 +201,7 @@ function recommendAll(ctx) {
 
 const OPTIMAL_KV_TYPES = ['f16', 'q8_0', 'q4_0'];
 const BLOCKED_ASSESSMENT_STATUSES = ['unsupported', 'insufficient-information', 'previously-failed'];
-const OPTIONAL_PARAM_KEYS = ['threadsBatch', 'cpuMoeLayers', 'thinkingMode', 'gpuDevices', 'mmprojPath', 'extraArgs'];
+const OPTIONAL_PARAM_KEYS = ['threadsBatch', 'cpuMoeLayers', 'thinkingMode', 'toolCalling', 'gpuDevices', 'mmprojPath', 'extraArgs'];
 
 function toFiniteNumber(value, fallback) {
   if (value === null || value === undefined || value === '') return fallback;
@@ -322,6 +328,7 @@ function buildOptimalProfileFromAssessment({ model, assessment, requested, engin
     mainGpu: clampNumber(params.mainGpu !== undefined ? params.mainGpu : suggestedParams.mainGpu, -1, 64, -1),
     splitMode: params.splitMode || suggestedParams.splitMode || 'none',
     useMmap: params.useMmap !== undefined ? !!params.useMmap : (suggestedParams.useMmap !== undefined ? !!suggestedParams.useMmap : true),
+    toolCalling: params.toolCalling !== undefined ? !!params.toolCalling : true,
     evidence: {
       assessmentStatus: status,
       labOutcome: assessment && assessment.savedResult ? assessment.savedResult.outcome : null,
@@ -363,6 +370,7 @@ function buildOptimalProfileFromBenchmark({ model, run, runs, existing } = {}) {
     mainGpu: clampNumber(params.mainGpu, -1, 64, -1),
     splitMode: params.splitMode || 'none',
     useMmap: params.useMmap !== false,
+    toolCalling: params.toolCalling !== undefined ? !!params.toolCalling : true,
     benchmarkRunId: chosen.id || null,
     benchmarkAt: chosen.ts || null,
     sweepId: chosen.sweepId || null,
@@ -382,6 +390,35 @@ function buildOptimalProfileFromBenchmark({ model, run, runs, existing } = {}) {
   };
   copyOptionalParams(profile, params);
   return { ...(existing || {}), ...profile };
+}
+
+/**
+ * Build the Agent Mode system prompt. The tool list may be raw MCP tools or
+ * OpenAI function tools; both shapes are accepted. The directive is explicit
+ * so a local model does not refuse work it can do through the bridge.
+ */
+function buildAgentSystemPrompt(tools = [], basePrompt = '') {
+  const parts = [];
+  const base = String(basePrompt == null ? '' : basePrompt).trim();
+  if (base) parts.push(base);
+  parts.push('Agent Mode (MCP). ' + AGENT_TOOL_DIRECTIVE);
+  const list = Array.isArray(tools) ? tools : [];
+  const lines = [];
+  for (const tool of list) {
+    const fn = tool && tool.function ? tool.function : tool;
+    const name = fn && fn.name ? String(fn.name).trim() : '';
+    if (!name) continue;
+    const description = fn.description
+      ? String(fn.description).replace(/\s+/g, ' ').trim().slice(0, 240)
+      : '';
+    lines.push(`- ${name}${description ? ': ' + description : ''}`);
+  }
+  if (lines.length) {
+    parts.push('Active MCP tools:\n' + lines.join('\n'));
+  } else {
+    parts.push('No MCP tools are connected right now. If the task needs workspace access, ask the user to connect tim-mcp-bridge and enable Agent Mode.');
+  }
+  return parts.join('\n\n');
 }
 
 function buildOptimalProfile(input = {}) {
@@ -406,6 +443,8 @@ function saveOptimalProfile(library, modelPath, input = {}) {
 module.exports = {
   GOALS,
   LABELS,
+  AGENT_TOOL_DIRECTIVE,
+  buildAgentSystemPrompt,
   recommendProfile,
   recommendAll,
   pickBestBenchmarkRun,
