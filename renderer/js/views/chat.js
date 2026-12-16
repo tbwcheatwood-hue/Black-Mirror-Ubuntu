@@ -82,7 +82,7 @@ const AgentUI = (() => {
     }).filter(Boolean);
     return [
       String(basePrompt || '').trim(),
-      "You are in Agent Mode. You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code—use the tools to inspect, write, run, and verify your work.",
+      "You are in Agent Mode. You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code. Never claim you cannot create files, run code, or build applications—inspect the workspace, write files, execute build/test commands, read errors, and iterate until the task passes.",
       list.length ? 'Available MCP tools:\n' + list.join('\n') : 'No MCP tools are currently connected. If a task needs one, say so plainly.',
       'Use tools when they help. Read before you write. After a tool runs, inspect its result and continue until the task is complete.'
     ].filter(Boolean).join('\n\n');
@@ -1009,7 +1009,7 @@ const ChatView = (() => {
       else messages.unshift({ role: 'system', content: prompt });
     }
 
-    const maxSteps = Math.max(1, Math.min(50, Number(state.config && state.config.mcp && state.config.mcp.maxAgentSteps) || 12));
+    const maxSteps = Math.max(1, Math.min(50, Number(state.config && state.config.mcp && state.config.mcp.maxAgentSteps) || 15));
     state.agentToolHost = liveTools;
     state.agentApprovalCards.clear();
 

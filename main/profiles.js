@@ -16,7 +16,7 @@
  *    an existing profile or user-selected values.
  */
 
-const AGENT_TOOL_DIRECTIVE = "You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code—use the tools to inspect, write, run, and verify your work.";
+const AGENT_TOOL_DIRECTIVE = "You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code. Never claim you cannot create files, run code, or build applications—inspect the workspace, write files, execute build/test commands, read errors, and iterate until the task passes.";
 
 const GOALS = [
   'cpu-performance', 'cpu-memory-efficient', 'igpu-experimental',

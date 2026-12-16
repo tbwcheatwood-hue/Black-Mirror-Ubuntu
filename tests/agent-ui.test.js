@@ -75,6 +75,8 @@ describe('Agent Mode UI state', () => {
     assert.match(prompt, /Base prompt/);
     assert.match(prompt, /You have live access to the user's local workspace through the provided MCP tools/);
     assert.match(prompt, /Never claim you cannot create files or execute code/);
+    assert.match(prompt, /execute build\/test commands/);
+    assert.match(prompt, /iterate until the task passes/);
     assert.match(prompt, /read_file/);
     assert.match(prompt, /run_shell/);
   });
