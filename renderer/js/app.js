@@ -17,8 +17,8 @@
     if (!views.includes(name)) name = 'chat';
     document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === name));
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
-    location.hash = name;
-    if (name === 'servers') ServersView.reload();
+    if (location.hash.replace('#', '') !== name) location.hash = name;
+    if (name === 'servers') ServersView.reload().catch(e => toast(e.message, 'err'));
   }
   document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', () => navigate(b.dataset.view)));
   window.addEventListener('hashchange', () => navigate(location.hash.replace('#', '')));
@@ -47,7 +47,7 @@
         config,
         actions: {
           navigate,
-          newChat: () => { navigate('chat'); ChatView.newConversation(); },
+          newChat: async () => { navigate('chat'); await ChatView.newConversation(); },
           openLaunchForm: () => { navigate('servers'); ServersView.openLaunchForm(); },
           focusServer: id => { navigate('servers'); ServersView.focusServer(id); },
           stopServer: async id => {

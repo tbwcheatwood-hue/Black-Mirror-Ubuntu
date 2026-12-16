@@ -66,10 +66,12 @@ const SettingsView = (() => {
     bindSel.value = state.config.network.bind || '127.0.0.1';
     const portInput = BMUtil.el('input', { type: 'number', value: state.config.network.defaultPort });
     const save = BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save network settings', onclick: async () => {
-      await window.Bridge.setConfig('network.bind', bindSel.value);
-      await window.Bridge.setConfig('network.defaultPort', Number(portInput.value));
-      toast('Network settings saved — new servers will use them', 'ok');
-      if (bindSel.value === '0.0.0.0') toast('Reminder: 0.0.0.0 exposes your API to the local network without authentication.', 'warn');
+      try {
+        await window.Bridge.setConfig('network.bind', bindSel.value);
+        await window.Bridge.setConfig('network.defaultPort', Number(portInput.value));
+        toast('Network settings saved — new servers will use them', 'ok');
+        if (bindSel.value === '0.0.0.0') toast('Reminder: 0.0.0.0 exposes your API to the local network without authentication.', 'warn');
+      } catch (e) { toast(e.message, 'err'); }
     } });
     box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
       BMUtil.el('span', { text: 'Default network binding' }), bindSel,
@@ -274,10 +276,12 @@ const SettingsView = (() => {
     }
     box.appendChild(grid);
     box.appendChild(BMUtil.el('button', { class: 'btn btn-primary btn-sm', style: 'margin-top:10px', text: 'Save defaults', onclick: async () => {
-      const patch = {};
-      for (const f of state.schema) patch[f.id] = f.type === 'bool' ? inputs[f.id].checked : (f.type === 'int' || f.type === 'float' ? Number(inputs[f.id].value) : inputs[f.id].value);
-      state.config.params = await window.Bridge.setParams(patch);
-      toast('Default inference parameters saved', 'ok');
+      try {
+        const patch = {};
+        for (const f of state.schema) patch[f.id] = f.type === 'bool' ? inputs[f.id].checked : (f.type === 'int' || f.type === 'float' ? Number(inputs[f.id].value) : inputs[f.id].value);
+        state.config.params = await window.Bridge.setParams(patch);
+        toast('Default inference parameters saved', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
     } }));
     box.appendChild(BMUtil.el('p', { class: 'hint', style: 'margin-top:8px', text: 'Defaults apply to new servers and new chats. Per-model profiles (Model Library → card → details) override these for a specific model.' }));
   }
@@ -291,8 +295,10 @@ const SettingsView = (() => {
       BMUtil.el('span', { class: 'hint', text: 'Works with models that emit reasoning (llama.cpp --reasoning-format deepseek, Ollama thinking models, <think> tags).' })
     ]));
     box.appendChild(BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save', onclick: async () => {
-      await window.Bridge.setConfig('chat.showThinking', showThinking.checked);
-      toast('Saved', 'ok');
+      try {
+        await window.Bridge.setConfig('chat.showThinking', showThinking.checked);
+        toast('Saved', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
     } }));
   }
 
@@ -602,8 +608,10 @@ const SettingsView = (() => {
       toast(linux ? 'Data folder: ~/.local/share/black-mirror (XDG)' : 'Data folder: %APPDATA%\\BlackMirror', 'ok', 6000);
     } }));
     box.appendChild(BMUtil.el('button', { class: 'btn btn-ghost btn-sm', style: 'margin-left:8px', text: 'Save log level', onclick: async () => {
-      await window.Bridge.setConfig('logging.level', sel.value);
-      toast('Log level saved (applies on next start)', 'ok');
+      try {
+        await window.Bridge.setConfig('logging.level', sel.value);
+        toast('Log level saved (applies on next start)', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
     } }));
   }
 

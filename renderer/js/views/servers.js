@@ -9,6 +9,8 @@ function applyAgenticCodingPreset(values = {}) {
 const ServersView = (() => {
   const $ = id => document.getElementById(id);
   const state = { servers: [], gateway: null, paramSchema: [], config: null, selectedId: null, logTimer: null, logTail: null };
+  let selectionSeq = 0;
+  let reloadSeq = 0;
 
   async function init() {
     state.config = await window.Bridge.getConfig();
@@ -73,13 +75,19 @@ const ServersView = (() => {
     const addBtn = BMUtil.el('button', { class: 'btn btn-primary', text: 'Connect' });
     testBtn.addEventListener('click', async () => {
       testBtn.disabled = true; testBtn.textContent = '⟳ Testing…';
-      const url = urlInput.value.trim();
-      const res = await window.Bridge.servers.testRemote(url);
-      testBtn.disabled = false; testBtn.textContent = '⇄ Test first';
-      testOut.className = res.ok ? 'small' : 'small model-err';
-      testOut.textContent = res.ok
-        ? `✓ Reachable in ${res.latencyMs} ms — models: ${res.models.slice(0, 5).join(', ') || '(none listed)'}${res.models.length > 5 ? ` +${res.models.length - 5} more` : ''}`
-        : `✕ ${res.error}`;
+      try {
+        const url = urlInput.value.trim();
+        const res = await window.Bridge.servers.testRemote(url);
+        testOut.className = res.ok ? 'small' : 'small model-err';
+        testOut.textContent = res.ok
+          ? `✓ Reachable in ${res.latencyMs} ms — models: ${res.models.slice(0, 5).join(', ') || '(none listed)'}${res.models.length > 5 ? ` +${res.models.length - 5} more` : ''}`
+          : `✕ ${res.error}`;
+      } catch (e) {
+        testOut.className = 'small model-err';
+        testOut.textContent = '✕ ' + e.message;
+      } finally {
+        testBtn.disabled = false; testBtn.textContent = '⇄ Test first';
+      }
     });
     addBtn.addEventListener('click', async () => {
       const url = urlInput.value.trim();
@@ -109,20 +117,33 @@ const ServersView = (() => {
     }
   }
 
-  function onServerState(servers) { state.servers = servers || []; render(); }
+  function onServerState(servers) {
+    state.servers = servers || [];
+    if (state.selectedId && !state.servers.some(s => s.id === state.selectedId)) {
+      state.selectedId = null;
+      selectionSeq++;
+    }
+    render();
+  }
   function onServerLog(e) {
     if (state.selectedId && e.id === state.selectedId) appendLog(e.line);
   }
 
   async function reload() {
+    const seq = ++reloadSeq;
     const gwPromise = window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function'
       ? window.Bridge.gateway.status().catch(() => state.gateway)
       : Promise.resolve(state.gateway);
-    const [servers, gateway] = await Promise.all([window.Bridge.servers.list(), gwPromise]);
-    state.servers = servers;
-    if (gateway) state.gateway = gateway;
-    render();
-    renderExternal();
+    try {
+      const [servers, gateway] = await Promise.all([window.Bridge.servers.list(), gwPromise]);
+      if (seq !== reloadSeq) return;
+      state.servers = servers;
+      if (gateway) state.gateway = gateway;
+      render();
+      await renderExternal();
+    } catch (e) {
+      if (seq === reloadSeq) toast(e.message, 'err');
+    }
   }
 
   function render() {
@@ -231,15 +252,19 @@ const ServersView = (() => {
       // Connect-only endpoints: test + forget. Never stoppable — they are
       // not owned by Black Mirror and may not even run on this machine.
       act('⇄ Test connection', async () => {
-        const res = await window.Bridge.servers.testRemote(s.id);
-        if (res.ok) toast(`Connected in ${res.latencyMs} ms · ${res.models.length} model(s)`, 'ok');
-        else toast(`Unreachable: ${res.error}`, 'err');
-        reload();
+        try {
+          const res = await window.Bridge.servers.testRemote(s.id);
+          if (res.ok) toast(`Connected in ${res.latencyMs} ms · ${res.models.length} model(s)`, 'ok');
+          else toast(`Unreachable: ${res.error}`, 'err');
+        } catch (e) { toast(e.message, 'err'); }
+        await reload();
       });
       act('✕ Forget', async () => {
-        if (!(await uiConfirm('Forget endpoint', `Stop showing ${s.displayName || s.baseUrl}? Nothing on the remote is affected.`))) return;
-        await window.Bridge.servers.removeRemote(s.id);
-        reload();
+        try {
+          if (!(await uiConfirm('Forget endpoint', `Stop showing ${s.displayName || s.baseUrl}? Nothing on the remote is affected.`))) return;
+          await window.Bridge.servers.removeRemote(s.id);
+          await reload();
+        } catch (e) { toast(e.message, 'err'); }
       });
       c.appendChild(actions);
       return c;
@@ -261,11 +286,13 @@ const ServersView = (() => {
 
   function selectServer(s) {
     state.selectedId = s.id;
+    const seq = ++selectionSeq;
     $('log-server-title').textContent = `${s.displayName || s.model} (${s.id})`;
     render();
     window.Bridge.servers.logs(s.id).then(lines => {
+      if (seq !== selectionSeq || state.selectedId !== s.id) return;
       ensureLogTail().setLines(lines);
-    });
+    }).catch(e => { if (seq === selectionSeq) toast(e.message, 'err'); });
   }
 
   function ensureLogTail() {

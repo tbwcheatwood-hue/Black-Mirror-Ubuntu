@@ -76,6 +76,12 @@ function ensureMcpBridge(bridge) {
 
 ensureMcpBridge(window.Bridge);
 
+if (window.LiveWeb && typeof window.addEventListener === 'function') {
+  window.addEventListener('beforeunload', () => {
+    if (window.Bridge && typeof window.Bridge.dispose === 'function') window.Bridge.dispose();
+  });
+}
+
 // Compatibility alias used by the agent loop and external callers.
 window.api = window.api || {};
 window.api.mcpCallTool = (name, args, opts) => window.Bridge.mcp.callTool(name, args, opts);

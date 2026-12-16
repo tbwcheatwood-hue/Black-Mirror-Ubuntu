@@ -325,9 +325,11 @@ const BenchmarksView = (() => {
       BMUtil.el('button', {
         class: 'btn btn-ghost btn-sm', text: 'delete sweep',
         onclick: async () => {
-          for (const r of runs) { try { await window.Bridge.bench.remove(r.id); } catch (_) { /* keep going */ } }
-          state.results = await window.Bridge.bench.results();
-          renderResults();
+          try {
+            for (const r of runs) { try { await window.Bridge.bench.remove(r.id); } catch (_) { /* keep going */ } }
+            state.results = await window.Bridge.bench.results();
+            renderResults();
+          } catch (e) { toast(e.message, 'err'); }
         }
       })
     ]);
@@ -401,9 +403,11 @@ const BenchmarksView = (() => {
     head.appendChild(BMUtil.el('button', {
       class: 'btn btn-ghost btn-sm', text: 'delete',
       onclick: async () => {
-        await window.Bridge.bench.remove(r.id);
-        state.results = await window.Bridge.bench.results();
-        renderResults();
+        try {
+          await window.Bridge.bench.remove(r.id);
+          state.results = await window.Bridge.bench.results();
+          renderResults();
+        } catch (e) { toast(e.message, 'err'); }
       }
     }));
     el.appendChild(head);

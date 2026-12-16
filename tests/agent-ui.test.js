@@ -1,8 +1,12 @@
 'use strict';
 const { test, describe } = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 
 const { AgentUI } = require('../renderer/js/views/chat');
+const ContextBudget = require('../renderer/js/contextbudget');
 const { applyAgenticCodingPreset } = require('../renderer/js/views/servers');
 const {
   normalizeBridgeSettings,
@@ -210,5 +214,63 @@ describe('MCP bridge settings persistence', () => {
 
   test('fails clearly when the settings bridge is unavailable', async () => {
     await assert.rejects(() => saveBridgeSettings(null, {}), /Settings bridge is unavailable/);
+  });
+});
+
+describe('Renderer audit regressions', () => {
+  test('context budget counts persisted tool_calls messages', () => {
+    const base = ContextBudget.messageTokens({ role: 'assistant', content: null });
+    const withTools = ContextBudget.messageTokens({
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"/tmp/x"}' } }]
+    });
+    assert.ok(withTools > base, 'persisted tool_calls add to the context estimate');
+  });
+
+  test('HttpBridge prevents overlapping polls and stops polling on dispose', async () => {
+    const code = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'js', 'bridge-http.js'), 'utf8');
+    let fetchCount = 0;
+    let release = null;
+    let intervalCleared = false;
+    const sandbox = {
+      location: { search: '', pathname: '/mirror/' },
+      fetch: () => { fetchCount++; return new Promise(resolve => { release = resolve; }); },
+      setInterval: () => 42,
+      clearInterval: id => { if (id === 42) intervalCleared = true; },
+      URLSearchParams, Promise, JSON, Error, String, Number
+    };
+    const HttpBridge = vm.runInNewContext(code + '\n;HttpBridge;', sandbox);
+    const bridge = new HttpBridge('/api/bm');
+    assert.equal(fetchCount, 1);
+    await bridge._poll();
+    assert.equal(fetchCount, 1, 'a second poll while one is in flight does not start another request');
+    let events = 0;
+    bridge.on('test', () => { events++; });
+    bridge.dispose();
+    assert.equal(intervalCleared, true);
+    release({ status: 200, json: async () => ({ ok: true, data: { events: [{ channel: 'test', payload: 1 }] } }) });
+    await new Promise(r => setTimeout(r, 5));
+    assert.equal(events, 0, 'events from an in-flight poll are ignored after dispose');
+  });
+
+  test('MockBridge.setConfig updates nested preview config', async () => {
+    const code = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'js', 'bridge-mock.js'), 'utf8');
+    const sandbox = {
+      localStorage: { getItem: () => null, setItem: () => {} },
+      structuredClone, Promise, JSON, Date, Math, Map, Set, Array, Number, String, Boolean, Object, Error
+    };
+    const MockBridge = vm.runInNewContext(code + '\n;MockBridge;', sandbox);
+    const bridge = new MockBridge();
+    await bridge.setConfig('mcp.maxAgentSteps', 15);
+    const config = await bridge.getConfig();
+    assert.equal(config.mcp.maxAgentSteps, 15);
+  });
+
+  test('formatTps keeps a measured zero value', () => {
+    const code = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'js', 'util.js'), 'utf8');
+    const BMUtil = vm.runInNewContext(code + '\n;BMUtil;', {});
+    assert.equal(BMUtil.formatTps(0), '0.0 tok/s');
+    assert.equal(BMUtil.formatTps(null), '—');
   });
 });

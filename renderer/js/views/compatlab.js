@@ -2,7 +2,7 @@
  * assessment and manually initiated staged verification tests. */
 const CompatLabView = (() => {
   const $ = id => document.getElementById(id);
-    const state = { models: [], engines: [], results: [], _timer: null, _lastAssessment: null };
+    const state = { models: [], engines: [], results: [], _lastAssessment: null };
 
   const STATUS_STYLE = {
     'verified-compatible': ['badge badge-on', 'VERIFIED COMPATIBLE'],
@@ -70,7 +70,6 @@ const CompatLabView = (() => {
       BMUtil.el('span', { class: 'mono', text: String(value) }),
       kind ? BMUtil.el('span', { class: `badge ${kind === 'confirmed' ? 'badge-on' : ''}`, style: 'font-size:9px', text: kind.toUpperCase() }) : null
     ]);
-    const est = (() => { try { return window.BridgePreview ? null : null; } catch (_) { return null; } })();
     const rows = [
       row('Architecture', m.architecture || 'unknown', m.architecture ? 'confirmed' : 'unknown'),
       row('Quantization', m.quant || 'unknown', m.quant ? 'confirmed' : 'unknown'),
@@ -84,10 +83,7 @@ const CompatLabView = (() => {
     ];
     for (const r of rows) box.appendChild(r);
     // memory estimate (clearly an estimate)
-    try {
-      const e = window.Bridge.library && state._lastEstimate;
-      box.appendChild(BMUtil.el('div', { class: 'small dim', style: 'margin-top:6px', text: 'Memory requirements are ESTIMATES (weights ±2%, KV ±5%, compute allowance ±30%) — see the assessment panel and the pre-load warnings.' }));
-    } catch (_) { /* ignore */ }
+    box.appendChild(BMUtil.el('div', { class: 'small dim', style: 'margin-top:6px', text: 'Memory requirements are ESTIMATES (weights ±2%, KV ±5%, compute allowance ±30%) — see the assessment panel and the pre-load warnings.' }));
   }
 
   /* ---------- engine inspection from the probed binary ---------- */
@@ -248,6 +244,7 @@ const CompatLabView = (() => {
   /* ---------- staged manual test ---------- */
   function onProgress(p) {
     const box = $('lab-test-progress');
+    if (!box || !p) return;
     const line = BMUtil.el('div', { class: `inspect-row ${p.status === 'fail' ? 'model-err' : ''}` }, [
       BMUtil.el('span', { class: 'dim mono', text: p.stage }),
       BMUtil.el('span', { text: `${p.status === 'pass' ? '✓' : p.status === 'fail' ? '✕' : '…'} ${p.detail || ''}` })
@@ -312,11 +309,14 @@ const CompatLabView = (() => {
 
   function exportResults() {
     const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), app: 'Black Mirror v1.2.2', results: state.results }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = 'black-mirror-compat-results.json';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(a.href);
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast('Compatibility results exported', 'ok');
   }
 
