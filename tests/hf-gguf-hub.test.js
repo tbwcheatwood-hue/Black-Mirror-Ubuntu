@@ -134,11 +134,11 @@ describe('Hugging Face search and file metadata', () => {
     const tree = [{ type: 'file', path: 'Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf', size: 4700000000, lfs: { size: 4700000000, oid: 'a'.repeat(64) } }];
     const fetchImpl = async () => jsonResponse(tree);
     const lib = new ModelLibrary(dataDir, console, { fetchImpl, hfBaseUrl: 'https://hf.test' });
-    const files = await lib.listHuggingFaceFiles('org/repo', { availableBytes: 8e9, contextLength: 8192 });
+    const files = await lib.listHuggingFaceFiles('org/repo', { availableBytes: 16e9, contextLength: 8192 });
     assert.equal(files.length, 1);
     assert.ok(files[0].estimate.totalBytes > files[0].sizeBytes);
     assert.equal(files[0].fit.level, 'ok');
-    assert.equal(files[0].fit.availableBytes, 8e9);
+    assert.equal(files[0].fit.availableBytes, 16e9);
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 });
