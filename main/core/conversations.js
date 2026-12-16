@@ -86,7 +86,11 @@ class Conversations {
       parentId: m && m.parentId != null ? String(m.parentId) : null,
       children: m && Array.isArray(m.children) ? m.children.slice() : []
     };
-    for (const k of ['thinkingMs', 'toolCalls', 'toolTrace', 'editedAt', 'error']) {
+    for (const k of [
+      'thinkingMs', 'toolCalls', 'toolTrace', 'editedAt', 'error',
+      // OpenAI-style tool-calling messages (assistant tool_calls + role:"tool" results).
+      'tool_calls', 'tool_call_id', 'name', 'function_call'
+    ]) {
       if (m && m[k] !== undefined) node[k] = m[k];
     }
     return node;
@@ -307,6 +311,16 @@ class Conversations {
         if (tc.result) parts.push(typeof tc.result === 'string' ? tc.result : JSON.stringify(tc.result));
       }
     }
+    if (Array.isArray(node.tool_calls)) {
+      for (const tc of node.tool_calls) {
+        if (!tc) continue;
+        const fn = tc.function || {};
+        if (fn.name) parts.push(fn.name);
+        if (fn.arguments) parts.push(typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments));
+      }
+    }
+    if (node.name) parts.push(String(node.name));
+    if (node.tool_call_id) parts.push(String(node.tool_call_id));
     if (Array.isArray(node.toolTrace)) {
       for (const tc of node.toolTrace) {
         if (!tc) continue;
@@ -504,6 +518,10 @@ class Conversations {
     if (msg && msg.thinkingMs != null) m.thinkingMs = msg.thinkingMs;
     if (msg && msg.toolCalls) m.toolCalls = msg.toolCalls;
     if (msg && msg.toolTrace) m.toolTrace = msg.toolTrace;
+    if (msg && msg.tool_calls) m.tool_calls = msg.tool_calls;
+    if (msg && msg.tool_call_id != null) m.tool_call_id = msg.tool_call_id;
+    if (msg && msg.name != null) m.name = msg.name;
+    if (msg && msg.function_call) m.function_call = msg.function_call;
     if (msg && msg.editedAt != null) m.editedAt = msg.editedAt;
 
     if (parentId) {
