@@ -445,7 +445,120 @@ const ServersView = (() => {
     act('⟳ Restart', async () => { try { await window.Bridge.servers.restart(s.id); reload(); toast('Restarted', 'ok'); } catch (e) { toast(e.message, 'err'); } }, 'btn-ghost', !running);
     act('▤ Logs', () => selectServer(s));
     c.appendChild(actions);
+    if (running && (!s.family || s.family === 'llama.cpp')) {
+      c.appendChild(slotDrawer(s));
+    }
     return c;
+  }
+
+  /* ---------- compact KV-cache slots drawer ---------- */
+  function slotDrawer(s) {
+    const details = BMUtil.el('details', { class: 'slots-drawer' });
+    details.appendChild(BMUtil.el('summary', { text: '▦ Slots & Cache' }));
+    const body = BMUtil.el('div', { class: 'slots-drawer-body' });
+    details.appendChild(body);
+    let loaded = false;
+    let loading = false;
+
+    const cacheDir = () => (s.params && s.params.slotSavePath ? String(s.params.slotSavePath) : '');
+
+    const runAction = async (action, slotId, filename, btn) => {
+      btn.disabled = true;
+      try {
+        const bridge = window.Bridge.servers;
+        const fn = bridge && bridge[action === 'save' ? 'saveSlot' : 'restoreSlot'];
+        if (typeof fn !== 'function') throw new Error('Slot management is not available in this bridge');
+        if (action === 'save') await fn.call(bridge, s.id, slotId, filename);
+        else await fn.call(bridge, s.id, slotId, filename);
+        toast(action === 'save' ? `Saved slot ${slotId} → ${filename}` : `Restored slot ${slotId} ← ${filename}`, 'ok');
+      } catch (e) {
+        toast(e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    const renderSlots = async () => {
+      if (loading) return;
+      loading = true;
+      body.innerHTML = '';
+      body.appendChild(BMUtil.el('div', { class: 'dim small', text: 'Reading slots…' }));
+      try {
+        const bridge = window.Bridge.servers;
+        if (!bridge || typeof bridge.listSlots !== 'function') {
+          throw new Error('Slot management is not available in this bridge');
+        }
+        const data = await bridge.listSlots(s.id);
+        const slots = Array.isArray(data) ? data : (data && Array.isArray(data.slots) ? data.slots : []);
+        body.innerHTML = '';
+        const toolbar = BMUtil.el('div', { class: 'slots-toolbar' }, [
+          BMUtil.el('span', {
+            class: 'dim small',
+            text: cacheDir() ? `Cache directory: ${cacheDir()}` : 'Enable KV slot save/restore in the launch form to set a cache directory.'
+          }),
+          BMUtil.el('button', {
+            class: 'btn btn-ghost btn-sm', text: '↻ Refresh',
+            onclick: (e) => { e.preventDefault(); e.stopPropagation(); renderSlots(); }
+          })
+        ]);
+        body.appendChild(toolbar);
+        if (!slots.length) {
+          body.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No slots reported by the server.' }));
+          return;
+        }
+        for (let i = 0; i < slots.length; i++) {
+          const slot = slots[i] || {};
+          const slotId = slot.id !== undefined && slot.id !== null ? slot.id : i;
+          const processing = !!slot.is_processing || slot.state === 1 || slot.state === 'processing';
+          const bits = [];
+          if (slot.n_ctx != null) bits.push(`n_ctx ${slot.n_ctx}`);
+          if (slot.n_past != null) bits.push(`cached ${slot.n_past}`);
+          if (slot.prompt) bits.push(String(slot.prompt).slice(0, 60));
+          const row = BMUtil.el('div', { class: 'slots-row' });
+          row.appendChild(BMUtil.el('div', { class: 'slots-row-head' }, [
+            BMUtil.el('strong', { text: `Slot ${slotId}` }),
+            BMUtil.el('span', { class: `badge ${processing ? 'badge-warn' : ''}`, text: processing ? 'processing' : 'idle' }),
+            BMUtil.el('span', { class: 'dim small', text: bits.join(' · ') })
+          ]));
+          const nameInput = BMUtil.el('input', {
+            type: 'text', placeholder: 'cache-name.bin', maxlength: '128',
+            'aria-label': `Slot ${slotId} cache filename`
+          });
+          const saveBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Save cache' });
+          const restoreBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Restore cache' });
+          const checkName = () => {
+            const filename = nameInput.value.trim();
+            if (!filename) { toast('Enter a cache filename first', 'warn'); return null; }
+            return filename;
+          };
+          saveBtn.addEventListener('click', () => {
+            const filename = checkName();
+            if (filename) runAction('save', slotId, filename, saveBtn);
+          });
+          restoreBtn.addEventListener('click', () => {
+            const filename = checkName();
+            if (filename) runAction('restore', slotId, filename, restoreBtn).then(() => renderSlots());
+          });
+          row.appendChild(BMUtil.el('div', { class: 'slots-row-controls' }, [nameInput, saveBtn, restoreBtn]));
+          body.appendChild(row);
+        }
+      } catch (e) {
+        body.innerHTML = '';
+        body.appendChild(BMUtil.el('div', { class: 'small model-err', text: `Could not read slots: ${e.message}` }));
+        body.appendChild(BMUtil.el('button', {
+          class: 'btn btn-ghost btn-sm', text: '↻ Retry',
+          onclick: (ev) => { ev.preventDefault(); ev.stopPropagation(); renderSlots(); }
+        }));
+      } finally {
+        loading = false;
+      }
+    };
+
+    details.addEventListener('toggle', () => {
+      if (!details.open) return;
+      if (!loaded) { loaded = true; renderSlots(); }
+    });
+    return details;
   }
 
   function selectServer(s) {
@@ -776,7 +889,8 @@ const ServersView = (() => {
           const assessOpts = {
             kvCacheType: inputs.kvCacheType ? inputs.kvCacheType.value : 'f16',
             flashAttention: !!(inputs.flashAttention && inputs.flashAttention.checked),
-            rpcVramBytes: selectedRpcNodes.reduce((a, n) => a + (Number(n.reportedVramMb) || 0) * 1024 * 1024, 0)
+            rpcVramBytes: selectedRpcNodes.reduce((a, n) => a + (Number(n.reportedVramMb) || 0) * 1024 * 1024, 0),
+            kvUnified: !!(inputs.kvUnified && inputs.kvUnified.checked)
           };
           const { estimate, verdict } = await window.Bridge.library.assess(model.path, Number(inputs.contextLength.value) || 8192, Number(inputs.parallelSlots.value) || 1, assessOpts);
           assessBox.className = `assess-box assess-${verdict.level}`;
@@ -794,11 +908,15 @@ const ServersView = (() => {
           if (verdict.requestedContextExceedsCeiling) {
             assessBox.appendChild(BMUtil.el('div', { class: 'small model-err', text: `Requested context ${Number(inputs.contextLength.value).toLocaleString()} exceeds the estimated ceiling.` }));
           }
+          if (verdict.kvUnified) {
+            assessBox.appendChild(BMUtil.el('div', { class: 'small', text: 'KV allocation: unified pool shared across parallel slots (--kv-unified).' }));
+          }
           if (verdict.notes.length) assessBox.appendChild(BMUtil.el('ul', {}, verdict.notes.map(n => BMUtil.el('li', { text: n }))));
         } catch (_) { /* preview */ }
       };
       inputs.contextLength.addEventListener('change', assessNow);
       inputs.parallelSlots.addEventListener('change', assessNow);
+      if (inputs.kvUnified) inputs.kvUnified.addEventListener('change', assessNow);
       if (inputs.kvCacheType) inputs.kvCacheType.addEventListener('change', assessNow);
       if (inputs.flashAttention) inputs.flashAttention.addEventListener('change', assessNow);
       modelSel.addEventListener('change', assessNow);
@@ -808,8 +926,9 @@ const ServersView = (() => {
         if (inputs.toolCalling) inputs.toolCalling.checked = preset.toolCalling;
         if (inputs.contextLength) inputs.contextLength.value = String(preset.contextLength);
         if (inputs.temperature) inputs.temperature.value = String(preset.temperature);
+        if (inputs.cacheReuse) inputs.cacheReuse.value = '256';
         assessNow();
-        toast('Agentic Coding preset applied: --jinja, context 16384+, temperature 0.15', 'ok');
+        toast('Agentic Coding preset applied: --jinja, context 16384+, temperature 0.15, --cache-reuse 256', 'ok');
       } });
       agentPresetRow = BMUtil.el('div', { class: 'agent-preset-row', style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0' }, [
         agentPresetBtn,

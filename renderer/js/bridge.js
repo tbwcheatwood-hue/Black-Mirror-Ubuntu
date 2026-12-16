@@ -107,6 +107,32 @@ function ensureClusterBridge(bridge) {
 
 ensureClusterBridge(window.Bridge);
 
+/** Ensure KV-slot methods exist on older or live-web bridge surfaces. */
+function ensureSlotBridge(bridge) {
+  if (!bridge || !bridge.servers || typeof bridge.servers !== 'object') return bridge;
+  const servers = bridge.servers;
+  const isHttp = typeof HttpBridge !== 'undefined' && bridge instanceof HttpBridge;
+  const add = (name, fn) => {
+    if (typeof servers[name] === 'function') return;
+    try { servers[name] = fn; } catch (_) { /* frozen bridge already has the method or cannot be extended */ }
+  };
+  add('listSlots', async id => {
+    if (isHttp) return bridge._rpc('server:listSlots', [id]);
+    return [];
+  });
+  add('saveSlot', async (id, slotId, filename) => {
+    if (isHttp) return bridge._rpc('server:saveSlot', [id, slotId, filename]);
+    throw new Error('KV slot save/restore is not available in preview mode');
+  });
+  add('restoreSlot', async (id, slotId, filename) => {
+    if (isHttp) return bridge._rpc('server:restoreSlot', [id, slotId, filename]);
+    throw new Error('KV slot save/restore is not available in preview mode');
+  });
+  return bridge;
+}
+
+ensureSlotBridge(window.Bridge);
+
 if (window.LiveWeb && typeof window.addEventListener === 'function') {
   window.addEventListener('beforeunload', () => {
     if (window.Bridge && typeof window.Bridge.dispose === 'function') window.Bridge.dispose();

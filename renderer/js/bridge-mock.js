@@ -26,7 +26,7 @@ class MockBridge {
       network: { bind: '127.0.0.1', defaultPort: 8081 },
       gateway: { enabled: true, bind: '127.0.0.1', port: 11435, apiKey: null, autoLoad: true, requestTimeoutMs: 180000, idleTtlSeconds: 600, swapOnLoad: true },
       daemon: { host: '127.0.0.1', port: 8788 },
-      params: { contextLength: 8192, threads: 6, gpuLayers: 8, batchSize: 512, parallelSlots: 1, temperature: 0.8, topP: 0.95, topK: 40, repeatPenalty: 1.1, maxTokens: 2048, kvCacheType: 'f16', useMmap: true, flashAttention: false, thinkingMode: 'on' },
+      params: { contextLength: 8192, threads: 6, gpuLayers: 8, batchSize: 512, parallelSlots: 1, kvUnified: false, cacheReuse: 0, slotSaveEnabled: false, slotSavePath: '', temperature: 0.8, topP: 0.95, topK: 40, repeatPenalty: 1.1, maxTokens: 2048, kvCacheType: 'f16', useMmap: true, flashAttention: false, thinkingMode: 'on' },
       chat: { stream: true, showThinking: true },
       monitor: { intervalMs: 2000 },
       guardrails: { autoRetryOOM: true, maxRetries: 3, stepDownFactor: 0.5, vramWarnPct: 90, tempWarnC: 80 },
@@ -97,12 +97,14 @@ class MockBridge {
       const kvPerToken = (m.nLayers || 32) * 512;
       const kvBytesF16 = Math.round(kvPerToken * ctx);
       const kv = Math.round(kvBytesF16 * kvMul);
-      const need = Math.round(m.sizeBytes + kv * Math.max(1, (slots || 1) * 0.92 + 0.08) + 1.2e9);
+      const kvUnified = !!opts.kvUnified;
+      const slotScale = kvUnified ? 1 : Math.max(1, (slots || 1) * 0.92 + 0.08);
+      const need = Math.round(m.sizeBytes + kv * slotScale + 1.2e9);
       const ratio = need / total;
-      const ceiling = Math.max(0, Math.min(m.ctxTrain || 40960, Math.floor((free - m.sizeBytes - 1.2e9) / (kvPerToken * kvMul))));
+      const ceiling = Math.max(0, Math.min(m.ctxTrain || 40960, Math.floor((free - m.sizeBytes - 1.2e9) / (kvPerToken * kvMul * (kvUnified ? 1 : Math.max(1, slots || 1))))));
       return Promise.resolve({
-        estimate: { weightsBytes: m.sizeBytes, kvBytes: kv, kvBytesF16, kvCacheType, kvSavingsPct: kvBytesF16 > 0 ? Math.round((1 - kv / kvBytesF16) * 1000) / 10 : 0, overheadBytes: 1.2e9, totalBytes: need, kvPerTokenBytes: 512 },
-        verdict: { level: ratio > 0.85 ? 'warning' : ratio > 0.7 ? 'caution' : 'ok', need, free, maxContextTokens: ceiling, maxContextCeiling: ceiling, maxContextLimitedBy: ceiling >= (m.ctxTrain || 40960) ? 'training context' : 'available memory', requestedContextTokens: ctx, requestedContextExceedsCeiling: ctx > ceiling, kvCacheType, notes: m.isMoE ? ['MoE model: all expert weights stay resident.'] : [] }
+        estimate: { weightsBytes: m.sizeBytes, kvBytes: kv, kvAllocationBytes: Math.round(kv * slotScale), kvUnified, kvCacheType, kvBytesF16, kvSavingsPct: kvBytesF16 > 0 ? Math.round((1 - kv / kvBytesF16) * 1000) / 10 : 0, overheadBytes: 1.2e9, totalBytes: need, kvPerTokenBytes: 512 },
+        verdict: { level: ratio > 0.85 ? 'warning' : ratio > 0.7 ? 'caution' : 'ok', need, free, maxContextTokens: ceiling, maxContextCeiling: ceiling, maxContextLimitedBy: ceiling >= (m.ctxTrain || 40960) ? 'training context' : 'available memory', requestedContextTokens: ctx, requestedContextExceedsCeiling: ctx > ceiling, kvCacheType, kvUnified, kvAllocationMode: kvUnified ? 'unified' : 'per-slot', notes: m.isMoE ? ['MoE model: all expert weights stay resident.'] : [] }
       });
     },
     hfSearch: (opts = {}) => Promise.resolve([
@@ -156,7 +158,11 @@ class MockBridge {
       { id: 'threads', label: 'CPU threads', type: 'int', min: 1, max: 64, default: 6 },
       { id: 'gpuLayers', label: 'GPU layers (-ngl)', type: 'int', min: 0, max: 999, default: 0 },
       { id: 'batchSize', label: 'Batch size', type: 'int', min: 32, max: 8192, default: 512 },
-      { id: 'parallelSlots', label: 'Parallel slots', type: 'int', min: 1, max: 16, default: 1 },
+      { id: 'parallelSlots', label: 'Parallel slots (--parallel)', type: 'int', min: 1, max: 16, default: 1 },
+      { id: 'kvUnified', label: 'Unified KV cache (--kv-unified)', type: 'bool', default: false },
+      { id: 'cacheReuse', label: 'Prefix cache reuse (--cache-reuse, 0=off)', type: 'int', min: 0, max: 8192, step: 16, default: 0 },
+      { id: 'slotSaveEnabled', label: 'Enable KV slot save/restore (--slot-save-path)', type: 'bool', default: false },
+      { id: 'slotSavePath', label: 'Slot cache directory (blank = managed data dir)', type: 'string', default: '' },
       { id: 'temperature', label: 'Temperature', type: 'float', min: 0, max: 2, step: 0.05, default: 0.8 },
       { id: 'topP', label: 'Top P', type: 'float', min: 0, max: 1, step: 0.01, default: 0.95 },
       { id: 'topK', label: 'Top K', type: 'int', min: 0, max: 200, default: 40 },
@@ -193,6 +199,12 @@ class MockBridge {
     addRemote: (opts) => { const r = { id: 'remote-' + Date.now(), label: opts.label || opts.baseUrl, baseUrl: opts.baseUrl, model: null, status: 'unknown', mode: 'remote' }; this._remotes.push(r); this._emit('server-state', this._remotes); return Promise.resolve(r); },
     removeRemote: (id) => { this._remotes = this._remotes.filter(r => r.id !== id); this._emit('server-state', this._remotes); return Promise.resolve(true); },
     testRemote: () => Promise.resolve({ ok: true, latencyMs: 12, models: ['llama3.2:1b'] }),
+    listSlots: (id) => Promise.resolve([
+      { id: 0, state: 1, n_ctx: 8192, n_past: 512, is_processing: false, prompt: 'preview system prompt' },
+      { id: 1, state: 1, n_ctx: 8192, n_past: 0, is_processing: false, prompt: '' }
+    ]),
+    saveSlot: (id, slotId, filename) => Promise.resolve({ ok: true, action: 'save', slotId: Number(slotId), filename }),
+    restoreSlot: (id, slotId, filename) => Promise.resolve({ ok: true, action: 'restore', slotId: Number(slotId), filename }),
     logs: () => Promise.resolve([
       '[out] build: 1234 (8f3c21d)',
       '[out] system info: n_threads = 6 | AVX = 1 | AVX2 = 1',

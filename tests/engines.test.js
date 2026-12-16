@@ -11,6 +11,7 @@ const { estimateMemory, KV_BITS } = require('../main/models/estimate');
 const { fakeExecutable } = require('./helpers/fakebin');
 const capabilities = require('../main/engines/capabilities');
 const { recommendProfile, agenticCodingPreset, buildAgentSystemPrompt, buildOptimalProfileFromAssessment, buildOptimalProfileFromBenchmark, AGENT_TOOL_DIRECTIVE } = require('../main/profiles');
+const { maxContextForMemory, assess } = require('../main/models/estimate');
 
 function tmpdir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bm-eng-' + name + '-'));
@@ -132,6 +133,45 @@ describe('llama.cpp adapter argument mapping', () => {
     assert.ok(!args.includes('-ctv'));
     assert.ok(!args.includes('-fa'));
     assert.ok(!args.includes('--cache-type-k'));
+  });
+
+  test('multi-slot, unified KV, cache reuse and slot save flags map to llama-server CLI', () => {
+    const args = a.buildServerArgs('/m/x.gguf', {
+      contextLength: 8192, parallelSlots: 3, kvUnified: true, cacheReuse: 256,
+      slotSaveEnabled: true, slotSavePath: '/tmp/slot cache'
+    }, { port: 1, bind: '127.0.0.1' });
+    const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
+    assert.equal(get('--parallel'), '3');
+    assert.ok(args.includes('--kv-unified'));
+    assert.equal(get('--cache-reuse'), '256');
+    assert.equal(get('--slot-save-path'), '/tmp/slot cache');
+  });
+
+  test('cache reuse and slot save stay off when not configured', () => {
+    const args = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, cacheReuse: 0, slotSavePath: '' }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!args.includes('--kv-unified'));
+    assert.ok(!args.includes('--cache-reuse'));
+    assert.ok(!args.includes('--slot-save-path'));
+  });
+
+  test('new slot flags honor an explicit false probe and work with older probes', () => {
+    const d2 = { id: 'llamacpp-cpu', family: 'llama.cpp', serverBinary: 'llama-server' };
+    const explicitFalse = { probed: true, helpFlags: { parallelSlots: true, kvUnified: false, cacheReuse: false, slotSavePath: false } };
+    const blocked = new LlamaCppAdapter(d2, {}, explicitFalse).buildServerArgs('/m/x.gguf', {
+      contextLength: 4096, parallelSlots: 2, kvUnified: true, cacheReuse: 256, slotSavePath: '/tmp/slots'
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(blocked.includes('--parallel'));
+    assert.ok(!blocked.includes('--kv-unified'), 'explicit false suppresses unified KV');
+    assert.ok(!blocked.includes('--cache-reuse'), 'explicit false suppresses cache reuse');
+    assert.ok(!blocked.includes('--slot-save-path'), 'explicit false suppresses slot save path');
+
+    const olderProbe = { probed: true, helpFlags: { parallelSlots: true } };
+    const allowed = new LlamaCppAdapter(d2, {}, olderProbe).buildServerArgs('/m/x.gguf', {
+      contextLength: 4096, parallelSlots: 2, kvUnified: true, cacheReuse: 256, slotSavePath: '/tmp/slots'
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(allowed.includes('--kv-unified'));
+    assert.ok(allowed.includes('--cache-reuse'));
+    assert.ok(allowed.includes('--slot-save-path'));
   });
 
   test('request overrides map sampling params', () => {
@@ -427,6 +467,19 @@ describe('Tool-calling flags and Agent Mode prompt', () => {
     assert.ok(viaGoal.params.contextLength >= 16384);
   });
 
+  test('Agentic Coding preset defaults prefix cache reuse to 256 and max-throughput pairs slots with unified KV when supported', () => {
+    const preset = agenticCodingPreset({ model: { ctxTrain: 40960 }, capabilities: { helpFlags: { jinja: true, cacheReuse: true } }, logicalCores: 8 });
+    assert.equal(preset.params.cacheReuse, 256);
+    assert.ok(preset.notes.some(n => /cache-reuse 256/i.test(n)));
+    const max = recommendProfile('max-throughput', {
+      model: { ctxTrain: 32768 }, hardware: { logicalCores: 12 },
+      capabilities: { helpFlags: { parallelSlots: true, kvUnified: true } }, logicalCores: 12
+    });
+    assert.ok(max.params.parallelSlots > 1);
+    assert.equal(max.params.kvUnified, true);
+    assert.ok(max.notes.some(n => /--kv-unified/.test(n)));
+  });
+
   test('Agent Mode prompt injects the tool list and the non-refusal directive', () => {
     const prompt = buildAgentSystemPrompt([
       { type: 'function', function: { name: 'read_file', description: 'Read a workspace file' } },
@@ -580,9 +633,44 @@ describe('Lemonade adapter', () => {
 describe('Param schema', () => {
   test('covers all required user-configurable parameters', () => {
     const ids = PARAM_SCHEMA.map(p => p.id);
-    for (const required of ['contextLength', 'threads', 'gpuLayers', 'batchSize', 'parallelSlots', 'temperature', 'topP', 'topK', 'repeatPenalty', 'maxTokens', 'kvCacheType', 'useMmap', 'flashAttention', 'thinkingMode', 'toolCalling']) {
+    for (const required of ['contextLength', 'threads', 'gpuLayers', 'batchSize', 'parallelSlots', 'kvUnified', 'cacheReuse', 'slotSaveEnabled', 'slotSavePath', 'temperature', 'topP', 'topK', 'repeatPenalty', 'maxTokens', 'kvCacheType', 'useMmap', 'flashAttention', 'thinkingMode', 'toolCalling']) {
       assert.ok(ids.includes(required), `schema includes ${required}`);
     }
+  });
+});
+
+describe('Multi-slot KV memory accounting', () => {
+  const model = {
+    sizeBytes: 1_000_000_000, quant: 'Q4_K_M', nLayers: 32,
+    nEmbd: 4096, nHead: 32, nHeadKv: 8, keyLength: 128, valueLength: 128,
+    ctxTrain: 131072, isMoE: false
+  };
+
+  test('unified KV shares one pool across parallel slots while per-slot scales by slot count', () => {
+    const base = estimateMemory(model, { contextLength: 4096, kvCacheType: 'f16' });
+    const perSlotEst = estimateMemory(model, { contextLength: 4096, kvCacheType: 'f16', parallelSlots: 2, kvUnified: false });
+    const unifiedEst = estimateMemory(model, { contextLength: 4096, kvCacheType: 'f16', parallelSlots: 2, kvUnified: true });
+    assert.equal(perSlotEst.kvAllocationBytes, base.kvBytes * 2);
+    assert.equal(perSlotEst.kvAllocationMode, 'per-slot');
+    assert.equal(perSlotEst.totalBytes, base.weightsBytes + base.kvBytes * 2 + base.computeBufBytes);
+    assert.equal(unifiedEst.kvAllocationBytes, base.kvBytes);
+    assert.equal(unifiedEst.kvAllocationMode, 'unified');
+    assert.equal(unifiedEst.totalBytes, base.totalBytes);
+
+    const avail = { freeBytes: 24e9, totalBytes: 44e9 };
+    const perSlotVerdict = assess(model, base, avail, 4096, 2, { kvCacheType: 'f16', kvUnified: false });
+    const unifiedVerdict = assess(model, base, avail, 4096, 2, { kvCacheType: 'f16', kvUnified: true });
+    assert.equal(perSlotVerdict.kvAllocationBytes, base.kvBytes * 2);
+    assert.equal(perSlotVerdict.kvAllocationMode, 'per-slot');
+    assert.equal(unifiedVerdict.kvAllocationBytes, base.kvBytes);
+    assert.equal(unifiedVerdict.kvAllocationMode, 'unified');
+    assert.ok(unifiedVerdict.need < perSlotVerdict.need);
+
+    const budget = base.weightsBytes + base.computeBufBytes + base.kvBytes * 2;
+    const perSlotCeiling = maxContextForMemory(model, budget, { kvCacheType: 'f16', parallelSlots: 2, kvUnified: false });
+    const unifiedCeiling = maxContextForMemory(model, budget, { kvCacheType: 'f16', parallelSlots: 2, kvUnified: true });
+    assert.equal(perSlotCeiling, 4096);
+    assert.ok(unifiedCeiling > perSlotCeiling, 'unified pool fits more context in the same memory');
   });
 });
 

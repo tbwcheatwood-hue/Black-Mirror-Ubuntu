@@ -123,6 +123,8 @@ function recommendProfile(goal, ctx = {}) {
     threadsBatch: threads,
     batchSize: 512,
     parallelSlots: 1,
+    kvUnified: false,
+    cacheReuse: 0,
     kvCacheType: 'f16',
     useMmap: true,
     // Agent Mode needs llama.cpp's Jinja template path. Unknown capability
@@ -234,12 +236,21 @@ function recommendProfile(goal, ctx = {}) {
       notes.push('Minimal context and batch; KV q4_0 where supported. Use when the model barely fits or other workloads need RAM.');
       assumptions.push('q4_0 KV degrades long-context quality more than q8_0 — trade-off documented, not hidden.');
       break;
-    case 'max-throughput':
+    case 'max-throughput': {
       base.batchSize = 2048;
       base.parallelSlots = Math.min(4, Math.max(1, Math.floor((logicalCores - 2) / 2)));
+      const kvUnifiedSupport = !caps || !caps.helpFlags
+        ? null
+        : (Object.prototype.hasOwnProperty.call(caps.helpFlags, 'kvUnified') ? !!caps.helpFlags.kvUnified : null);
+      if (base.parallelSlots > 1 && kvUnifiedSupport !== false) {
+        base.kvUnified = true;
+        notes.push(`${base.parallelSlots} parallel slots with --kv-unified: one shared KV pool serves all slots instead of multiplying KV memory per slot.`);
+      } else {
+        notes.push(`${base.parallelSlots} parallel slots — splits context between requests; each slot gets context/${base.parallelSlots}.`);
+      }
       if (faOk) base.flashAttention = true;
-      notes.push(`${base.parallelSlots} parallel slots — splits context between requests; each slot gets context/${base.parallelSlots}.`);
       break;
+    }
     case 'custom':
       notes.push('Custom profile: start from your current values.');
       break;
@@ -288,6 +299,8 @@ function agenticCodingPreset(ctx = {}) {
     threadsBatch: threads,
     batchSize: 512,
     parallelSlots: 1,
+    kvUnified: false,
+    cacheReuse: 256,
     kvCacheType: 'f16',
     useMmap: true,
     draftModelId: null,
@@ -296,6 +309,7 @@ function agenticCodingPreset(ctx = {}) {
   };
   if (supports('flashAttention')) params.flashAttention = true;
   notes.push(`Context ${contextLength.toLocaleString()} tokens for agentic coding tasks; temperature 0.15; tool calling enabled with --jinja.`);
+  notes.push('Prefix cache reuse is 256 (--cache-reuse 256) so repeated agentic prompts and tool context stay warm.');
   notes.push('Speculative-decoding flags are suppressed while tool calling is enabled so streamed tool-call JSON is not truncated.');
   if (train < 16384) {
     notes.push(`Model training context is ${train.toLocaleString()} tokens, below 16384; this preset still requests ${contextLength.toLocaleString()} tokens for coding tasks.`);
@@ -330,7 +344,7 @@ const BLOCKED_ASSESSMENT_STATUSES = ['unsupported', 'insufficient-information', 
 const OPTIONAL_PARAM_KEYS = [
   'threadsBatch', 'cpuMoeLayers', 'cpuMoe', 'moeCacheMib', 'moeCacheCpuShare',
   'thinkingMode', 'toolCalling', 'gpuDevices', 'mmprojPath', 'extraArgs',
-  'draftModelId', 'draftMax', 'loras'
+  'draftModelId', 'draftMax', 'loras', 'slotSaveEnabled', 'slotSavePath'
 ];
 
 function toFiniteNumber(value, fallback) {
@@ -383,6 +397,8 @@ function profileBaseParams(params) {
     threads: p.threads,
     batchSize: p.batchSize,
     parallelSlots: p.parallelSlots,
+    kvUnified: p.kvUnified,
+    cacheReuse: p.cacheReuse,
     gpuLayers: p.gpuLayers,
     kvCacheType: p.kvCacheType,
     flashAttention: p.flashAttention,
@@ -461,6 +477,8 @@ function buildOptimalProfileFromAssessment({ model, assessment, requested, engin
     threads: clampNumber(params.threads !== undefined ? params.threads : threadsFallback, 1, 64, 6),
     batchSize: clampNumber(params.batchSize !== undefined ? params.batchSize : batchFallback, 32, 8192, 512),
     parallelSlots: clampNumber(params.parallelSlots !== undefined ? params.parallelSlots : slotsFallback, 1, 16, 1),
+    kvUnified: params.kvUnified !== undefined ? !!params.kvUnified : !!suggestedParams.kvUnified,
+    cacheReuse: clampNumber(params.cacheReuse !== undefined ? params.cacheReuse : suggestedParams.cacheReuse, 0, 8192, 0),
     kvCacheType: normalizeKvCacheType(params.kvCacheType !== undefined ? params.kvCacheType : suggestedParams.kvCacheType),
     flashAttention: params.flashAttention !== undefined ? !!params.flashAttention : !!suggestedParams.flashAttention,
     tensorSplit: params.tensorSplit !== undefined ? String(params.tensorSplit).trim() : String(suggestedParams.tensorSplit || '').trim(),
@@ -502,6 +520,8 @@ function buildOptimalProfileFromBenchmark({ model, run, runs, existing } = {}) {
     threads: clampNumber(params.threads, 1, 64, 6),
     batchSize: clampNumber(params.batchSize, 32, 8192, 512),
     parallelSlots: clampNumber(params.parallelSlots, 1, 16, 1),
+    kvUnified: !!params.kvUnified,
+    cacheReuse: clampNumber(params.cacheReuse, 0, 8192, 0),
     kvCacheType: normalizeKvCacheType(params.kvCacheType),
     flashAttention: !!params.flashAttention,
     tensorSplit: params.tensorSplit !== undefined && params.tensorSplit !== null

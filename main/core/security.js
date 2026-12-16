@@ -346,6 +346,25 @@ function validateIpcArgs(channel, args) {
       if (args[1] !== undefined && args[1] !== null && !isPlainObject(args[1])) return { ok: false, error: 'Invalid RPC test options' };
       break;
     }
+    case 'server:listSlots':
+      if (args.length !== 1 || !isNonEmptyString(args[0], 512)) return { ok: false, error: 'Invalid server id' };
+      break;
+    case 'server:saveSlot':
+    case 'server:restoreSlot': {
+      if (args.length !== 3 || !isNonEmptyString(args[0], 512)) return { ok: false, error: 'Invalid slot request arguments' };
+      const slotId = args[1];
+      const slotOk = (typeof slotId === 'number' && Number.isInteger(slotId) && slotId >= 0 && slotId <= 65535) ||
+        (typeof slotId === 'string' && /^\d{1,5}$/.test(slotId.trim()) && Number(slotId) <= 65535);
+      if (!slotOk) return { ok: false, error: 'Invalid slot id' };
+      const name = args[2];
+      if (typeof name !== 'string') return { ok: false, error: 'Invalid cache filename' };
+      const trimmed = name.trim();
+      if (!trimmed || trimmed.length > 128 || trimmed === '.' || trimmed === '..' ||
+          /[\\/]/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+        return { ok: false, error: 'Invalid cache filename' };
+      }
+      break;
+    }
     case 'chat:append':
       if (args.length < 2 || args.length > 3 || !isNonEmptyString(args[0], 256)) {
         return { ok: false, error: 'Invalid chat append arguments' };

@@ -39,6 +39,49 @@ function trimLogLine(line) {
   return `${text.slice(0, MAX_LOG_LINE_CHARS)} … [${text.length - MAX_LOG_LINE_CHARS} chars truncated]`;
 }
 
+/** Validate a slot cache filename: never a path, never a traversal segment. */
+function sanitizeSlotFilename(name) {
+  if (typeof name !== 'string') {
+    throw new EngineError('Slot cache filename must be text', 'invalid-filename');
+  }
+  const s = name.trim();
+  if (!s || s.length > 128) {
+    throw new EngineError('Slot cache filename must be 1–128 characters', 'invalid-filename');
+  }
+  if (s === '.' || s === '..' || s.includes('/') || s.includes('\\') || /[\u0000-\u001f\u007f]/.test(s)) {
+    throw new EngineError('Slot cache filename must not contain path separators or control characters', 'invalid-filename');
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._ -]*$/.test(s)) {
+    throw new EngineError('Slot cache filename contains unsupported characters', 'invalid-filename');
+  }
+  return s;
+}
+
+function normalizeSlotId(slotId) {
+  if (typeof slotId === 'number' && Number.isInteger(slotId) && slotId >= 0 && slotId <= 65535) return slotId;
+  if (typeof slotId === 'string' && /^\d{1,5}$/.test(slotId.trim())) {
+    const n = Number(slotId.trim());
+    if (Number.isInteger(n) && n >= 0 && n <= 65535) return n;
+  }
+  throw new EngineError('Slot id must be a non-negative integer', 'invalid-slot');
+}
+
+/** Resolve the managed slot-save directory, creating the default only when requested. */
+function resolveSlotSaveDir(dataDir, params) {
+  const p = params || {};
+  const raw = p.slotSavePath !== undefined && p.slotSavePath !== null ? String(p.slotSavePath).trim() : '';
+  const enabled = p.slotSaveEnabled === true;
+  if (!enabled && !raw) return null;
+  if (/[\u0000\r\n]/.test(raw) || raw.length > 4096) {
+    throw new EngineError('Slot cache path contains invalid characters or is too long', 'bad-slot-path');
+  }
+  const dir = raw ? path.resolve(raw) : path.resolve(dataDir || '.', 'slot-cache');
+  if (dir === path.parse(dir).root) {
+    throw new EngineError('Refusing to use the filesystem root as the slot cache directory', 'bad-slot-path');
+  }
+  return dir;
+}
+
 function installProcessCleanup() {
   if (exitCleanupInstalled) return;
   exitCleanupInstalled = true;
@@ -465,6 +508,18 @@ class ServerController {
       try { exe = adapter.executablePath(); }
       catch (e) { throw e; }
       params = { ...(opts.params || {}) };
+      // llama.cpp slot save/restore: create the managed cache directory when
+      // enabled and pass the resolved path to --slot-save-path.
+      if (d.family === 'llama.cpp') {
+        const slotDir = resolveSlotSaveDir(this.dataDir || '.', params);
+        if (slotDir) {
+          try { fs.mkdirSync(slotDir, { recursive: true }); }
+          catch (e) { throw new EngineError(`Could not create slot cache directory: ${e.message}`, 'slot-dir'); }
+          params.slotSavePath = slotDir;
+        } else if (params.slotSavePath !== undefined && !String(params.slotSavePath).trim()) {
+          delete params.slotSavePath;
+        }
+      }
       // Auto-pair multimodal models with their linked mmproj projector. An
       // explicit params.mmprojPath always wins; library.linkedMmprojFor respects
       // manual overrides and only falls back to a confident automatic match.
@@ -836,6 +891,104 @@ class ServerController {
 
   logLogDirSafe() { return this.logDir; }
 
+  /* ---------- KV-cache slot management (managed llama.cpp servers) ---------- */
+
+  _slotServer(idOrKey) {
+    if (this.remotes && this.remotes.has(idOrKey)) {
+      throw new EngineError('Remote endpoints do not expose managed KV slots', 'not-owned');
+    }
+    const p = this._resolve(idOrKey);
+    if (!p) throw new EngineError(`No managed server "${idOrKey}"`, 'not-found');
+    if (p.mode === 'remote' || p.mode === 'attached') {
+      throw new EngineError('KV slots are only available for managed llama.cpp servers', 'not-owned');
+    }
+    if (p.status !== 'running') {
+      throw new EngineError(`Server "${p.id}" is not running (status: ${p.status || 'unknown'})`, 'not-running');
+    }
+    if (p.family && p.family !== 'llama.cpp') {
+      throw new EngineError('KV slot management is only available for llama.cpp servers', 'unsupported');
+    }
+    return p;
+  }
+
+  _slotBaseUrl(p) {
+    let host = p.bind === '0.0.0.0' ? '127.0.0.1' : (p.bind || '127.0.0.1');
+    if (host.includes(':') && !host.startsWith('[')) host = `[${host}]`;
+    return `http://${host}:${p.port}`;
+  }
+
+  async _slotRequest(p, endpoint, opts = {}) {
+    const url = this._slotBaseUrl(p) + endpoint;
+    const action = opts.action || 'request';
+    let res;
+    try {
+      const init = { method: opts.method || 'GET', signal: AbortSignal.timeout(opts.timeoutMs || 15000) };
+      if (opts.body !== undefined) {
+        init.headers = { 'Content-Type': 'application/json' };
+        init.body = JSON.stringify(opts.body);
+      }
+      res = await this.fetchImpl(url, init);
+    } catch (e) {
+      throw new EngineError(`KV slot ${action} failed: ${e && e.message ? e.message : e}`, 'slot-request-failed');
+    }
+    const ok = res && (typeof res.ok === 'boolean' ? res.ok : (Number(res.status) >= 200 && Number(res.status) < 300));
+    if (!ok) {
+      const status = res && res.status ? res.status : 'unknown';
+      let detail = '';
+      try {
+        const data = await readResponseData(res);
+        const reason = data && (data.error && (data.error.message || data.error) || data.message || (typeof data === 'string' ? data : ''));
+        if (reason) detail = ` — ${String(reason).slice(0, 240)}`;
+      } catch (_) { /* keep status-only error */ }
+      throw new EngineError(`KV slot ${action} failed: HTTP ${status}${detail}`, 'slot-http-error');
+    }
+    return readResponseData(res);
+  }
+
+  /** GET /slots — active slot state for a running managed llama.cpp server. */
+  async listSlots(idOrKey) {
+    const p = this._slotServer(idOrKey);
+    const data = await this._slotRequest(p, '/slots', { action: 'list' });
+    if (data === null || data === undefined) return [];
+    return data;
+  }
+
+  /** POST /slots/:id?action=save with { filename }. */
+  async saveSlot(idOrKey, slotId, filename) {
+    if (slotId && typeof slotId === 'object' && !Array.isArray(slotId)) {
+      filename = slotId.filename !== undefined ? slotId.filename : slotId.name;
+      slotId = slotId.slotId !== undefined ? slotId.slotId : slotId.id;
+    }
+    const p = this._slotServer(idOrKey);
+    const sid = normalizeSlotId(slotId);
+    const file = sanitizeSlotFilename(filename);
+    const data = await this._slotRequest(p, `/slots/${sid}?action=save`, {
+      action: 'save', method: 'POST', body: { filename: file }, timeoutMs: 60000
+    });
+    return {
+      ...(data && typeof data === 'object' && !Array.isArray(data) ? data : {}),
+      ok: true, action: 'save', slotId: sid, filename: file
+    };
+  }
+
+  /** POST /slots/:id?action=restore with { filename }. */
+  async restoreSlot(idOrKey, slotId, filename) {
+    if (slotId && typeof slotId === 'object' && !Array.isArray(slotId)) {
+      filename = slotId.filename !== undefined ? slotId.filename : slotId.name;
+      slotId = slotId.slotId !== undefined ? slotId.slotId : slotId.id;
+    }
+    const p = this._slotServer(idOrKey);
+    const sid = normalizeSlotId(slotId);
+    const file = sanitizeSlotFilename(filename);
+    const data = await this._slotRequest(p, `/slots/${sid}?action=restore`, {
+      action: 'restore', method: 'POST', body: { filename: file }, timeoutMs: 60000
+    });
+    return {
+      ...(data && typeof data === 'object' && !Array.isArray(data) ? data : {}),
+      ok: true, action: 'restore', slotId: sid, filename: file
+    };
+  }
+
   /** Externally running inference processes (read-only listing, never killed). */
   async listExternal() {
     const names = ['llama-server', 'ollama', 'lemonade-server'];
@@ -884,6 +1037,21 @@ class ServerController {
   }
 }
 
+async function readResponseData(res) {
+  if (!res) return null;
+  if (typeof res.json === 'function') {
+    try { return await res.json(); } catch (_) { /* fall through */ }
+  }
+  if (typeof res.text === 'function') {
+    try {
+      const text = await res.text();
+      if (!text) return null;
+      try { return JSON.parse(text); } catch (_) { return text; }
+    } catch (_) { return null; }
+  }
+  return null;
+}
+
 function baseNameAny(p) {
   const s = String(p);
   const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
@@ -908,4 +1076,7 @@ function nextOomRetryParams(params, opts = {}) {
   return { ...params, gpuLayers: next };
 }
 
-module.exports = { ServerController, DuplicateProcessError, stepDownGpuLayers, nextOomRetryParams };
+module.exports = {
+  ServerController, DuplicateProcessError, stepDownGpuLayers, nextOomRetryParams,
+  sanitizeSlotFilename, normalizeSlotId, resolveSlotSaveDir
+};
