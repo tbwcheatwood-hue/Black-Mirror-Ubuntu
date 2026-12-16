@@ -72,7 +72,11 @@ const PARAM_SCHEMA = [
   { id: 'threadsBatch', label: 'Batch/prompt threads', type: 'int', min: 1, max: 64, step: 1, default: 6 },
   { id: 'gpuLayers', label: 'GPU layers (-ngl)', type: 'int', min: 0, max: 999, step: 1, default: 0 },
   { id: 'batchSize', label: 'Batch size', type: 'int', min: 32, max: 8192, step: 32, default: 512 },
-  { id: 'parallelSlots', label: 'Parallel slots', type: 'int', min: 1, max: 16, step: 1, default: 1 },
+  { id: 'parallelSlots', label: 'Parallel slots (--parallel)', type: 'int', min: 1, max: 16, step: 1, default: 1 },
+  { id: 'kvUnified', label: 'Unified KV cache (--kv-unified)', type: 'bool', default: false },
+  { id: 'cacheReuse', label: 'Prefix cache reuse (--cache-reuse, 0=off)', type: 'int', min: 0, max: 8192, step: 16, default: 0 },
+  { id: 'slotSaveEnabled', label: 'Enable KV slot save/restore (--slot-save-path)', type: 'bool', default: false },
+  { id: 'slotSavePath', label: 'Slot cache directory (blank = managed data dir)', type: 'string', default: '' },
   { id: 'temperature', label: 'Temperature', type: 'float', min: 0, max: 2, step: 0.05, default: 0.8 },
   { id: 'topP', label: 'Top P', type: 'float', min: 0, max: 1, step: 0.01, default: 0.95 },
   { id: 'topK', label: 'Top K', type: 'int', min: 0, max: 200, step: 1, default: 40 },
@@ -151,6 +155,17 @@ class LlamaCppAdapter {
     return values.length ? [flag, ...values.map(String)] : [flag];
   }
 
+  /**
+   * Emit newer llama.cpp flags unless the capability probe explicitly reports
+   * the flag as unsupported. Older probes do not know these ids, so absence
+   * must not silently disable a feature the user deliberately configured.
+   */
+  _flagLoose(id, flag, ...values) {
+    const probed = this.caps && this.caps.helpFlags;
+    if (probed && Object.prototype.hasOwnProperty.call(probed, id) && probed[id] === false) return null;
+    return values.length ? [flag, ...values.map(String)] : [flag];
+  }
+
   executablePath() {
     const bin = this.d.serverBinary;
     const exe = process.platform === 'win32' ? bin + '.exe' : bin;
@@ -204,6 +219,25 @@ class LlamaCppAdapter {
     if (p.parallelSlots !== undefined && p.parallelSlots !== null && p.parallelSlots > 1) {
       const par = this._flag('parallelSlots', '--parallel', p.parallelSlots);
       if (par) args.push(...par);
+    }
+    if (p.kvUnified === true) {
+      const unified = this._flagLoose('kvUnified', '--kv-unified');
+      if (unified) args.push(...unified);
+    }
+    const cacheReuse = Number(p.cacheReuse);
+    if (Number.isFinite(cacheReuse) && cacheReuse > 0) {
+      const cr = this._flagLoose('cacheReuse', '--cache-reuse', Math.floor(cacheReuse));
+      if (cr) args.push(...cr);
+    }
+    const slotSavePath = p.slotSavePath !== undefined && p.slotSavePath !== null
+      ? String(p.slotSavePath).trim() : '';
+    const slotSaving = p.slotSaveEnabled !== false && slotSavePath.length > 0;
+    if (slotSaving) {
+      if (/[\u0000\r\n]/.test(slotSavePath)) {
+        throw new EngineError('Slot cache path contains invalid characters', 'bad-slot-path');
+      }
+      const sp = this._flagLoose('slotSavePath', '--slot-save-path', slotSavePath);
+      if (sp) args.push(...sp);
     }
     const kType = p.kvCacheTypeK || p.kvCacheType;
     const vType = p.kvCacheTypeV || p.kvCacheType;

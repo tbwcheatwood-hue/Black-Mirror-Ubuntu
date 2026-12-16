@@ -241,6 +241,9 @@ function registerIpc() {
   handle('servers:removeRemote', id => rpc('servers:removeRemote', [id]));
   handle('servers:testRemote', idOrUrl => rpc('servers:testRemote', [idOrUrl]));
   handle('servers:engineModels', (engineId, override) => rpc('servers:engineModels', [engineId, override]));
+  handle('server:listSlots', id => rpc('server:listSlots', [id]));
+  handle('server:saveSlot', (id, slotId, filename) => rpc('server:saveSlot', [id, slotId, filename]));
+  handle('server:restoreSlot', (id, slotId, filename) => rpc('server:restoreSlot', [id, slotId, filename]));
 
   // ---- conversations ----
   rpcHandle('chat:list', 'chat:list');

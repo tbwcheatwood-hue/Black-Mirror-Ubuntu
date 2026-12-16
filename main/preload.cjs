@@ -81,7 +81,10 @@ contextBridge.exposeInMainWorld('blackMirror', {
     engineModels: (engineId, override) => invoke('servers:engineModels', engineId, override),
     addRemote: (opts) => invoke('servers:addRemote', opts),
     removeRemote: (id) => invoke('servers:removeRemote', id),
-    testRemote: (idOrUrl) => invoke('servers:testRemote', idOrUrl)
+    testRemote: (idOrUrl) => invoke('servers:testRemote', idOrUrl),
+    listSlots: (id) => invoke('server:listSlots', id),
+    saveSlot: (id, slotId, filename) => invoke('server:saveSlot', id, slotId, filename),
+    restoreSlot: (id, slotId, filename) => invoke('server:restoreSlot', id, slotId, filename)
   },
 
   // unified OpenAI-compatible gateway

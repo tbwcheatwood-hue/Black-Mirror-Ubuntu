@@ -6,7 +6,9 @@ const os = require('os');
 const path = require('path');
 const net = require('net');
 const { spawn } = require('child_process');
+const http = require('http');
 const { ServerController, DuplicateProcessError } = require('../main/server/controller');
+const { validateIpcArgs } = require('../main/core/security');
 const { checkPort, findFreePort } = require('../main/server/ports');
 const { parseLine, aggregate } = require('../main/server/logparse');
 
@@ -308,6 +310,105 @@ describe('Server controller', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test('KV slot list/save/restore call mocked /slots HTTP endpoints and validate input', async () => {
+    const { dir, ctl } = makeController('slots');
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        let parsed = null;
+        try { parsed = body ? JSON.parse(body) : null; } catch (_) { parsed = body; }
+        requests.push({ method: req.method, url: req.url, body: parsed });
+        if (req.method === 'GET' && req.url === '/slots') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify([{ id: 0, state: 1, n_ctx: 4096, is_processing: false }]));
+          return;
+        }
+        const m = req.url.match(/^\/slots\/(\d+)\?action=(save|restore)$/);
+        if (req.method === 'POST' && m) {
+          if (parsed && parsed.filename === 'fail.bin') {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'disk full' } }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, slot_id: Number(m[1]), action: m[2], filename: parsed && parsed.filename }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    ctl.processes.set('srv-slots', {
+      id: 'srv-slots', engineId: 'llamacpp-cpu', model: '/m/slots.gguf', family: 'llama.cpp',
+      port, bind: '127.0.0.1', params: { slotSavePath: path.join(dir, 'slot-cache') },
+      status: 'running', mode: 'managed', logs: [], logFile: path.join(dir, 'slots.log'), displayName: 'slots'
+    });
+    try {
+      const slots = await ctl.listSlots('srv-slots');
+      assert.deepEqual(slots, [{ id: 0, state: 1, n_ctx: 4096, is_processing: false }]);
+      const saved = await ctl.saveSlot('srv-slots', 0, 'agent-prompt.bin');
+      assert.equal(saved.action, 'save');
+      assert.equal(saved.filename, 'agent-prompt.bin');
+      const restored = await ctl.restoreSlot('srv-slots', '0', 'agent-prompt.bin');
+      assert.equal(restored.action, 'restore');
+      assert.equal(restored.filename, 'agent-prompt.bin');
+      assert.deepEqual(requests.slice(1), [
+        { method: 'POST', url: '/slots/0?action=save', body: { filename: 'agent-prompt.bin' } },
+        { method: 'POST', url: '/slots/0?action=restore', body: { filename: 'agent-prompt.bin' } }
+      ]);
+      await assert.rejects(() => ctl.saveSlot('srv-slots', 0, 'fail.bin'), e => e.code === 'slot-http-error' && /disk full/.test(e.message));
+      await assert.rejects(() => ctl.saveSlot('srv-slots', 0, '../escape.bin'), e => e.code === 'invalid-filename');
+      await assert.rejects(() => ctl.saveSlot('srv-slots', 0, '.hidden'), e => e.code === 'invalid-filename');
+      await assert.rejects(() => ctl.saveSlot('srv-slots', -1, 'ok.bin'), e => e.code === 'invalid-slot');
+      await assert.rejects(() => ctl.listSlots('missing'), e => e.code === 'not-found');
+      ctl.processes.get('srv-slots').mode = 'attached';
+      await assert.rejects(() => ctl.listSlots('srv-slots'), e => e.code === 'not-owned');
+      ctl.processes.get('srv-slots').mode = 'managed';
+      ctl.processes.get('srv-slots').status = 'starting';
+      await assert.rejects(() => ctl.listSlots('srv-slots'), e => e.code === 'not-running');
+    } finally {
+      await new Promise(r => server.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('start creates the managed ${dataDir}/slot-cache when slot saving is enabled', async () => {
+    const { dir, ctl } = makeController('slotdir');
+    const port = await freePort();
+    let started = null;
+    try {
+      started = await ctl.start({
+        engineId: 'llamacpp-cpu', modelPath: '/m/slots.gguf', port, bind: '127.0.0.1',
+        params: { slotSaveEnabled: true }
+      });
+      const slotDir = path.join(dir, 'slot-cache');
+      assert.equal(started.params.slotSavePath, slotDir);
+      assert.ok(fs.statSync(slotDir).isDirectory(), 'default slot-cache directory was created');
+    } finally {
+      if (started) await ctl.stop(started.id).catch(() => {});
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('KV slot IPC validation', () => {
+  test('validates server ids, slot ids and cache filenames', () => {
+    assert.equal(validateIpcArgs('server:listSlots', ['srv-1']).ok, true);
+    assert.equal(validateIpcArgs('server:listSlots', []).ok, false);
+    assert.equal(validateIpcArgs('server:saveSlot', ['srv-1', 0, 'cache.bin']).ok, true);
+    assert.equal(validateIpcArgs('server:saveSlot', ['srv-1', '0', 'cache.bin']).ok, true);
+    assert.equal(validateIpcArgs('server:restoreSlot', ['srv-1', 1, 'cache.bin']).ok, true);
+    assert.equal(validateIpcArgs('server:saveSlot', ['srv-1', 0, '../cache.bin']).ok, false);
+    assert.equal(validateIpcArgs('server:saveSlot', ['srv-1', 0, '..\\cache.bin']).ok, false);
+    assert.equal(validateIpcArgs('server:saveSlot', ['srv-1', 0, '..']).ok, false);
+    assert.equal(validateIpcArgs('server:saveSlot', ['srv-1', -1, 'cache.bin']).ok, false);
+    assert.equal(validateIpcArgs('server:restoreSlot', ['srv-1', 1, '']).ok, false);
   });
 });
 

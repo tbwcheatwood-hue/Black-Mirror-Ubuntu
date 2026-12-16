@@ -35,14 +35,15 @@ async function dispatch(c, method, args = []) {
       if (!model || model.invalid) throw new Error('Model not indexed or invalid');
       const opts = args[3] || {};
       const kvCacheType = opts.kvCacheType || (c.config && c.config.get('params.kvCacheType', 'f16')) || 'f16';
-      const est = c.library.estimate(args[0], { contextLength: args[1], kvCacheType });
+      const kvUnified = !!opts.kvUnified;
+      const est = c.library.estimate(args[0], { contextLength: args[1], kvCacheType, parallelSlots: args[2], kvUnified });
       const { assess } = require('../models/estimate');
       const sample = c.lastMonitorSample;
       const verdict = assess(model, est, {
         freeBytes: os.freemem(),
         totalBytes: os.totalmem(),
         commitFreeBytes: sample ? sample.memory.committedFreeBytes : null
-      }, args[1], args[2], { kvCacheType });
+      }, args[1], args[2], { kvCacheType, kvUnified });
       return { estimate: est, verdict };
     }
     case 'library:hfSearch': return c.library.searchHuggingFace(args[0] || {});
@@ -116,6 +117,9 @@ async function dispatch(c, method, args = []) {
       const bind = override.bind || (st.settings && st.settings.bind) || d.defaultBind || '127.0.0.1';
       return a.listModels(`http://${bind === '0.0.0.0' ? '127.0.0.1' : bind}:${port}`, fetch);
     }
+    case 'server:listSlots': return c.controller.listSlots(args[0]);
+    case 'server:saveSlot': return c.controller.saveSlot(args[0], args[1], args[2]);
+    case 'server:restoreSlot': return c.controller.restoreSlot(args[0], args[1], args[2]);
 
     case 'gateway:status': return c.gateway.status();
     case 'gateway:start': return c.gateway.start();

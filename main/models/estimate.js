@@ -58,8 +58,8 @@ function kvBytesPerTokenPerLayer(model, kvCacheType) {
 
 /**
  * @param {object} model summary from gguf.summarize()
- * @param {object} opts { contextLength, kvCacheType }
- * @returns {{weightsBytes, kvBytes, overheadBytes, totalBytes, totalBytesMax, paramCountEstimate}}
+ * @param {object} opts { contextLength, kvCacheType, parallelSlots, kvUnified }
+ * @returns {{weightsBytes, kvBytes, kvAllocationBytes, overheadBytes, totalBytes, totalBytesMax, paramCountEstimate}}
  */
 function estimateMemory(model, opts = {}) {
   const rawCtx = Number(opts.contextLength ?? model.ctxTrain ?? 4096);
@@ -72,6 +72,13 @@ function estimateMemory(model, opts = {}) {
   const kvPerTokenPerLayer = kvBytesPerTokenPerLayer(model, kvCacheType);
   const kvTotalPerToken = layers * kvPerTokenPerLayer;
   const kv = kvTotalPerToken * ctx;
+  // Parallel slots allocate a separate KV cache per slot unless --kv-unified
+  // shares one pool. kvBytes remains the single-context baseline; the
+  // allocation fields and totals include the slot multiplier.
+  const slots = Math.max(1, Math.trunc(Number(opts.parallelSlots) || 1));
+  const kvUnified = !!opts.kvUnified;
+  const kvScale = kvUnified ? 1 : slots;
+  const kvAllocationBytes = kv * kvScale;
   // Baseline f16 cache lets the UI show the real saving from q8_0/q4_0.
   const kvF16PerToken = layers * kvBytesPerTokenPerLayer(model, 'f16');
   const kvBytesF16 = kvF16PerToken * ctx;
@@ -89,7 +96,14 @@ function estimateMemory(model, opts = {}) {
   return {
     weightsBytes: weights + mmproj,
     kvBytes: kv,
+    kvAllocationBytes,
+    kvBytesTotal: kvAllocationBytes,
+    kvAllocationMode: kvUnified ? 'unified' : 'per-slot',
+    parallelSlots: slots,
+    kvUnified,
+    kvScale,
     kvBytesF16,
+    kvBytesF16Allocation: kvBytesF16 * kvScale,
     kvSavingsBytes,
     kvSavingsPct,
     kvCacheType,
@@ -97,8 +111,8 @@ function estimateMemory(model, opts = {}) {
     computeBufBytes: overhead,
     overheadBytes: overhead, // legacy field name
     mmprojBytes: mmproj,
-    totalBytes: weights + mmproj + kv + overhead,
-    totalBytesMax: weights + mmproj + kv * (isMoE ? 1.05 : 1.0) + overhead * 1.1,
+    totalBytes: weights + mmproj + kvAllocationBytes + overhead,
+    totalBytesMax: weights + mmproj + kvAllocationBytes * (isMoE ? 1.05 : 1.0) + overhead * 1.1,
     uncertainty: 'weights from file size (±2%), KV from architecture math (±5%), compute buffer from a 0.5–2 GB documented allowance (±30%) — ESTIMATES, not measurements',
     paramCountEstimate,
     kvPerTokenBytes: kvPerTokenPerLayer,
@@ -119,12 +133,12 @@ function maxContextForMemory(model, availableBytes, opts = {}) {
   if (!Number.isFinite(budget) || budget <= 0) return null;
   const ctxTrain = Math.max(1, Number(opts.ctxTrain || model.ctxTrain || 131072));
   const kvCacheType = KV_BYTES[opts.kvCacheType] ? opts.kvCacheType : 'f16';
-  const slots = Math.max(1, Number(opts.parallelSlots) || 1);
+  const slots = Math.max(1, Math.trunc(Number(opts.parallelSlots) || 1));
+  const kvUnified = !!opts.kvUnified;
   const mmprojBytes = opts.mmprojBytes || 0;
   const fits = ctx => {
-    const est = estimateMemory({ ...model, ctxTrain }, { contextLength: ctx, kvCacheType, mmprojBytes });
-    const needed = est.weightsBytes + est.kvBytes * slots + est.computeBufBytes;
-    return needed <= budget;
+    const est = estimateMemory({ ...model, ctxTrain }, { contextLength: ctx, kvCacheType, mmprojBytes, parallelSlots: slots, kvUnified });
+    return est.totalBytes <= budget;
   };
   if (fits(ctxTrain)) return ctxTrain;
   if (!fits(1)) return 0;
@@ -149,9 +163,14 @@ function assess(model, memory, avail, contextLength, parallelSlots = 1, opts = {
   const notes = [];
   let level = 'ok';
   // Parallel slots scale the KV cache allocation, not the model weights or
-  // graph overhead. Use the same estimate model as maxContextForMemory().
-  const slots = Math.max(1, Number(parallelSlots) || 1);
-  const need = memory.weightsBytes + memory.kvBytes * slots + memory.computeBufBytes;
+  // graph overhead. --kv-unified shares one KV pool across slots instead of
+  // multiplying it by the slot count. Use the same estimate model as
+  // maxContextForMemory().
+  const slots = Math.max(1, Math.trunc(Number(parallelSlots) || 1));
+  const kvUnified = !!(opts && opts.kvUnified);
+  const kvScale = kvUnified ? 1 : slots;
+  const kvAllocationBytes = memory.kvBytes * kvScale;
+  const need = memory.weightsBytes + kvAllocationBytes + memory.computeBufBytes;
   const free = avail.freeBytes ?? avail.totalBytes ?? 0;
   const ratio = avail.totalBytes ? need / avail.totalBytes : null;
   const kvCacheType = (opts && opts.kvCacheType) || memory.kvCacheType || 'f16';
@@ -159,6 +178,7 @@ function assess(model, memory, avail, contextLength, parallelSlots = 1, opts = {
   const maxContextTokens = maxContextForMemory(model, free, {
     kvCacheType,
     parallelSlots,
+    kvUnified,
     mmprojBytes: memory.mmprojBytes || 0
   });
   const ctxTrain = model.ctxTrain || null;
@@ -208,6 +228,10 @@ function assess(model, memory, avail, contextLength, parallelSlots = 1, opts = {
     requestedContextTokens: requestedCtx,
     requestedContextExceedsCeiling: maxContextTokens != null && requestedCtx > maxContextTokens,
     kvCacheType,
+    kvAllocationBytes,
+    kvAllocationMode: kvUnified ? 'unified' : 'per-slot',
+    kvUnified,
+    parallelSlots: slots,
     kvSavingsBytes: memory.kvSavingsBytes || 0,
     kvSavingsPct: memory.kvSavingsPct || 0,
     estimateBasis: 'file size (quantized weights) + KV cache model + graph overhead allowance — an estimate, not a measurement'

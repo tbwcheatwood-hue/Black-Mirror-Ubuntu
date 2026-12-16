@@ -135,7 +135,10 @@ class HttpBridge {
     engineModels: (engineId, override) => this._rpc('servers:engineModels', [engineId, override]),
     addRemote: (opts) => this._rpc('servers:addRemote', [opts]),
     removeRemote: (id) => this._rpc('servers:removeRemote', [id]),
-    testRemote: (idOrUrl) => this._rpc('servers:testRemote', [idOrUrl])
+    testRemote: (idOrUrl) => this._rpc('servers:testRemote', [idOrUrl]),
+    listSlots: (id) => this._rpc('server:listSlots', [id]),
+    saveSlot: (id, slotId, filename) => this._rpc('server:saveSlot', [id, slotId, filename]),
+    restoreSlot: (id, slotId, filename) => this._rpc('server:restoreSlot', [id, slotId, filename])
   };
   gateway = {
     status: () => this._rpc('gateway:status'),
