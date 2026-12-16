@@ -40,7 +40,16 @@ contextBridge.exposeInMainWorld('blackMirror', {
     getProfile: (p) => invoke('library:getProfile', p),
     saveProfile: (p, prof) => invoke('library:saveProfile', p, prof),
     deleteProfile: (p) => invoke('library:deleteProfile', p),
-    assess: (p, contextLength, slots) => invoke('library:assess', p, contextLength, slots)
+    assess: (p, contextLength, slots) => invoke('library:assess', p, contextLength, slots),
+    linkMmproj: (modelPath, mmprojPath) => invoke('library:linkMmproj', modelPath, mmprojPath),
+    hfSearch: (opts) => invoke('library:hfSearch', opts),
+    hfRepoFiles: (repoId, opts) => invoke('library:hfRepoFiles', repoId, opts),
+    hfEstimate: (file, opts) => invoke('library:hfEstimate', file, opts),
+    hfDownloadStart: (opts) => invoke('library:hfDownloadStart', opts),
+    hfDownloadPause: (id) => invoke('library:hfDownloadPause', id),
+    hfDownloadCancel: (id) => invoke('library:hfDownloadCancel', id),
+    hfDownloadResume: (id) => invoke('library:hfDownloadResume', id),
+    hfDownloads: () => invoke('library:hfDownloads')
   },
 
   // engines
@@ -120,7 +129,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
 
   // push events from main
   on: (channel, handler) => {
-    const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'bench-progress', 'recovery-report', 'lab-progress'];
+    const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'library-download-progress', 'bench-progress', 'recovery-report', 'lab-progress'];
     if (!allowed.includes(channel)) throw new Error(`channel not allowed: ${channel}`);
     const wrapped = (_e, payload) => handler(payload);
     ipcRenderer.on(channel, wrapped);

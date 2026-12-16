@@ -39,6 +39,7 @@ class ServerController {
   constructor(registry, logger, opts = {}) {
     this.registry = registry;
     this.logger = logger;
+    this.library = opts.library || null;
     this.dataDir = opts.dataDir;
     this.logDir = path.join(opts.dataDir || '.', 'server-logs');
     fs.mkdirSync(this.logDir, { recursive: true });
@@ -274,7 +275,19 @@ class ServerController {
     let exe;
     try { exe = adapter.executablePath(); }
     catch (e) { throw e; }
-    const args = adapter.buildServerArgs(model, opts.params, { port: opts.port, bind: opts.bind || '127.0.0.1' });
+    const params = { ...(opts.params || {}) };
+    // Auto-pair multimodal models with their linked mmproj projector. An
+    // explicit params.mmprojPath always wins; library.linkedMmprojFor respects
+    // manual overrides and only falls back to a confident automatic match.
+    if (d.family === 'llama.cpp' && !params.mmprojPath && opts.modelPath && this.library && opts.autoMmproj !== false) {
+      try {
+        const profile = typeof this.library.getProfile === 'function' ? this.library.getProfile(model) : null;
+        let linked = profile && profile.mmprojPath ? profile.mmprojPath : null;
+        if (!linked && typeof this.library.linkedMmprojFor === 'function') linked = this.library.linkedMmprojFor(model);
+        if (linked) params.mmprojPath = linked;
+      } catch (_) { /* auto-pairing is best-effort and must never block launch */ }
+    }
+    const args = adapter.buildServerArgs(model, params, { port: opts.port, bind: opts.bind || '127.0.0.1' });
 
     const id = 'srv-' + (this._nextId++);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -285,7 +298,7 @@ class ServerController {
       family: d.family,
       displayName: opts.modelDisplayName || opts.modelName || path.basename(String(model)),
       port: opts.port, bind: opts.bind || '127.0.0.1',
-      params: opts.params || {}, startedAt: null, pid: null,
+      params, startedAt: null, pid: null,
       proc: null, logs: [], status: 'starting', logFile,
       readyUrl: null, adapter: d.api
     };

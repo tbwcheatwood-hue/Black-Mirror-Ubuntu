@@ -52,13 +52,16 @@ function initCore() {
   bus = new Emitter();
   config = new Config(dd);
   conversations = new Conversations(dd, logger);
-  library = new ModelLibrary(dd, logger);
+  library = new ModelLibrary(dd, logger, {
+    onDownload: p => send('library-download-progress', p)
+  });
   registry = new EngineRegistry(dd, logger);
   installer = new EngineInstaller(registry, logger, {
     onProgress: p => send('engine-install-progress', p)
   });
   controller = new ServerController(registry, logger, {
     dataDir: dd,
+    library,
     onEvent: e => {
       send('server-event', e);
       // Live log stream uses its own channel (Servers view subscribes to it).
@@ -198,6 +201,15 @@ function registerIpc() {
     }, contextLength, slots);
     return { estimate: est, verdict };
   });
+  handle('library:hfSearch', opts => library.searchHuggingFace(opts || {}));
+  handle('library:hfRepoFiles', (repoId, opts) => library.listHuggingFaceFiles(repoId, opts || {}));
+  handle('library:hfEstimate', (file, opts) => library.estimateHFFile(file, opts || {}));
+  handle('library:hfDownloadStart', opts => library.startHuggingFaceDownload(opts || {}));
+  handle('library:hfDownloadPause', id => library.pauseDownload(id));
+  handle('library:hfDownloadCancel', id => library.cancelDownload(id));
+  handle('library:hfDownloadResume', id => library.resumeDownload(id));
+  handle('library:hfDownloads', () => library.listDownloads());
+  handle('library:linkMmproj', (modelPath, mmprojPath) => library.linkMmproj(modelPath, mmprojPath));
 
   // ---- engines ----
   handle('engines:status', () => registry.status());
