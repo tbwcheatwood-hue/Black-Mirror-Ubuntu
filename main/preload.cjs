@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
   setParams: (patch) => invoke('config:setParams', patch),
   pickDirectory: () => invoke('dialog:directory'),
   pickFile: () => invoke('dialog:file'),
+  pickExecutable: () => invoke('dialog:executable'),
   openDataDir: () => invoke('shell:dataDir'),
 
   // model library
@@ -60,6 +61,9 @@ contextBridge.exposeInMainWorld('blackMirror', {
     install: (id) => invoke('engines:install', id),
     uninstall: (id, tag) => invoke('engines:uninstall', id, tag),
     setActive: (id, tag) => invoke('engines:setActive', id, tag),
+    rollback: (id, tag) => invoke('engines:rollback', id, tag),
+    registerCustomBinary: (id, opts) => invoke('engines:registerCustomBinary', id, opts),
+    clearCustomBinary: (id) => invoke('engines:clearCustomBinary', id),
     setCustomPath: (id, p) => invoke('engines:setCustomPath', id, p),
     updateSettings: (id, s) => invoke('engines:updateSettings', id, s),
     paramSchema: () => invoke('engines:paramSchema')
@@ -126,6 +130,12 @@ contextBridge.exposeInMainWorld('blackMirror', {
     checkUpdate: (id) => invoke('engines:checkUpdate', id)
   },
 
+  // headless daemon / systemd user service controls
+  daemon: {
+    status: () => invoke('daemon:status'),
+    service: (action, opts) => invoke('daemon:service', action, opts)
+  },
+
   // conversations
   chat: {
     list: () => invoke('chat:list'),
@@ -172,7 +182,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
 
   platform: process.platform,
   versions: {
-    app: '1.2.1',
+    app: '1.2.2',
     electron: process.versions.electron || null,
     node: process.versions.node || null
   }

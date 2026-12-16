@@ -19,6 +19,7 @@ class MockBridge {
       defaultEngineId: 'llamacpp-vulkan',
       network: { bind: '127.0.0.1', defaultPort: 8081 },
       gateway: { enabled: true, bind: '127.0.0.1', port: 11435, apiKey: null, autoLoad: true, requestTimeoutMs: 180000, idleTtlSeconds: 600, swapOnLoad: true },
+      daemon: { host: '127.0.0.1', port: 8788 },
       params: { contextLength: 8192, threads: 6, gpuLayers: 8, batchSize: 512, parallelSlots: 1, temperature: 0.8, topP: 0.95, topK: 40, repeatPenalty: 1.1, maxTokens: 2048, kvCacheType: 'f16', useMmap: true, flashAttention: false, thinkingMode: 'on' },
       chat: { stream: true, showThinking: true },
       monitor: { intervalMs: 2000 },
@@ -127,6 +128,9 @@ class MockBridge {
     install: () => Promise.resolve({}),
     uninstall: () => Promise.resolve(true),
     setActive: () => Promise.resolve(true),
+    rollback: () => Promise.resolve({ ok: true, to: 'b12359' }),
+    registerCustomBinary: (id, opts) => Promise.resolve({ id, customPath: opts && opts.path, customBinary: { path: opts && opts.path, label: (opts && opts.label) || 'custom binary', defaultFlags: (opts && opts.defaultFlags) || '' } }),
+    clearCustomBinary: () => Promise.resolve(true),
     setCustomPath: () => Promise.resolve(true),
     updateSettings: () => Promise.resolve(true),
     paramSchema: () => Promise.resolve([
@@ -345,6 +349,14 @@ class MockBridge {
     exportReport: () => Promise.resolve('C:\\Users\\you\\AppData\\Roaming\\BlackMirror\\black-mirror-diagnostics-preview.json')
   };
   enginesExtra = { checkUpdate: () => Promise.resolve({ updateAvailable: false, latestTag: 'b12359', installedTag: 'b12359', via: 'stable-pointer' }) };
+  daemon = {
+    status: () => Promise.resolve({
+      ok: true, supported: true, installed: false, active: false, enabled: false,
+      available: true, state: 'inactive', enabledState: 'disabled', unitFile: '~/.config/systemd/user/black-mirror.service',
+      mode: 'embedded', attached: false, daemon: null, error: null
+    }),
+    service: (action) => Promise.resolve({ ok: true, action, active: action === 'start', installed: true, supported: true })
+  };
 
   monitorSample() {
     return Promise.resolve({
@@ -488,11 +500,18 @@ class HttpBridge {
     install: (id) => this._rpc('engines:install', [id]),
     uninstall: (id, tag) => this._rpc('engines:uninstall', [id, tag]),
     setActive: (id, tag) => this._rpc('engines:setActive', [id, tag]),
+    rollback: (id, tag) => this._rpc('engines:rollback', [id, tag]),
+    registerCustomBinary: (id, opts) => this._rpc('engines:registerCustomBinary', [id, opts]),
+    clearCustomBinary: (id) => this._rpc('engines:clearCustomBinary', [id]),
     setCustomPath: (id, p) => this._rpc('engines:setCustomPath', [id, p]),
     updateSettings: (id, s) => this._rpc('engines:updateSettings', [id, s]),
     paramSchema: () => this._rpc('engines:paramSchema')
   };
   enginesExtra = { checkUpdate: (id) => this._rpc('engines:checkUpdate', [id]) };
+  daemon = {
+    status: () => this._rpc('daemon:status'),
+    service: (action, opts) => this._rpc('daemon:service', [action, opts])
+  };
   servers = {
     list: () => this._rpc('servers:list'),
     external: () => this._rpc('servers:external'),

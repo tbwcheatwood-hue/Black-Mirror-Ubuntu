@@ -29,6 +29,7 @@ else
   printf '%s\n' '#!/bin/sh' "cd '$ROOT_Q'" 'exec npm start "$@"' > "$APP_DEST/black-mirror-src.sh"
   chmod 755 "$APP_DEST/black-mirror-src.sh"
   LAUNCH="$APP_DEST/black-mirror-src.sh"
+  SOURCE_TREE=1
 fi
 
 if [ -z "${LAUNCH:-}" ] || [ ! -e "$LAUNCH" ]; then
@@ -37,6 +38,13 @@ if [ -z "${LAUNCH:-}" ] || [ ! -e "$LAUNCH" ]; then
 fi
 
 ln -sfn "$LAUNCH" "$BIN_DIR/black-mirror"
+if [ "${SOURCE_TREE:-0}" = 1 ] && [ -f "$ROOT/main/daemon.js" ] && command -v node >/dev/null 2>&1; then
+  NODE_Q=$(printf '%s' "$(command -v node)" | sed "s/'/'\\\\''/g")
+  printf '%s\n' '#!/bin/sh' "cd '$ROOT_Q'" "exec '$NODE_Q' main/daemon.js \"\$@\"" > "$BIN_DIR/black-mirror-daemon"
+  chmod 755 "$BIN_DIR/black-mirror-daemon"
+  echo "Installed headless daemon CLI: $BIN_DIR/black-mirror-daemon"
+  echo "  Background service: black-mirror-daemon --service install|enable|start|stop"
+fi
 cp -f "$ROOT/assets/icon.png" "$ICON_DIR/black-mirror.png"
 cat > "$DESK_DIR/black-mirror.desktop" <<EOF
 [Desktop Entry]

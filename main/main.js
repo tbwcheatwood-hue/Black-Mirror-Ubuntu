@@ -2,34 +2,19 @@
 /**
  * Black Mirror — Electron main process.
  *
- * Wires the core modules (all plain Node, unit-tested without Electron)
- * to the renderer over a typed IPC surface. Only this file and ipc.js know
- * about Electron.
+ * Uses the shared plain-Node backend or attaches to a running headless
+ * daemon. Only this file and preload.cjs know about Electron APIs.
  */
 const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
-const { defaultAppDataDir, isWindows } = require('./core/util');
+const { defaultAppDataDir } = require('./core/util');
 const { Logger } = require('./core/log');
-const { Emitter } = require('./core/events');
-const { Config } = require('./core/config');
-const { Conversations } = require('./core/conversations');
-const { ModelLibrary } = require('./models/library');
-const { EngineRegistry } = require('./engines/registry');
-const { EngineInstaller } = require('./engines/installer');
-const { ServerController } = require('./server/controller');
-const { OpenAIGateway } = require('./server/openai-gateway');
-const { Monitor } = require('./monitor/monitor');
-const { BenchRunner } = require('./benchmark/bench');
+const { createBackend } = require('./core/backend');
+const { dispatch } = require('./core/rpc-dispatch');
+const { DaemonClient } = require('./daemon-client');
 const { CompatibilityLab } = require('./compatlab/lab');
-const { assessCompatibility } = require('./compatlab/assessor');
-const { recommendAll, GOALS, saveOptimalProfile } = require('./profiles');
-const { Diagnostics } = require('./diagnostics');
-const { JsonStore } = require('./core/store');
-const { PARAM_SCHEMA } = require('./engines/adapters');
-const { estimateMemory, assess } = require('./models/estimate');
-const { McpManager } = require('./mcp');
 
 // Prevent a second app instance (duplicate managed inference processes).
 const gotLock = app.requestSingleInstanceLock();
@@ -38,97 +23,56 @@ if (!gotLock) {
 }
 
 let win = null;
-let logger, bus, config, conversations, library, registry, installer, controller, monitor, benchStore, bench, lab, diagnostics, gateway, mcp;
-let lastMonitorSample = null;
+let backend = null;
+let daemonClient = null;
+let daemonEventsStop = null;
+let logger = null;
+let rendererReady = false;
+const pendingEvents = [];
 
 function dataDir() {
   // %APPDATA%/BlackMirror on Windows; env override honored for dev.
   return process.env.BLACK_MIRROR_DATA_DIR || defaultAppDataDir();
 }
 
-function initCore() {
-  const dd = dataDir();
-  fs.mkdirSync(dd, { recursive: true });
-  logger = new Logger(path.join(dd, 'logs'), process.env.BLACK_MIRROR_LOG_LEVEL || 'info');
-  logger.info('app', `Black Mirror starting; data dir ${dd}`);
-  bus = new Emitter();
-  config = new Config(dd);
-  conversations = new Conversations(dd, logger);
-  mcp = new McpManager(config, logger, { onEvent: e => send('mcp-event', e) });
-  library = new ModelLibrary(dd, logger, {
-    onDownload: p => send('library-download-progress', p)
-  });
-  registry = new EngineRegistry(dd, logger);
-  installer = new EngineInstaller(registry, logger, {
-    onProgress: p => send('engine-install-progress', p)
-  });
-  controller = new ServerController(registry, logger, {
-    dataDir: dd,
-    oomGuardrails: config.get('guardrails', {}),
-    library,
-    onEvent: e => {
-      send('server-event', e);
-      // Live log stream uses its own channel (Servers view subscribes to it).
-      if (e.event === 'server-log') send('server-log', e);
-      if (e.event === 'server-ready') send('server-state', controller.list());
-      if (e.event === 'server-exit') setTimeout(() => send('server-state', controller.list()), 100);
-      if (e.event === 'server-oom') send('server-state', controller.list());
-      if (e.event === 'server-oom-retry') send('server-state', controller.list());
-    }
-  });
-  monitor = new Monitor(logger, {
-    intervalMs: config.get('monitor.intervalMs', 2000),
-    getManagedPids: () => controller.list().filter(p => p.pid).map(p => p.pid),
-    serverStartTimes: () => Object.fromEntries(controller.list().filter(p => p.startedAt).map(p => [p.id, p.startedAt])),
-    getGuardrails: () => config.get('guardrails', {}),
-    onSample: s => { lastMonitorSample = s; send('monitor-sample', s); }
-  });
-  benchStore = new JsonStore(path.join(dd, 'benchmarks.json'), { results: [] });
-  benchStore.load();
-  lab = new CompatibilityLab(controller, registry, logger, {
-    dataDir: dd,
-    appVersion: app.getVersion ? app.getVersion() : '1.2.2',
-    onEvent: e => send('lab-progress', e)
-  });
-  diagnostics = new Diagnostics({ appVersion: lab.appVersion, logger, registry, installer, library, controller, lab, monitor });
-  bench = new BenchRunner(controller, registry, logger, {
-    store: benchStore,
-    onProgress: p => send('bench-progress', p),
-    memorySampler: async () => {
-      const gpu = lastMonitorSample && lastMonitorSample.gpu;
-      const out = {
-        memoryBytes: null,
-        vramBytes: gpu && gpu.available ? gpu.memoryUsedBytes : null,
-        gpuTempC: gpu ? (gpu.temperatureC ?? gpu.tempC ?? gpu.gpuTempC ?? null) : null
-      };
-      const pid = lastBenchPid();
-      if (!pid) return out;
-      if (isWindows()) {
-        const w = monitor.win && await monitor.win.sample();
-        if (w) out.memoryBytes = w.pidWorkingSet(pid);
-        return out;
-      }
-      try {
-        const txt = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-        const m = txt.match(/VmRSS:\s+(\d+)\s+kB/);
-        if (m) out.memoryBytes = parseInt(m[1], 10) * 1024;
-      } catch (_) { /* keep GPU-only sample */ }
-      return out;
-    }
-  });
-  let lastBenchPidValue = null;
-  function lastBenchPid() { return lastBenchPidValue; }
-  bus.on('bench:pid', p => { lastBenchPidValue = p; });
-  gateway = new OpenAIGateway({
-    controller, registry, library, config, logger,
-    onEvent: e => send('gateway-event', e)
-  });
+function send(channel, payload) {
+  if (!win || win.isDestroyed()) return;
+  if (!rendererReady) {
+    pendingEvents.push({ channel, payload });
+    if (pendingEvents.length > 400) pendingEvents.shift();
+    return;
+  }
+  win.webContents.send(channel, payload);
 }
 
-function send(channel, payload) {
-  if (win && !win.isDestroyed()) {
-    win.webContents.send(channel, payload);
+function flushPendingEvents() {
+  rendererReady = true;
+  if (!win || win.isDestroyed()) return;
+  for (const ev of pendingEvents.splice(0, pendingEvents.length)) {
+    win.webContents.send(ev.channel, ev.payload);
   }
+}
+
+/** Forward events polled from a running daemon to the renderer. */
+function forwardDaemonEvent(ev) {
+  if (!ev) return;
+  if (ev.channel === 'server-log') send('server-log', ev.payload);
+  else send(ev.channel, ev.payload);
+}
+
+async function rpc(method, args = []) {
+  if (daemonClient) return daemonClient.call(method, args);
+  if (!backend) throw new Error('Black Mirror backend is not initialized');
+  return dispatch(backend, method, args);
+}
+
+/** Electron-specific CompatibilityLab factory (uses Electron's app version). */
+function labFactory({ controller, registry, logger: labLogger, dd, onEvent }) {
+  return new CompatibilityLab(controller, registry, labLogger, {
+    dataDir: dd,
+    appVersion: app.getVersion ? app.getVersion() : '1.2.2',
+    onEvent
+  });
 }
 
 function createWindow() {
@@ -150,6 +94,7 @@ function createWindow() {
     }
   });
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  win.webContents.once('did-finish-load', () => flushPendingEvents());
   win.once('ready-to-show', () => win.show());
   win.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url); // links open in the default browser
@@ -169,10 +114,12 @@ function registerIpc() {
     }
   });
 
+  const rpcHandle = (channel, method) => handle(channel, (...args) => rpc(method, args));
+
   // ---- config ----
-  handle('config:get', () => config.data);
-  handle('config:set', (path, value) => config.set(path, value));
-  handle('config:setParams', patch => config.setParams(patch));
+  handle('config:get', () => rpc('config:get', []));
+  handle('config:set', (p, value) => rpc('config:set', [p, value]));
+  handle('config:setParams', patch => rpc('config:setParams', [patch]));
   handle('dialog:directory', async () => {
     const r = await dialog.showOpenDialog(win, { title: 'Choose a model directory', properties: ['openDirectory'] });
     if (r.canceled || !r.filePaths || !r.filePaths[0]) return null;
@@ -187,6 +134,15 @@ function registerIpc() {
     if (r.canceled || !r.filePaths || !r.filePaths[0]) return null;
     return r.filePaths[0];
   });
+  handle('dialog:executable', async () => {
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Choose an engine executable',
+      properties: ['openFile'],
+      filters: [{ name: 'All files', extensions: ['*'] }]
+    });
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return null;
+    return r.filePaths[0];
+  });
   handle('shell:dataDir', async () => {
     const dd = dataDir();
     try { await shell.openPath(dd); } catch (_) { /* still return the path */ }
@@ -194,229 +150,124 @@ function registerIpc() {
   });
 
   // ---- library ----
-  handle('library:refresh', () => library.refresh());
-  handle('library:list', filter => library.list(filter || {}));
-  handle('library:get', p => library.get(p));
-  handle('library:addScanDir', dir => library.addScanDir(dir));
-  handle('library:removeScanDir', dir => library.removeScanDir(dir));
-  handle('library:listScanDirs', () => library.listScanDirs());
-  handle('library:importFile', p => library.importFile(p));
-  handle('library:toggleFavorite', p => library.toggleFavorite(p));
-  handle('library:setCategories', (p, cats) => library.setCategories(p, cats));
-  handle('library:categories', () => library.listCategories());
-  handle('library:mmprojFor', p => library.mmprojForModel(p));
-  handle('library:getProfile', p => library.getProfile(p));
-  handle('library:saveProfile', (p, prof) => library.saveProfile(p, prof));
-  handle('library:deleteProfile', p => library.deleteProfile(p));
-  handle('library:assess', (p, contextLength, slots, opts) => {
-    const model = library.get(p);
-    if (!model || model.invalid) throw new Error('Model not indexed or invalid');
-    const kvCacheType = (opts && opts.kvCacheType) || config.get('params.kvCacheType', 'f16');
-    const est = library.estimate(p, { contextLength, kvCacheType });
-    const os = require('os');
-    const verdict = assess(model, est, {
-      freeBytes: os.freemem(),
-      totalBytes: os.totalmem(),
-      commitFreeBytes: lastMonitorSample ? lastMonitorSample.memory.committedFreeBytes : null
-    }, contextLength, slots, { kvCacheType });
-    return { estimate: est, verdict };
-  });
-  handle('library:hfSearch', opts => library.searchHuggingFace(opts || {}));
-  handle('library:hfRepoFiles', (repoId, opts) => library.listHuggingFaceFiles(repoId, opts || {}));
-  handle('library:hfEstimate', (file, opts) => library.estimateHFFile(file, opts || {}));
-  handle('library:hfDownloadStart', opts => library.startHuggingFaceDownload(opts || {}));
-  handle('library:hfDownloadPause', id => library.pauseDownload(id));
-  handle('library:hfDownloadCancel', id => library.cancelDownload(id));
-  handle('library:hfDownloadResume', id => library.resumeDownload(id));
-  handle('library:hfDownloads', () => library.listDownloads());
-  handle('library:linkMmproj', (modelPath, mmprojPath) => library.linkMmproj(modelPath, mmprojPath));
+  rpcHandle('library:refresh', 'library:refresh');
+  handle('library:list', filter => rpc('library:list', [filter || {}]));
+  handle('library:get', p => rpc('library:get', [p]));
+  handle('library:addScanDir', dir => rpc('library:addScanDir', [dir]));
+  handle('library:removeScanDir', dir => rpc('library:removeScanDir', [dir]));
+  handle('library:listScanDirs', () => rpc('library:listScanDirs', []));
+  handle('library:importFile', p => rpc('library:importFile', [p]));
+  handle('library:toggleFavorite', p => rpc('library:toggleFavorite', [p]));
+  handle('library:setCategories', (p, cats) => rpc('library:setCategories', [p, cats]));
+  handle('library:categories', () => rpc('library:categories', []));
+  handle('library:mmprojFor', p => rpc('library:mmprojFor', [p]));
+  handle('library:getProfile', p => rpc('library:getProfile', [p]));
+  handle('library:saveProfile', (p, prof) => rpc('library:saveProfile', [p, prof]));
+  handle('library:deleteProfile', p => rpc('library:deleteProfile', [p]));
+  handle('library:assess', (p, contextLength, slots, opts) => rpc('library:assess', [p, contextLength, slots, opts || {}]));
+  handle('library:linkMmproj', (modelPath, mmprojPath) => rpc('library:linkMmproj', [modelPath, mmprojPath]));
+  handle('library:hfSearch', opts => rpc('library:hfSearch', [opts || {}]));
+  handle('library:hfRepoFiles', (repoId, opts) => rpc('library:hfRepoFiles', [repoId, opts || {}]));
+  handle('library:hfEstimate', (file, opts) => rpc('library:hfEstimate', [file, opts || {}]));
+  handle('library:hfDownloadStart', opts => rpc('library:hfDownloadStart', [opts || {}]));
+  handle('library:hfDownloadPause', id => rpc('library:hfDownloadPause', [id]));
+  handle('library:hfDownloadCancel', id => rpc('library:hfDownloadCancel', [id]));
+  handle('library:hfDownloadResume', id => rpc('library:hfDownloadResume', [id]));
+  handle('library:hfDownloads', () => rpc('library:hfDownloads', []));
 
   // ---- engines ----
-  handle('engines:status', () => registry.status());
-  handle('engines:hardware', () => registry.hardwareInfo());
-  handle('engines:capabilities', async engineId => {
-    const st = (await registry.status()).find(s => s.id === engineId);
-    return st ? (st.probedCapabilities || { probed: false, note: st.error || 'not probeable' }) : null;
-  });
-  handle('engines:install', engineId => installer.install(engineId));
-  handle('engines:uninstall', (engineId, tag) => installer.uninstall(engineId, tag));
-  handle('engines:setActive', (engineId, tag) => registry.setActiveVersion(engineId, tag));
-  handle('engines:setCustomPath', (engineId, p) => registry.setCustomPath(engineId, p));
-  handle('engines:updateSettings', (engineId, s) => registry.updateSettings(engineId, s));
-  handle('engines:paramSchema', () => PARAM_SCHEMA);
+  rpcHandle('engines:status', 'engines:status');
+  rpcHandle('engines:hardware', 'engines:hardware');
+  handle('engines:capabilities', engineId => rpc('engines:capabilities', [engineId]));
+  handle('engines:install', (engineId, opts) => rpc('engines:install', [engineId, opts || {}]));
+  handle('engines:uninstall', (engineId, tag) => rpc('engines:uninstall', [engineId, tag]));
+  handle('engines:setActive', (engineId, tag) => rpc('engines:setActive', [engineId, tag]));
+  handle('engines:rollback', (engineId, tag) => rpc('engines:rollback', [engineId, tag]));
+  handle('engines:registerCustomBinary', (engineId, opts) => rpc('engines:registerCustomBinary', [engineId, opts || {}]));
+  handle('engines:clearCustomBinary', engineId => rpc('engines:clearCustomBinary', [engineId]));
+  handle('engines:setCustomPath', (engineId, p) => rpc('engines:setCustomPath', [engineId, p]));
+  handle('engines:updateSettings', (engineId, s) => rpc('engines:updateSettings', [engineId, s]));
+  rpcHandle('engines:paramSchema', 'engines:paramSchema');
+  handle('engines:checkUpdate', engineId => rpc('engines:checkUpdate', [engineId]));
 
   // ---- servers ----
-  handle('servers:list', () => controller.list());
-  handle('servers:external', () => controller.listExternal());
-  handle('servers:start', async opts => {
-    bus.emit('bench:pid', null);
-    const startOpts = { autoRetryOnOOM: config.get('guardrails.autoRetryOOM', true), ...(opts || {}) };
-    const p = await controller.start(startOpts);
-    bus.emit('bench:pid', p.pid);
-    return p;
-  });
-  handle('servers:stop', id => controller.stop(id));
-  handle('servers:restart', id => controller.restart(id));
-  handle('servers:retryLowerNgl', (id, opts) => controller.retryWithLowerNgl(id, opts || {}));
-  handle('servers:logs', id => {
-    const p = controller._resolve(id);
-    return p ? p.logs.slice(-400) : [];
-  });
-  // Remote / external endpoints: connect-only, never owned or stopped.
-  handle('servers:addRemote', opts => controller.addRemote(opts));
-  handle('servers:removeRemote', id => controller.removeRemote(id));
-  handle('servers:testRemote', idOrUrl => controller.testRemote(idOrUrl));
-  // Engine-registry model listing (Ollama / Lemonade manage their own models).
-  handle('servers:engineModels', async (engineId, override) => {
-    const d = registry.descriptor(engineId);
-    const st = (await registry.status()).find(s => s.id === engineId);
-    if (!st || st.status !== 'available') throw new Error(`Engine ${engineId} is not available: ${st ? st.error : 'unknown'}`);
-    const a = registry.adapter(engineId);
-    if (!a.listModels) throw new Error(`Engine ${engineId} does not expose a model registry`);
-    const port = (override && override.port) || (st.settings && st.settings.port) || d.defaultPort;
-    const bind = (st.settings && st.settings.bind) || d.defaultBind || '127.0.0.1';
-    return a.listModels(`http://${bind === '0.0.0.0' ? '127.0.0.1' : bind}:${port}`, fetch);
-  });
+  rpcHandle('servers:list', 'servers:list');
+  rpcHandle('servers:external', 'servers:external');
+  handle('servers:start', opts => rpc('servers:start', [opts]));
+  handle('servers:stop', id => rpc('servers:stop', [id]));
+  handle('servers:restart', id => rpc('servers:restart', [id]));
+  handle('servers:retryLowerNgl', (id, opts) => rpc('servers:retryLowerNgl', [id, opts || {}]));
+  handle('servers:logs', id => rpc('servers:logs', [id]));
+  handle('servers:addRemote', opts => rpc('servers:addRemote', [opts]));
+  handle('servers:removeRemote', id => rpc('servers:removeRemote', [id]));
+  handle('servers:testRemote', idOrUrl => rpc('servers:testRemote', [idOrUrl]));
+  handle('servers:engineModels', (engineId, override) => rpc('servers:engineModels', [engineId, override]));
 
   // ---- conversations ----
-  handle('chat:list', () => conversations.list());
-  handle('chat:get', id => conversations.get(id));
-  handle('chat:create', opts => conversations.create(opts || {}));
-  handle('chat:append', (id, msg, opts) => conversations.appendMessage(id, msg, opts || {}));
-  handle('chat:updateMessage', (id, msgId, patch) => conversations.updateMessage(id, msgId, patch));
-  handle('chat:editMessage', (id, msgId, patch, opts) => conversations.editMessage(id, msgId, patch, opts || {}));
-  handle('chat:selectVariant', (id, msgId, action) => conversations.selectVariant(id, msgId, action));
-  handle('chat:truncateFrom', (id, msgId, opts) => conversations.truncateFrom(id, msgId, opts));
-  handle('chat:setMeta', (id, patch) => conversations.setMeta(id, patch));
-  handle('chat:remove', id => conversations.remove(id));
-  handle('chat:search', q => conversations.search(q));
+  rpcHandle('chat:list', 'chat:list');
+  handle('chat:get', id => rpc('chat:get', [id]));
+  handle('chat:create', opts => rpc('chat:create', [opts || {}]));
+  handle('chat:append', (id, msg, opts) => rpc('chat:append', [id, msg, opts || {}]));
+  handle('chat:updateMessage', (id, msgId, patch) => rpc('chat:updateMessage', [id, msgId, patch]));
+  handle('chat:editMessage', (id, msgId, patch, opts) => rpc('chat:editMessage', [id, msgId, patch, opts || {}]));
+  handle('chat:selectVariant', (id, msgId, action) => rpc('chat:selectVariant', [id, msgId, action]));
+  handle('chat:truncateFrom', (id, msgId, opts) => rpc('chat:truncateFrom', [id, msgId, opts]));
+  handle('chat:setMeta', (id, patch) => rpc('chat:setMeta', [id, patch]));
+  handle('chat:remove', id => rpc('chat:remove', [id]));
+  handle('chat:search', q => rpc('chat:search', [q]));
 
   // ---- MCP tools ----
-  handle('mcp:list', () => mcp.list());
-  handle('mcp:refresh', () => mcp.refresh());
-  handle('mcp:tools', () => mcp.openAITools());
-  handle('mcp:callTool', (name, args) => mcp.callTool(name, args));
-  handle('mcp:setServers', servers => mcp.setServers(servers));
-  handle('mcp:setApproval', (name, allowed) => mcp.setApproval(name, allowed));
+  rpcHandle('mcp:list', 'mcp:list');
+  rpcHandle('mcp:refresh', 'mcp:refresh');
+  rpcHandle('mcp:tools', 'mcp:tools');
+  handle('mcp:callTool', (name, args) => rpc('mcp:callTool', [name, args]));
+  handle('mcp:setServers', servers => rpc('mcp:setServers', [servers]));
+  handle('mcp:setApproval', (name, allowed) => rpc('mcp:setApproval', [name, allowed]));
 
   // ---- benchmark ----
-  const benchPrompt = (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5);
-  handle('bench:results', () => bench.results());
-  handle('bench:run', async cfg => {
-    bus.emit('bench:pid', null);
-    const result = await bench.run(cfg, benchPrompt);
-    return result;
+  rpcHandle('bench:results', 'bench:results');
+  handle('bench:run', cfg => rpc('bench:run', [cfg]));
+  handle('bench:runSweep', cfg => rpc('bench:runSweep', [cfg]));
+  handle('bench:csv', ids => rpc('bench:csv', [ids]));
+  handle('bench:remove', id => rpc('bench:remove', [id]));
+  ipcMain.on('bench:track-pid', (_e, pid) => {
+    if (daemonClient) daemonClient.call('bench:trackPid', [pid]).catch(() => {});
+    else if (backend && backend.bus) backend.bus.emit('bench:pid', pid);
   });
-  handle('bench:runSweep', async cfg => {
-    bus.emit('bench:pid', null);
-    const result = await bench.runSweep(cfg, benchPrompt);
-    return result;
-  });
-  handle('bench:csv', ids => bench.csv(ids));
-  handle('bench:remove', id => bench.remove(id));
-  ipcMain.on('bench:track-pid', (_e, pid) => bus.emit('bench:pid', pid));
 
   // ---- compatibility lab ----
-  handle('lab:assess', async ({ modelPath, engineId, accel, profileKey, params }) => {
-    const model = library.get(modelPath);
-    const st = (await registry.status()).find(x => x.id === engineId) || null;
-    const hardware = registry.hardwareInfo();
-    const memory = {
-      totalBytes: require('os').totalmem(),
-      freeBytes: require('os').freemem(),
-      commitFreeBytes: lastMonitorSample ? lastMonitorSample.memory.committedFreeBytes : null
-    };
-    const cfg = { modelPath, engineId, accel: accel || (st && st.acceleration), profileKey, params, modelMtimeMs: model ? model.mtimeMs : null, engineTag: st ? st.activeTag : null };
-    const saved = lab ? lab.latestResultFor(cfg) : null;
-    const verdict = assessCompatibility({ model, engine: st, hardware, memory, savedResult: saved, requested: { accel: cfg.accel, params } });
-    return { ...verdict, savedResult: saved, key: cfg, goals: GOALS };
-  });
-  handle('lab:runTest', cfg => lab.runTest(cfg));
-  handle('lab:results', () => lab.results());
-  handle('lab:invalidate', modelPath => lab.invalidate(modelPath));
+  handle('lab:assess', opts => rpc('lab:assess', [opts]));
+  handle('lab:runTest', cfg => rpc('lab:runTest', [cfg]));
+  rpcHandle('lab:results', 'lab:results');
+  handle('lab:invalidate', modelPath => rpc('lab:invalidate', [modelPath]));
 
   // ---- recommended profiles ----
-  handle('profiles:list', async ({ modelPath, engineId }) => {
-    const model = library.get(modelPath);
-    const st = (await registry.status()).find(x => x.id === engineId);
-    const hardware = registry.hardwareInfo();
-    return recommendAll({ model, hardware, capabilities: st ? { helpFlags: st.probedHelpFlags || null } : null, engine: st, logicalCores: require('os').cpus().length });
-  });
-  handle('profiles:goals', () => GOALS);
-  handle('profiles:saveOptimalProfile', async opts => {
-    const o = opts || {};
-    if (!o.modelPath) throw new Error('modelPath is required');
-    const model = library.get(o.modelPath);
-    if (!model) throw new Error('Model not found in library');
-    if (o.runId) {
-      const run = bench.results().find(r => r.id === o.runId);
-      if (!run) throw new Error('Benchmark run not found');
-      return saveOptimalProfile(library, o.modelPath, { model, run });
-    }
-    const st = o.engineId ? ((await registry.status()).find(x => x.id === o.engineId) || null) : null;
-    let assessment = o.assessment || null;
-    let latest = null;
-    if (!assessment && lab && typeof lab.latestResultForModel === 'function') {
-      latest = lab.latestResultForModel(o.modelPath);
-      if (latest) {
-        const stale = latest.modelMtimeMs != null && model && Number(latest.modelMtimeMs) !== Number(model.mtimeMs);
-        assessment = {
-          status: latest.outcome === 'pass'
-            ? (stale ? 'likely-compatible' : 'verified-compatible')
-            : 'previously-failed',
-          key: { engineId: latest.engineId, engineTag: latest.engineTag, accel: latest.accel, profileKey: latest.profileKey },
-          savedResult: latest,
-          reasons: []
-        };
-      }
-    }
-    const requested = {
-      engineId: o.engineId || (st && st.id) || (assessment && assessment.key && assessment.key.engineId) || null,
-      engineTag: o.engineTag || (st && st.activeTag) || (assessment && assessment.key && assessment.key.engineTag) || null,
-      accel: o.accel || (st && st.acceleration) || (assessment && assessment.key && assessment.key.accel) || null,
-      params: o.params || (latest && latest.profileParams) || {}
-    };
-    return saveOptimalProfile(library, o.modelPath, {
-      model,
-      assessment,
-      requested,
-      engine: st || { id: requested.engineId, activeTag: requested.engineTag, acceleration: requested.accel }
-    });
-  });
+  handle('profiles:list', opts => rpc('profiles:list', [opts]));
+  rpcHandle('profiles:goals', 'profiles:goals');
+  handle('profiles:saveOptimalProfile', opts => rpc('profiles:saveOptimalProfile', [opts || {}]));
 
   // ---- diagnostics ----
-  handle('diag:snapshot', () => diagnostics.collect());
-  handle('diag:export', () => diagnostics.exportReport(config.get('dataDir') || app.getPath('userData')));
+  rpcHandle('diag:snapshot', 'diag:snapshot');
+  rpcHandle('diag:export', 'diag:export');
 
-  // ---- engine update check ----
-  handle('engines:checkUpdate', async engineId => {
-    const d = registry.descriptor(engineId);
-    const st = (await registry.status()).find(x => x.id === engineId);
-    if (!st || !st.installed) return { updateAvailable: false, reason: 'not installed' };
-    try {
-      const resolved = await installer.resolveTag(d, null);
-      return { updateAvailable: resolved.tag !== st.activeTag, latestTag: resolved.tag, installedTag: st.activeTag, via: resolved.via };
-    } catch (e) {
-      return { updateAvailable: false, reason: `release discovery failed: ${e.message}` };
-    }
-  });
+  // ---- headless daemon service controls ----
+  rpcHandle('daemon:status', 'daemon:status');
+  handle('daemon:service', (action, opts) => rpc('daemon:service', [action, opts || {}]));
 
   // ---- unified OpenAI gateway ----
-  handle('gateway:status', () => gateway.status());
-  handle('gateway:start', () => gateway.start());
-  handle('gateway:stop', () => gateway.stop());
-  handle('gateway:restart', () => gateway.restart());
-  handle('gateway:applyConfig', () => gateway.applyConfig());
-  handle('gateway:generateKey', () => gateway.generateApiKey());
-  handle('gateway:rotateKey', () => gateway.rotateApiKey());
-  handle('gateway:clearKey', () => gateway.clearApiKey());
+  rpcHandle('gateway:status', 'gateway:status');
+  rpcHandle('gateway:start', 'gateway:start');
+  rpcHandle('gateway:stop', 'gateway:stop');
+  rpcHandle('gateway:restart', 'gateway:restart');
+  rpcHandle('gateway:applyConfig', 'gateway:applyConfig');
+  rpcHandle('gateway:generateKey', 'gateway:generateKey');
+  rpcHandle('gateway:rotateKey', 'gateway:rotateKey');
+  rpcHandle('gateway:clearKey', 'gateway:clearKey');
 
-  // ---- monitoring ----
-  handle('monitor:sample', () => lastMonitorSample || monitor.sample());
-
-  // ---- GPU telemetry / multi-GPU auto-balance ----
-  handle('gpu:inventory', () => monitor.gpuInventory());
-  handle('gpu:autoBalance', opts => monitor.autoBalanceGpus(opts || {}));
+  // ---- monitoring / GPU telemetry ----
+  rpcHandle('monitor:sample', 'monitor:sample');
+  rpcHandle('gpu:inventory', 'gpu:inventory');
+  handle('gpu:autoBalance', opts => rpc('gpu:autoBalance', [opts || {}]));
 }
 
 function registerAppLifecycle() {
@@ -424,42 +275,65 @@ function registerAppLifecycle() {
     if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
 
-  app.whenReady().then(() => {
-    initCore();
+  app.whenReady().then(async () => {
+    const dd = dataDir();
+    fs.mkdirSync(dd, { recursive: true });
+
+    // Attach to an already-running headless daemon when possible. This
+    // prevents a second backend/controller from spawning duplicate servers.
+    try { daemonClient = await DaemonClient.discover(dd); } catch (_) { daemonClient = null; }
+
+    if (daemonClient) {
+      logger = new Logger(null, process.env.BLACK_MIRROR_LOG_LEVEL || 'info');
+      logger.info('app', `attached to running Black Mirror daemon at ${daemonClient.baseUrl} (data dir ${dd})`);
+    } else {
+      backend = createBackend({
+        dataDir: dd,
+        send: (channel, payload) => send(channel, payload),
+        appVersion: app.getVersion ? app.getVersion() : '1.2.2',
+        labFactory
+      });
+      logger = backend.logger;
+      logger.info('app', `Black Mirror starting; data dir ${dd}`);
+    }
+
     registerIpc();
-    // Recovery: re-verify ownership records from a previous run. Adopted
-    // processes become managed again; unverifiable ones are classified
-    // external and NEVER terminated.
-    let recovery = { adopted: [], external: [], cleared: [] };
-    try { recovery = controller.recoverAtStartup(); } catch (e) { logger.warn('app', `recovery failed: ${e.message}`); }
     createWindow();
-    setTimeout(() => { try { send('recovery-report', recovery); } catch (_) { /* window not ready */ } }, 1200);
-    // Warm the library cache if dirs configured; non-blocking.
-    library.refresh().then(r => {
-      logger.info('app', `library refreshed: ${r.total} models (${r.invalid} invalid)`);
-      send('library-updated', r);
-    }).catch(e => logger.warn('app', `library refresh failed: ${e.message}`));
-    monitor.start();
-    gateway.applyConfig().catch(e => logger.warn('app', `gateway start failed: ${e.message}`));
-    // Connect configured MCP servers without blocking window startup.
-    mcp.ensureReady().catch(e => logger.warn('mcp', `startup connection failed: ${e.message}`));
+
+    if (backend) {
+      // Recovery + library warm-up are done by the shared backend; events are
+      // buffered by send() until the renderer finishes loading.
+      backend.start().catch(e => logger.warn('app', `backend start failed: ${e.message}`));
+    } else if (daemonClient) {
+      const startPolling = () => {
+        if (daemonEventsStop) return;
+        daemonEventsStop = daemonClient.startEvents(forwardDaemonEvent);
+      };
+      if (win && win.webContents) win.webContents.once('did-finish-load', startPolling);
+      else startPolling();
+    }
   });
 
-  // Clean shutdown: stop every process WE started, save everything, exit.
+  // Clean shutdown: only stop servers when this process owns the backend.
+  // When attached to a daemon, leave the daemon and its servers running.
   let shuttingDown = false;
   app.on('before-quit', async (event) => {
     if (shuttingDown) return;
     shuttingDown = true;
     event.preventDefault();
     try {
-      logger.info('app', 'shutdown: stopping managed servers');
-      if (gateway) await gateway.stop();
-      await controller.stopAll('app-shutdown');
-      try { await mcp.closeAll(); } catch (_) { /* non-fatal */ }
-      monitor.stop();
-      logger.close();
+      if (daemonEventsStop) { try { daemonEventsStop(); } catch (_) { /* ignore */ } daemonEventsStop = null; }
+      if (daemonClient) {
+        logger.info('app', 'shutdown: detaching from daemon (daemon left running)');
+        daemonClient.close();
+        logger.close();
+      } else if (backend) {
+        await backend.stop('app-shutdown');
+      } else if (logger) {
+        logger.close();
+      }
     } catch (e) {
-      logger.error('app', `shutdown error: ${e.message}`);
+      try { logger.error('app', `shutdown error: ${e.message}`); } catch (_) { /* ignore */ }
     }
     app.exit(0);
   });

@@ -52,6 +52,10 @@ const DEFAULTS = {
     servers: [],            // stdio/HTTP MCP servers (see main/mcp/manager.js)
     approvals: {}           // "Always Allow" tool approvals by OpenAI tool name
   },
+  daemon: {
+    host: '127.0.0.1',      // loopback only by default
+    port: 8788              // headless daemon RPC/API port
+  },
   logging: { level: 'info' }
 };
 
@@ -64,27 +68,25 @@ class Config {
 
   /** v1.0.0 → v1.1.0: thinkingMode bool → 'auto'|'on'|'off' enum. */
   _migrate() {
+    let changed = false;
     const p = this.store.data.params;
     if (p && typeof p.thinkingMode === 'boolean') {
       p.thinkingMode = p.thinkingMode ? 'on' : 'auto';
-      this.store.save();
+      changed = true;
     }
     // Add gateway defaults to older config files without overwriting user values.
     if (!this.store.data.gateway || typeof this.store.data.gateway !== 'object') {
       this.store.data.gateway = structuredClone(DEFAULTS.gateway);
-      this.store.save();
+      changed = true;
     } else {
-      let gatewayChanged = false;
       for (const [k, v] of Object.entries(DEFAULTS.gateway)) {
         if (this.store.data.gateway[k] === undefined) {
           this.store.data.gateway[k] = structuredClone(v);
-          gatewayChanged = true;
+          changed = true;
         }
       }
-      if (gatewayChanged) this.store.save();
     }
     // Ensure the MCP section exists for configs created before MCP support.
-    let changed = false;
     if (!this.store.data.mcp || typeof this.store.data.mcp !== 'object') {
       this.store.data.mcp = { servers: [], approvals: {} };
       changed = true;
@@ -92,6 +94,17 @@ class Config {
       if (!Array.isArray(this.store.data.mcp.servers)) { this.store.data.mcp.servers = []; changed = true; }
       if (!this.store.data.mcp.approvals || typeof this.store.data.mcp.approvals !== 'object' || Array.isArray(this.store.data.mcp.approvals)) {
         this.store.data.mcp.approvals = {};
+        changed = true;
+      }
+    }
+    // Ensure the daemon section exists for older configs.
+    if (this.store.data.daemon === undefined || this.store.data.daemon === null) {
+      this.store.data.daemon = { ...DEFAULTS.daemon };
+      changed = true;
+    } else if (typeof this.store.data.daemon === 'object') {
+      const merged = { ...DEFAULTS.daemon, ...this.store.data.daemon };
+      if (JSON.stringify(merged) !== JSON.stringify(this.store.data.daemon)) {
+        this.store.data.daemon = merged;
         changed = true;
       }
     }
@@ -138,6 +151,7 @@ class Config {
   network() { return { ...DEFAULTS.network, ...(this.store.data.network || {}) }; }
 
   gateway() { return { ...DEFAULTS.gateway, ...(this.store.data.gateway || {}) }; }
+  daemon() { return { ...DEFAULTS.daemon, ...(this.store.data.daemon || {}) }; }
 
   markFirstRunDone() {
     this.store.data.firstRunDone = true;

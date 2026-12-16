@@ -48,6 +48,11 @@ const EnginesView = (() => {
       BMUtil.el('span', { class: badgeCls, text: badgeText, title: e.statusReason || '' })
     ]));
     if (e.version) c.appendChild(BMUtil.el('div', { class: 'small dim mono', text: `version: ${e.version.label}` }));
+    if (e.customBinary) {
+      c.appendChild(BMUtil.el('div', { class: 'small', style: 'color:var(--warn)', text: `custom binary: ${e.customBinary.label || e.customBinary.path}` }));
+      c.appendChild(BMUtil.el('div', { class: 'small dim mono', text: e.customBinary.path }));
+      if (e.customBinary.defaultFlags) c.appendChild(BMUtil.el('div', { class: 'small mono dim', text: `default flags: ${e.customBinary.defaultFlags}` }));
+    }
     if (e.error) c.appendChild(BMUtil.el('div', { class: 'model-err', text: '⚠ ' + e.error }));
     if (e.statusReason) c.appendChild(BMUtil.el('div', { class: 'engine-note', text: e.statusReason }));
     if (e.statusNote) c.appendChild(BMUtil.el('div', { class: 'engine-note', text: e.statusNote }));
@@ -73,9 +78,10 @@ const EnginesView = (() => {
         vs.appendChild(BMUtil.el('div', { class: 'engine-version-row' }, [
           BMUtil.el('span', { text: v.active ? '● ' : '○ ', style: 'color:var(--violet-0)' }),
           BMUtil.el('span', { text: v.label }),
+          v.previousGood ? BMUtil.el('span', { class: 'badge badge-on', text: 'previous known-good' }) : null,
           BMUtil.el('span', { text: v.installedAt ? new Date(v.installedAt).toLocaleDateString() : '', class: 'dim small' }),
           BMUtil.el('span', { class: 'spacer' }),
-          !v.active ? BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'activate (rollback)', onclick: async () => { await window.Bridge.engines.setActive(e.id, v.tag); reload(); toast(`Switched ${e.displayName} to ${v.label}`, 'ok'); } }) : null,
+          !v.active ? BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'use this version', onclick: async () => { await window.Bridge.engines.setActive(e.id, v.tag); reload(); toast(`Switched ${e.displayName} to ${v.label}`, 'ok'); } }) : null,
           BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'remove', onclick: async () => {
             if (!(await uiConfirm('Remove engine version', `Remove installed version ${v.label}? Only files inside Black Mirror's engines folder are deleted.`))) return;
             await window.Bridge.engines.uninstall(e.id, v.tag); reload();
@@ -105,9 +111,75 @@ const EnginesView = (() => {
       });
       actions.appendChild(installBtn);
     }
-    actions.appendChild(BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Custom executable path…', onclick: () => setCustomPath(e) }));
+    if (e.canRollback) {
+      actions.appendChild(BMUtil.el('button', {
+        class: 'btn btn-primary btn-sm',
+        text: e.previousGoodTag ? `↶ Rollback to ${e.previousGoodTag}` : '↶ Rollback',
+        title: 'Switch back to the previous known-good installed version and clear any custom binary override',
+        onclick: async () => {
+          try {
+            const r = await window.Bridge.engines.rollback(e.id);
+            await reload();
+            toast(`Rolled back ${e.displayName} to ${r && r.to ? r.to : 'previous version'}`, 'ok');
+          } catch (err) { toast(err.message, 'err'); }
+        }
+      }));
+    }
+    actions.appendChild(BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Register custom binary…', onclick: () => registerCustomBinary(e) }));
+    if (e.customBinary) {
+      actions.appendChild(BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Clear custom binary', onclick: async () => {
+        try { await window.Bridge.engines.clearCustomBinary(e.id); await reload(); toast('Custom binary cleared', 'ok'); }
+        catch (err) { toast(err.message, 'err'); }
+      } }));
+    }
+    actions.appendChild(BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Set executable path…', onclick: () => setCustomPath(e) }));
     c.appendChild(actions);
     return c;
+  }
+
+  async function registerCustomBinary(e) {
+    const m = modal(`Register custom binary — ${e.displayName}`);
+    const pathInput = BMUtil.el('input', { type: 'text', placeholder: 'Path to a locally compiled llama-server', 'aria-label': 'Executable path' });
+    const labelInput = BMUtil.el('input', { type: 'text', placeholder: 'e.g. llama.cpp CUDA 11 (K80 build)', 'aria-label': 'Custom label' });
+    const flagsInput = BMUtil.el('input', { type: 'text', placeholder: 'e.g. --flash-attn --n-gpu-layers 20', 'aria-label': 'Default flags' });
+    let browseBtn = null;
+    if (window.Bridge.pickExecutable) {
+      browseBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Browse…', onclick: async () => {
+        try { const p = await window.Bridge.pickExecutable(); if (p) pathInput.value = p; } catch (_) { /* ignore */ }
+      } });
+    }
+    m.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Executable path' }),
+      BMUtil.el('div', { style: 'display:flex;gap:8px' }, [pathInput, browseBtn].filter(Boolean)),
+      BMUtil.el('span', { class: 'hint', text: 'Absolute path to the binary, for example /opt/llama.cpp/build/bin/llama-server. It is used before installed versions; rollback or clearing this override restores the installed version.' })
+    ]));
+    m.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Label' }), labelInput,
+      BMUtil.el('span', { class: 'hint', text: 'Shown in the engine card and version status.' })
+    ]));
+    m.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Default flags' }), flagsInput,
+      BMUtil.el('span', { class: 'hint', text: 'Optional space-separated server flags applied when this binary is launched. Profile flags are applied after these.' })
+    ]));
+    const submit = async () => {
+      const p = pathInput.value.trim();
+      if (!p) { toast('Enter the executable path', 'warn'); return; }
+      try {
+        await window.Bridge.engines.registerCustomBinary(e.id, {
+          path: p,
+          label: labelInput.value.trim(),
+          defaultFlags: flagsInput.value.trim()
+        });
+        closeModal();
+        await reload();
+        toast('Custom binary registered', 'ok');
+      } catch (err) { toast(err.message, 'err'); }
+    };
+    m.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;justify-content:flex-end;margin-top:6px' }, [
+      BMUtil.el('button', { class: 'btn btn-ghost', text: 'Cancel', onclick: () => closeModal() }),
+      BMUtil.el('button', { class: 'btn btn-primary', text: 'Register', onclick: submit })
+    ]));
+    setTimeout(() => pathInput.focus(), 50);
   }
 
   async function setCustomPath(e) {
