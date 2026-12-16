@@ -19,7 +19,7 @@ const { Monitor } = require('../monitor/monitor');
 const { BenchRunner } = require('../benchmark/bench');
 const { CompatibilityLab } = require('../compatlab/lab');
 const { assessCompatibility } = require('../compatlab/assessor');
-const { recommendAll, GOALS } = require('../profiles');
+const { recommendAll, GOALS, saveOptimalProfile } = require('../profiles');
 const { Diagnostics } = require('../diagnostics');
 const { JsonStore } = require('../core/store');
 const { PARAM_SCHEMA } = require('../engines/adapters');
@@ -74,7 +74,15 @@ function getCore() {
   const diagnostics = new Diagnostics({ appVersion: '1.2.2', logger, registry, installer, library, controller, lab, monitor });
   const bench = new BenchRunner(controller, registry, logger, {
     store: benchStore,
-    onProgress: p => push('bench-progress', p)
+    onProgress: p => push('bench-progress', p),
+    memorySampler: async () => {
+      const gpu = lastMonitorSample && lastMonitorSample.gpu;
+      return {
+        memoryBytes: null,
+        vramBytes: gpu && gpu.available ? gpu.memoryUsedBytes : null,
+        gpuTempC: gpu ? (gpu.temperatureC ?? gpu.tempC ?? gpu.gpuTempC ?? null) : null
+      };
+    }
   });
   let recovery = { adopted: [], external: [], cleared: [] };
   try { recovery = controller.recoverAtStartup(); } catch (e) { logger.warn('web', e.message); }
@@ -197,6 +205,46 @@ async function dispatch(c, method, args) {
       return recommendAll({ model, hardware, capabilities: st ? { helpFlags: st.probedHelpFlags || null } : null, engine: st, logicalCores: os.cpus().length });
     }
     case 'profiles:goals': return GOALS;
+    case 'profiles:saveOptimalProfile': {
+      const o = args[0] || {};
+      if (!o.modelPath) throw new Error('modelPath is required');
+      const model = c.library.get(o.modelPath);
+      if (!model) throw new Error('Model not found in library');
+      if (o.runId) {
+        const run = c.bench.results().find(r => r.id === o.runId);
+        if (!run) throw new Error('Benchmark run not found');
+        return saveOptimalProfile(c.library, o.modelPath, { model, run });
+      }
+      const st = o.engineId ? ((await c.registry.status()).find(x => x.id === o.engineId) || null) : null;
+      let assessment = o.assessment || null;
+      let latest = null;
+      if (!assessment && c.lab && typeof c.lab.latestResultForModel === 'function') {
+        latest = c.lab.latestResultForModel(o.modelPath);
+        if (latest) {
+          const stale = latest.modelMtimeMs != null && model && Number(latest.modelMtimeMs) !== Number(model.mtimeMs);
+          assessment = {
+            status: latest.outcome === 'pass'
+              ? (stale ? 'likely-compatible' : 'verified-compatible')
+              : 'previously-failed',
+            key: { engineId: latest.engineId, engineTag: latest.engineTag, accel: latest.accel, profileKey: latest.profileKey },
+            savedResult: latest,
+            reasons: []
+          };
+        }
+      }
+      const requested = {
+        engineId: o.engineId || (st && st.id) || (assessment && assessment.key && assessment.key.engineId) || null,
+        engineTag: o.engineTag || (st && st.activeTag) || (assessment && assessment.key && assessment.key.engineTag) || null,
+        accel: o.accel || (st && st.acceleration) || (assessment && assessment.key && assessment.key.accel) || null,
+        params: o.params || (latest && latest.profileParams) || {}
+      };
+      return saveOptimalProfile(c.library, o.modelPath, {
+        model,
+        assessment,
+        requested,
+        engine: st || { id: requested.engineId, activeTag: requested.engineTag, acceleration: requested.accel }
+      });
+    }
     case 'diag:snapshot': return c.diagnostics.collect();
     case 'diag:export': return c.diagnostics.exportReport(c.dd);
     case 'shell:dataDir': return c.dd;
@@ -211,6 +259,8 @@ async function dispatch(c, method, args) {
     case 'chat:search': return c.conversations.search(args[0]);
     case 'bench:results': return c.bench.results();
     case 'bench:run': return c.bench.run(args[0], (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5));
+    case 'bench:runSweep': return c.bench.runSweep(args[0], (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5));
+    case 'bench:csv': return c.bench.csv(args[0]);
     case 'bench:remove': return c.bench.remove(args[0]);
     case 'bench:trackPid': return true;
     default: throw new Error(`Unknown method ${method}`);

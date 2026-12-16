@@ -172,4 +172,233 @@ function recommendAll(ctx) {
   return GOALS.filter(g => g !== 'custom').map(g => recommendProfile(g, ctx));
 }
 
-module.exports = { GOALS, LABELS, recommendProfile, recommendAll };
+/* ------------------------------------------------------------------ *
+ * Optimal profile generation (Compatibility Lab + Benchmark winners)
+ *
+ * The result is a per-model profile stored through ModelLibrary.saveProfile().
+ * It captures the exact backend and llama.cpp controls that were assessed or
+ * measured: engineId/engineTag, -ngl, -c, -fa, KV-cache quant and --tensor-split.
+ * Nothing is applied silently — saving is an explicit user action.
+ * ------------------------------------------------------------------ */
+
+const OPTIMAL_KV_TYPES = ['f16', 'q8_0', 'q4_0'];
+const BLOCKED_ASSESSMENT_STATUSES = ['unsupported', 'insufficient-information', 'previously-failed'];
+const OPTIONAL_PARAM_KEYS = ['threadsBatch', 'cpuMoeLayers', 'thinkingMode', 'gpuDevices', 'mmprojPath', 'extraArgs'];
+
+function toFiniteNumber(value, fallback) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function clampNumber(value, min, max, fallback) {
+  const n = toFiniteNumber(value, null);
+  if (n === null) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function clampContextLength(value, model) {
+  const train = model && Number.isFinite(Number(model.ctxTrain)) && Number(model.ctxTrain) > 0
+    ? Math.floor(Number(model.ctxTrain)) : null;
+  const requested = toFiniteNumber(value, null);
+  const base = requested === null ? Math.min(8192, train || 8192) : Math.round(requested);
+  const lower = Math.max(512, base);
+  return train ? Math.min(lower, train) : lower;
+}
+
+function normalizeKvCacheType(value, fallback = 'f16') {
+  const s = value === undefined || value === null ? '' : String(value);
+  return OPTIMAL_KV_TYPES.includes(s) ? s : fallback;
+}
+
+function copyOptionalParams(target, source) {
+  if (!source) return target;
+  for (const key of OPTIONAL_PARAM_KEYS) {
+    if (source[key] !== undefined && source[key] !== null) target[key] = source[key];
+  }
+  return target;
+}
+
+function profileBaseParams(params) {
+  const p = params || {};
+  return {
+    contextLength: p.contextLength,
+    threads: p.threads,
+    batchSize: p.batchSize,
+    parallelSlots: p.parallelSlots,
+    gpuLayers: p.gpuLayers,
+    kvCacheType: p.kvCacheType,
+    flashAttention: p.flashAttention,
+    tensorSplit: p.tensorSplit,
+    mainGpu: p.mainGpu,
+    splitMode: p.splitMode,
+    useMmap: p.useMmap
+  };
+}
+
+/** Pick the fastest successful benchmark run (generation first, prompt second). */
+function pickBestBenchmarkRun(runs) {
+  const usable = (Array.isArray(runs) ? runs : []).filter(r => {
+    if (!r || r.failed || r.error) return false;
+    const s = r.summary || {};
+    return (s.okReps || 0) > 0;
+  });
+  if (!usable.length) return null;
+  const scoreDesc = (x, y) => {
+    const vx = x === null || x === undefined || isNaN(x) ? -Infinity : Number(x);
+    const vy = y === null || y === undefined || isNaN(y) ? -Infinity : Number(y);
+    if (vx === vy) return 0;
+    return vx > vy ? -1 : 1;
+  };
+  const scoreAsc = (x, y) => {
+    const vx = x === null || x === undefined || isNaN(x) ? Infinity : Number(x);
+    const vy = y === null || y === undefined || isNaN(y) ? Infinity : Number(y);
+    if (vx === vy) return 0;
+    return vx < vy ? -1 : 1;
+  };
+  return [...usable].sort((a, b) => {
+    const sa = a.summary || {}, sb = b.summary || {};
+    return scoreDesc(sa.tg128 ?? sa.genTps, sb.tg128 ?? sb.genTps) ||
+      scoreDesc(sa.pp512 ?? sa.promptTps, sb.pp512 ?? sb.promptTps) ||
+      scoreAsc(sa.ttftMs, sb.ttftMs) ||
+      scoreAsc(sa.peakVramBytes, sb.peakVramBytes) ||
+      scoreAsc(sa.loadMs, sb.loadMs);
+  })[0];
+}
+
+/** Build a per-model launch profile from Compatibility Lab assessment output. */
+function buildOptimalProfileFromAssessment({ model, assessment, requested, engine, existing } = {}) {
+  const status = assessment && assessment.status ? assessment.status : null;
+  if (status && BLOCKED_ASSESSMENT_STATUSES.includes(status)) {
+    throw new Error(`Cannot save an optimal profile from a ${status} assessment.`);
+  }
+  const suggested = (assessment && assessment.suggestedProfile) || {};
+  const key = (assessment && assessment.key) || {};
+  const req = requested || {};
+  const suggestedParams = suggested.params || {};
+  const reqParams = req.params || {};
+  const combined = { ...suggestedParams, ...reqParams };
+  const engineId = req.engineId || (engine && engine.id) || key.engineId || suggested.engineId || null;
+  if (!engineId) throw new Error('An engine id is required to save an optimal profile.');
+  const engineTag = req.engineTag !== undefined ? req.engineTag
+    : (engine && engine.activeTag !== undefined ? engine.activeTag
+      : (key.engineTag !== undefined ? key.engineTag : (suggested.engineTag ?? null)));
+  const accel = req.accel || key.accel || suggested.accel || (engine && engine.acceleration) || null;
+
+  const params = profileBaseParams(combined);
+  const ctxSource = params.contextLength !== undefined ? params.contextLength : suggestedParams.contextLength;
+  const gpuLayersFallback = suggestedParams.gpuLayers !== undefined
+    ? suggestedParams.gpuLayers
+    : (String(accel || '').startsWith('gpu') ? ((model && model.nLayers) || 999) : 0);
+  const threadsFallback = suggestedParams.threads !== undefined ? suggestedParams.threads : 6;
+  const batchFallback = suggestedParams.batchSize !== undefined ? suggestedParams.batchSize : 512;
+  const slotsFallback = suggestedParams.parallelSlots !== undefined ? suggestedParams.parallelSlots : 1;
+  const profile = {
+    optimal: true,
+    source: 'compatlab',
+    engineId,
+    engineTag: engineTag === undefined ? null : engineTag,
+    accel,
+    contextLength: clampContextLength(ctxSource, model),
+    gpuLayers: clampNumber(params.gpuLayers !== undefined ? params.gpuLayers : gpuLayersFallback, 0, 999, 0),
+    threads: clampNumber(params.threads !== undefined ? params.threads : threadsFallback, 1, 64, 6),
+    batchSize: clampNumber(params.batchSize !== undefined ? params.batchSize : batchFallback, 32, 8192, 512),
+    parallelSlots: clampNumber(params.parallelSlots !== undefined ? params.parallelSlots : slotsFallback, 1, 16, 1),
+    kvCacheType: normalizeKvCacheType(params.kvCacheType !== undefined ? params.kvCacheType : suggestedParams.kvCacheType),
+    flashAttention: params.flashAttention !== undefined ? !!params.flashAttention : !!suggestedParams.flashAttention,
+    tensorSplit: params.tensorSplit !== undefined ? String(params.tensorSplit).trim() : String(suggestedParams.tensorSplit || '').trim(),
+    mainGpu: clampNumber(params.mainGpu !== undefined ? params.mainGpu : suggestedParams.mainGpu, -1, 64, -1),
+    splitMode: params.splitMode || suggestedParams.splitMode || 'none',
+    useMmap: params.useMmap !== undefined ? !!params.useMmap : (suggestedParams.useMmap !== undefined ? !!suggestedParams.useMmap : true),
+    evidence: {
+      assessmentStatus: status,
+      labOutcome: assessment && assessment.savedResult ? assessment.savedResult.outcome : null,
+      labAt: assessment && assessment.savedResult ? assessment.savedResult.at : null,
+      modelMtimeMs: key.modelMtimeMs ?? (model ? model.mtimeMs ?? null : null),
+      reasons: assessment && Array.isArray(assessment.reasons) ? assessment.reasons.slice(0, 4) : []
+    }
+  };
+  copyOptionalParams(profile, { ...suggestedParams, ...reqParams });
+  return { ...(existing || {}), ...profile };
+}
+
+/** Build a per-model launch profile from a benchmark run (or a sweep's best run). */
+function buildOptimalProfileFromBenchmark({ model, run, runs, existing } = {}) {
+  let chosen = run || null;
+  if (!chosen && Array.isArray(runs)) chosen = pickBestBenchmarkRun(runs);
+  if (!chosen) throw new Error('No successful benchmark run was provided to save an optimal profile.');
+  if (chosen.failed || chosen.error || !(chosen.summary && (chosen.summary.okReps || 0) > 0)) {
+    throw new Error('Cannot save an optimal profile from a failed benchmark run.');
+  }
+  if (!chosen.engineId) throw new Error('The benchmark run has no engine id.');
+  const params = chosen.params || {};
+  const summary = chosen.summary || {};
+  const profile = {
+    optimal: true,
+    source: 'benchmark',
+    engineId: chosen.engineId,
+    engineTag: chosen.engineTag || null,
+    accel: null,
+    contextLength: clampContextLength(params.contextLength, model),
+    gpuLayers: clampNumber(params.gpuLayers, 0, 999, 0),
+    threads: clampNumber(params.threads, 1, 64, 6),
+    batchSize: clampNumber(params.batchSize, 32, 8192, 512),
+    parallelSlots: clampNumber(params.parallelSlots, 1, 16, 1),
+    kvCacheType: normalizeKvCacheType(params.kvCacheType),
+    flashAttention: !!params.flashAttention,
+    tensorSplit: params.tensorSplit !== undefined && params.tensorSplit !== null
+      ? String(params.tensorSplit).trim() : '',
+    mainGpu: clampNumber(params.mainGpu, -1, 64, -1),
+    splitMode: params.splitMode || 'none',
+    useMmap: params.useMmap !== false,
+    benchmarkRunId: chosen.id || null,
+    benchmarkAt: chosen.ts || null,
+    sweepId: chosen.sweepId || null,
+    evidence: {
+      source: 'benchmark',
+      runId: chosen.id || null,
+      sweepId: chosen.sweepId || null,
+      label: chosen.label || null,
+      pp512: summary.pp512 ?? summary.promptTps ?? null,
+      tg128: summary.tg128 ?? summary.genTps ?? null,
+      ttftMs: summary.ttftMs ?? null,
+      peakVramBytes: summary.peakVramBytes ?? null,
+      peakGpuTempC: summary.peakGpuTempC ?? null,
+      okReps: summary.okReps || 0,
+      reps: summary.reps ?? chosen.reps ?? 0
+    }
+  };
+  copyOptionalParams(profile, params);
+  return { ...(existing || {}), ...profile };
+}
+
+function buildOptimalProfile(input = {}) {
+  if (input.run || Array.isArray(input.runs)) return buildOptimalProfileFromBenchmark(input);
+  if (input.assessment || input.requested) return buildOptimalProfileFromAssessment(input);
+  throw new Error('An assessment or benchmark run is required to build an optimal profile.');
+}
+
+/** Persist an optimal launch profile as the model's stored profile. */
+function saveOptimalProfile(library, modelPath, input = {}) {
+  if (!modelPath) throw new Error('modelPath is required to save an optimal profile.');
+  if (!library || typeof library.saveProfile !== 'function') {
+    throw new Error('Model library is required to save an optimal profile.');
+  }
+  const model = input.model || (typeof library.get === 'function' ? library.get(modelPath) : null);
+  if (!model && typeof library.get === 'function') throw new Error('Model not found in library.');
+  const existing = typeof library.getProfile === 'function' ? library.getProfile(modelPath) : null;
+  const profile = buildOptimalProfile({ ...input, model, existing });
+  return library.saveProfile(modelPath, profile);
+}
+
+module.exports = {
+  GOALS,
+  LABELS,
+  recommendProfile,
+  recommendAll,
+  pickBestBenchmarkRun,
+  buildOptimalProfile,
+  buildOptimalProfileFromAssessment,
+  buildOptimalProfileFromBenchmark,
+  saveOptimalProfile
+};
