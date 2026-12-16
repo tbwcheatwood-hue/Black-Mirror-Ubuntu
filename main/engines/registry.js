@@ -392,7 +392,7 @@ class EngineRegistry {
     let exe;
     try { exe = adapter.executablePath(); } catch (_) { return null; }
     try {
-      const res = spawnSync(exe, d.versionProbe.args, { timeout: 8000, encoding: 'utf8', windowsHide: true });
+      const res = spawnSync(exe, d.versionProbe.args, { timeout: 8000, encoding: 'utf8', windowsHide: true, shell: false });
       const out = (res.stdout || '') + (res.stderr || '');
       const Cls = require('./adapters').FAMILY_CLASSES[d.family];
       return Cls.parseVersionOutput(out, d.versionProbe.regex);
@@ -478,11 +478,11 @@ class EngineRegistry {
     };
     if (process.platform === 'win32') {
       try {
-        const r = spawnSync('nvidia-smi', ['--query-gpu=name,memory.total,driver_version,compute_cap', '--format=csv,noheader'], { timeout: 5000, encoding: 'utf8', windowsHide: true });
+        const r = spawnSync('nvidia-smi', ['--query-gpu=name,memory.total,driver_version,compute_cap', '--format=csv,noheader'], { timeout: 5000, encoding: 'utf8', windowsHide: true, shell: false });
         if (r.status === 0 && r.stdout.trim()) {
           const { parseNvidiaSmi, parseCudaVersion } = require('../monitor/linuxprobe');
           const parsed = parseNvidiaSmi(r.stdout);
-          const head = spawnSync('nvidia-smi', [], { timeout: 5000, encoding: 'utf8', windowsHide: true });
+          const head = spawnSync('nvidia-smi', [], { timeout: 5000, encoding: 'utf8', windowsHide: true, shell: false });
           info.nvidia = parsed[0] ? { name: parsed[0].name, vramMB: parsed[0].vramMB, driver: parsed[0].driver, cudaVersion: parseCudaVersion((head.stdout || '') + (head.stderr || '')), gpus: parsed } : null;
           info.gpus = parsed;
           info.cuda = parsed.length ? 'runtime-present' : 'unknown';
@@ -493,7 +493,7 @@ class EngineRegistry {
         }
       } catch (_) { /* not present */ }
       try {
-        const r = spawnSync('vulkaninfo', ['--summary'], { timeout: 5000, encoding: 'utf8', windowsHide: true });
+        const r = spawnSync('vulkaninfo', ['--summary'], { timeout: 5000, encoding: 'utf8', windowsHide: true, shell: false });
         if (r.status === 0 && /deviceName|GPU/i.test(r.stdout || '')) info.vulkan = 'available';
         else if (r.status !== 0 && /ERROR|not found|Vulkandk/i.test((r.stdout || '') + (r.stderr || ''))) info.vulkan = 'missing';
       } catch (_) { /* vulkaninfo not installed — stays 'unknown' */ }

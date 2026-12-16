@@ -189,6 +189,8 @@ class StreamClient {
       if (opts.signal && opts.signal.aborted) stopped = true;
       else if (e && (e.name === 'AbortError')) stopped = true;
       else throw e;
+    } finally {
+      try { await reader.cancel(); } catch (_) { /* stream already closed */ }
     }
     const elapsedMs = Date.now() - started;
     usage = normalizeUsage(usage);

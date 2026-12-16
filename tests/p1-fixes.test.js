@@ -11,6 +11,8 @@ const { GgufDownloader } = require('../main/models/downloader');
 const { Config } = require('../main/core/config');
 const { OpenAIGateway } = require('../main/server/openai-gateway');
 const { EngineInstaller, safeSegment } = require('../main/engines/installer');
+const { validateArchive } = require('../main/engines/archive');
+const { buildZip } = require('./helpers/archive-builder');
 const { DaemonService } = require('../main/daemon-service');
 
 const ROOT = path.join(__dirname, '..');
@@ -274,6 +276,66 @@ describe('P1 installer path and timeout safety (regression)', () => {
       assert.equal(res.needsManualInstall, true);
       assert.ok(fs.existsSync(path.join(enginesDir, 'ollama', 'installer.exe')));
       assert.ok(logs.some(l => /no checksum source declared for ollama/.test(l)));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('failed partial download removes its .part file and leaves no archive behind', async () => {
+    const dir = tmpDir('partial-download');
+    const content = Buffer.from('abc');
+    const { installer } = makeInstaller(dir, async () => ({
+      ok: true, status: 200,
+      headers: new Map([['content-length', '10']]),
+      body: Readable.toWeb(Readable.from(content))
+    }));
+    const dest = path.join(dir, 'archive.zip');
+    try {
+      await assert.rejects(
+        () => installer.download('https://example.test/archive.zip', dest),
+        e => e.code === 'network' && /Download incomplete/.test(e.message)
+      );
+      assert.equal(fs.existsSync(dest), false);
+      assert.equal(fs.existsSync(dest + '.part'), false, 'partial .part file is removed');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('download-run-installer removes the downloaded installer when checksum verification fails', async () => {
+    const dir = tmpDir('installer-cleanup');
+    const payload = Buffer.from('fake installer binary');
+    const desc = {
+      id: 'ollama', family: 'ollama', serverBinary: 'ollama',
+      install: { type: 'download-run-installer', url: 'https://example.test/OllamaSetup.exe', repo: 'example/ollama' }
+    };
+    const { installer, enginesDir } = makeInstaller(dir, async url => {
+      if (String(url).includes('api.github.com')) {
+        return { ok: true, status: 200, json: async () => ({ assets: [] }) };
+      }
+      return {
+        ok: true, status: 200,
+        headers: { 'content-length': String(payload.length) },
+        body: Readable.toWeb(Readable.from(payload))
+      };
+    }, {}, desc);
+    try {
+      await assert.rejects(() => installer.install('ollama', { tag: 'v1' }), /does not list/);
+      assert.equal(fs.existsSync(path.join(enginesDir, 'ollama', 'installer.exe')), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('zip validation rejects a local header name that differs from the central directory', async () => {
+    const dir = tmpDir('zip-local-header');
+    try {
+      const buf = Buffer.from(buildZip([{ name: 'safe.txt', data: 'ok' }]));
+      // Local header name is the 8 bytes at offset 30; central stays safe.txt.
+      buf.write('../evil!', 30, 8, 'utf8');
+      const file = path.join(dir, 'mismatch.zip');
+      fs.writeFileSync(file, buf);
+      await assert.rejects(() => validateArchive(file), /path traversal|local header name/i);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

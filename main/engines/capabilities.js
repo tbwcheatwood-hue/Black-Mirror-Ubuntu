@@ -55,7 +55,7 @@ function _probeUncached(exe, opts = {}) {
     rawVersion: null
   };
   try {
-    const help = spawnSync(exe, ['--help'], { timeout: opts.timeout || 15000, encoding: 'utf8', windowsHide: true });
+    const help = spawnSync(exe, ['--help'], { timeout: opts.timeout || 15000, encoding: 'utf8', windowsHide: true, shell: false });
     const text = (help.stdout || '') + (help.stderr || '');
     caps.probed = help.status === 0 || text.length > 0;
     caps.probeError = caps.probed ? null : `exit ${help.status}`;
@@ -69,7 +69,7 @@ function _probeUncached(exe, opts = {}) {
   }
   // Device listing (llama-server --list-devices, Vulkan/SYCL/CUDA builds)
   try {
-    const dev = spawnSync(exe, ['--list-devices'], { timeout: 15000, encoding: 'utf8', windowsHide: true });
+    const dev = spawnSync(exe, ['--list-devices'], { timeout: 15000, encoding: 'utf8', windowsHide: true, shell: false });
     const out = (dev.stdout || '') + (dev.stderr || '');
     caps.devices = parseDevices(out);
   } catch (_) { /* optional */ }

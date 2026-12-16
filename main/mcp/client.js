@@ -66,6 +66,16 @@ function isAuthError(error) {
   return /unauthorized|invalid_token|bearer token|401/i.test(String(error.message || ''));
 }
 
+/** Errors that mean the transport/session is gone, not a tool-level failure. */
+function isDroppedConnectionError(error) {
+  if (!error) return false;
+  const code = String(error.code == null ? '' : error.code);
+  const msg = String(error.message || error);
+  if (/timed out|timeout/i.test(msg)) return false;
+  if (['ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ENOTCONN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) return true;
+  return /connection|not connected|transport (?:is )?closed|server exited|fetch failed|socket|broken pipe|session.*closed|http request failed|not reachable/i.test(msg);
+}
+
 /** Convert an MCP tools/call result into plain text for the model. */
 function resultToText(result) {
   if (result == null) return '';
@@ -524,6 +534,15 @@ class McpBridgeClient {
         await this.disconnect();
         await this.connect();
         return this._callToolOnce(name, args, opts);
+      }
+      if (isDroppedConnectionError(error)) {
+        // Do not leave the client claiming to be connected to a dead session.
+        // The next call reconnects; this call reports the loss clearly.
+        const reason = error && error.message ? error.message : 'connection closed';
+        await this.disconnect();
+        this._lastError = `MCP bridge connection lost: ${reason}. Reconnect and retry.`;
+        this._emit('bridge', { status: 'error', url: this._url, error: this._lastError });
+        throw new Error(this._lastError);
       }
       throw error;
     }

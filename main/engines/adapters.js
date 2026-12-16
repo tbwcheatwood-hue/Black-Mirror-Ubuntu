@@ -265,7 +265,9 @@ class LlamaCppAdapter {
       if (mm) args.push(...mm);
     }
     if (p.extraArgs) {
-      const extra = String(p.extraArgs).split(/\s+/).filter(Boolean);
+      // Use the same quote-aware splitter as custom defaults so paths with
+      // spaces survive (and no shell ever sees these arguments).
+      const extra = splitArgs(p.extraArgs);
       for (const a of (toolCalling ? stripSpeculativeFlags(extra) : extra)) args.push(a);
     }
     return args;
