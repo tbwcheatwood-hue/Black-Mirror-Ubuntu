@@ -60,6 +60,7 @@ class StreamClient {
       stream: true,
       ...buildSampling(opts.params)
     };
+    Object.assign(body, buildStructuredOutput(opts));
     // Thinking tri-state: 'on' requests reasoning; 'off' EXPLICITLY disables
     // it (required for Ollama models that think by default, and for llama.cpp
     // chat templates that accept enable_thinking). 'auto'/undefined leaves
@@ -237,6 +238,7 @@ class StreamClient {
   static async complete(opts) {
     const fetchImpl = opts.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
     const body = { model: opts.model || 'default', messages: opts.messages || [], stream: false, ...buildSampling(opts.params) };
+    Object.assign(body, buildStructuredOutput(opts));
     if (Array.isArray(opts.tools) && opts.tools.length) {
       body.tools = opts.tools;
       if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
@@ -262,6 +264,246 @@ function buildSampling(p) {
   if (p.maxTokens !== undefined) out.max_tokens = p.maxTokens;
   return out;
 }
+
+/** Keep JSON-schema response names within the OpenAI-compatible character set. */
+function sanitizeSchemaName(name) {
+  const cleaned = String(name == null ? '' : name).replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64);
+  return cleaned || 'black_mirror_output';
+}
+
+/**
+ * Build the structured-output fields for an OpenAI-compatible request body.
+ *
+ * - Raw GBNF grammar (llama.cpp) is sent as a top-level `grammar` field.
+ * - JSON Schema is sent as OpenAI `response_format: { type: "json_schema",
+ *   json_schema: { name, strict, schema } }`.
+ * - `responseFormat: 'json_object'` is passed through for JSON mode servers.
+ * Invalid JSON schema text is omitted so the request still reaches the server.
+ */
+function buildStructuredOutput(opts = {}) {
+  const out = {};
+  const rawGrammar = opts.grammar != null ? String(opts.grammar).trim() : '';
+  if (rawGrammar) {
+    out.grammar = rawGrammar;
+    return out;
+  }
+  const rawSchema = opts.jsonSchema;
+  if (rawSchema != null && rawSchema !== '') {
+    let parsed = rawSchema;
+    if (typeof rawSchema === 'string') {
+      try { parsed = JSON.parse(rawSchema); } catch (_) { return out; }
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      if (parsed.type === 'json_schema' && parsed.json_schema && typeof parsed.json_schema === 'object') {
+        out.response_format = parsed;
+        return out;
+      }
+      let name = opts.jsonSchemaName || opts.responseFormatName || opts.structuredName || null;
+      let strict = opts.strict !== undefined ? !!opts.strict : true;
+      let schema = parsed;
+      if (parsed.schema && typeof parsed.schema === 'object' && !Array.isArray(parsed.schema)) {
+        if (opts.strict === undefined && parsed.strict !== undefined) strict = !!parsed.strict;
+        if (!name && parsed.name) name = parsed.name;
+        schema = parsed.schema;
+      }
+      out.response_format = {
+        type: 'json_schema',
+        json_schema: {
+          name: sanitizeSchemaName(name || 'black_mirror_output'),
+          strict,
+          schema
+        }
+      };
+      return out;
+    }
+  }
+  const rf = opts.responseFormat;
+  if (!rf) return out;
+  if (typeof rf === 'string') {
+    const type = rf.trim();
+    if (!type) return out;
+    if (type === 'json_object') { out.response_format = { type: 'json_object' }; return out; }
+    if (type.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(type);
+        return Object.assign(out, buildStructuredOutput({ ...opts, responseFormat: parsed, jsonSchema: null }));
+      } catch (_) { return out; }
+    }
+    out.response_format = { type };
+    return out;
+  }
+  if (typeof rf === 'object') {
+    if (rf.type === 'json_schema') {
+      if (rf.json_schema && typeof rf.json_schema === 'object') {
+        out.response_format = rf;
+        return out;
+      }
+      if (rf.schema && typeof rf.schema === 'object') {
+        out.response_format = {
+          type: 'json_schema',
+          json_schema: {
+            name: sanitizeSchemaName(rf.name || opts.jsonSchemaName || 'black_mirror_output'),
+            strict: rf.strict !== undefined ? !!rf.strict : (opts.strict !== undefined ? !!opts.strict : true),
+            schema: rf.schema
+          }
+        };
+        return out;
+      }
+    }
+    out.response_format = rf;
+  }
+  return out;
+}
+
+/**
+ * Normalize measured metrics for one stream. Never invents token counts: when
+ * the server did not report completion usage, token fields are null.
+ */
+function computeStreamMetrics(result = {}, context = {}) {
+  const usage = normalizeUsage(result && result.usage);
+  const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+  const firstTokenMs = num(result.firstTokenMs != null ? result.firstTokenMs : context.firstTokenMs);
+  const elapsedMs = num(result.elapsedMs != null ? result.elapsedMs : context.elapsedMs);
+  const promptTokens = usage ? usage.prompt_tokens : null;
+  const completionTokens = usage ? usage.completion_tokens : null;
+  let totalTokens = usage ? usage.total_tokens : null;
+  if (totalTokens == null && (promptTokens != null || completionTokens != null)) {
+    totalTokens = (promptTokens || 0) + (completionTokens || 0);
+  }
+  let tps = num(result.tps);
+  if (tps == null && completionTokens != null) {
+    let genMs = null;
+    if (firstTokenMs != null && elapsedMs != null) genMs = Math.max(1, elapsedMs - firstTokenMs);
+    else if (elapsedMs != null) genMs = Math.max(1, elapsedMs);
+    if (genMs != null) tps = completionTokens / (genMs / 1000);
+  }
+  return {
+    ttftMs: firstTokenMs,
+    firstTokenMs,
+    tps,
+    totalTokens,
+    promptTokens,
+    completionTokens,
+    elapsedMs,
+    stopped: !!(result && result.stopped)
+  };
+}
+
+/**
+ * Coordinates two (or more) independent streams without letting one failure
+ * or stop control cancel the other. Used by the Side-by-Side Model Arena and
+ * unit-testable in Node via `chatFn` injection.
+ */
+function createArenaCoordinator(targets = [], opts = {}) {
+  const chatFn = opts.chatFn || (o => StreamClient.chat(o));
+  const now = opts.now || (() => Date.now());
+  const entries = new Map();
+  const controllers = new Map();
+  const promises = [];
+  const link = opts.signal || null;
+
+  function abort(id) {
+    const controller = controllers.get(String(id));
+    if (controller) controller.abort();
+  }
+  function abortAll() {
+    for (const controller of controllers.values()) controller.abort();
+  }
+  if (link && typeof link.addEventListener === 'function') {
+    link.addEventListener('abort', abortAll, { once: true });
+  }
+
+  function start() {
+    for (const target of (Array.isArray(targets) ? targets : [])) {
+      const id = String(target && target.id != null ? target.id : entries.size);
+      const controller = new AbortController();
+      controllers.set(id, controller);
+      const startedAt = now();
+      let firstTokenAt = null;
+      let chunkCount = 0;
+      const baseMetrics = () => {
+        const elapsedMs = Math.max(0, now() - startedAt);
+        const genMs = firstTokenAt != null ? Math.max(1, now() - firstTokenAt) : null;
+        return {
+          ttftMs: firstTokenAt != null ? firstTokenAt - startedAt : null,
+          tps: null,
+          liveTps: genMs != null && chunkCount > 0 ? chunkCount / (genMs / 1000) : null,
+          totalTokens: null,
+          promptTokens: null,
+          completionTokens: null,
+          elapsedMs,
+          live: true,
+          stopped: controller.signal.aborted
+        };
+      };
+      const noteChunk = () => {
+        chunkCount++;
+        if (firstTokenAt == null) firstTokenAt = now();
+      };
+      const emitUpdate = () => {
+        if (opts.onUpdate) opts.onUpdate(id, baseMetrics());
+      };
+      const userOnDelta = typeof target.onDelta === 'function' ? target.onDelta : null;
+      const userOnReasoning = typeof target.onReasoning === 'function' ? target.onReasoning : null;
+      const { id: _id, label: _label, onDelta: _d, onReasoning: _r, ...request } = target || {};
+      const label = (target && (target.label || target.model)) || id;
+
+      const promise = (async () => {
+        try {
+          const result = await chatFn({
+            ...request,
+            id,
+            signal: controller.signal,
+            onDelta: d => {
+              noteChunk();
+              emitUpdate();
+              if (userOnDelta) userOnDelta(d);
+            },
+            onReasoning: d => {
+              noteChunk();
+              emitUpdate();
+              if (userOnReasoning) userOnReasoning(d);
+            }
+          });
+          if (!result) throw new Error('Empty stream result');
+          const metrics = computeStreamMetrics(result, { startedAt, firstTokenAt });
+          const entry = {
+            id, label, ok: true, result, metrics, error: null,
+            stopped: !!(result.stopped || controller.signal.aborted)
+          };
+          entries.set(id, entry);
+          if (opts.onDone) opts.onDone(id, entry);
+          return entry;
+        } catch (e) {
+          const aborted = !!(controller.signal.aborted || (e && e.name === 'AbortError'));
+          const metrics = {
+            ttftMs: firstTokenAt != null ? firstTokenAt - startedAt : null,
+            tps: null,
+            totalTokens: null,
+            promptTokens: null,
+            completionTokens: null,
+            elapsedMs: Math.max(0, now() - startedAt),
+            stopped: aborted
+          };
+          const entry = {
+            id, label, ok: false, result: null, metrics,
+            error: aborted ? 'Stopped' : (e && e.message ? e.message : String(e)),
+            stopped: aborted
+          };
+          entries.set(id, entry);
+          if (opts.onError && !aborted) opts.onError(id, e, entry);
+          else if (opts.onDone) opts.onDone(id, entry);
+          return entry;
+        }
+      })();
+      promises.push(promise);
+    }
+    return Promise.all(promises);
+  }
+
+  return { start, abort, abortAll, entries, controllers };
+}
+
 
 /** Coerce usage fields; never invent zeros for missing measurements. */
 function normalizeUsage(u) {
@@ -378,5 +620,15 @@ class StreamBatcher {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { StreamClient, normalizeUsage, buildSampling, StreamBatcher, createFrameScheduler };
+  module.exports = {
+    StreamClient,
+    normalizeUsage,
+    buildSampling,
+    buildStructuredOutput,
+    computeStreamMetrics,
+    createArenaCoordinator,
+    sanitizeSchemaName,
+    StreamBatcher,
+    createFrameScheduler
+  };
 }

@@ -12,19 +12,21 @@
   }
 
   // navigation
-  const views = ['chat', 'library', 'engines', 'servers', 'compatlab', 'diagnostics', 'performance', 'benchmarks', 'settings'];
+  const views = ['chat', 'arena', 'library', 'engines', 'servers', 'compatlab', 'diagnostics', 'performance', 'benchmarks', 'settings'];
   function navigate(name) {
     if (!views.includes(name)) name = 'chat';
     document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === name));
     document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
     if (location.hash.replace('#', '') !== name) location.hash = name;
     if (name === 'servers') ServersView.reload().catch(e => toast(e.message, 'err'));
+    if (name === 'arena' && typeof ArenaView !== 'undefined') ArenaView.refresh().catch(() => {});
   }
   document.querySelectorAll('.nav-item').forEach(b => b.addEventListener('click', () => navigate(b.dataset.view)));
   window.addEventListener('hashchange', () => navigate(location.hash.replace('#', '')));
 
   // init views
   await ChatView.init();
+  if (typeof ArenaView !== 'undefined') await ArenaView.init();
   await LibraryView.init();
   await EnginesView.init();
   await ServersView.init();

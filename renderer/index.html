@@ -21,6 +21,7 @@
       </div>
       <nav id="nav">
         <button class="nav-item active" data-view="chat"><span class="nav-ico">◈</span> Chat</button>
+        <button class="nav-item" data-view="arena"><span class="nav-ico">⚔</span> Arena</button>
         <button class="nav-item" data-view="library"><span class="nav-ico">▦</span> Model Library</button>
         <button class="nav-item" data-view="engines"><span class="nav-ico">⬡</span> Inference Engines</button>
         <button class="nav-item" data-view="servers"><span class="nav-ico">⏻</span> Servers</button>
@@ -100,6 +101,54 @@
             </div>
             <div id="conversation-list" class="conversation-list"></div>
           </aside>
+        </div>
+      </section>
+
+      <!-- ============ MODEL ARENA ============ -->
+      <section class="view" id="view-arena">
+        <header class="view-header">
+          <h2>Model Arena</h2>
+          <span class="dim small">Run one prompt against two running servers or models side by side.</span>
+          <div class="spacer"></div>
+          <label class="check arena-diff-check"><input id="arena-diff-toggle" type="checkbox" /> Unified diff</label>
+        </header>
+        <div class="arena-controls glass">
+          <div class="arena-pickers">
+            <label><span>Pane A</span><select id="arena-sel-a" aria-label="Arena model A"></select></label>
+            <label><span>Pane B</span><select id="arena-sel-b" aria-label="Arena model B"></select></label>
+          </div>
+          <textarea id="arena-prompt" rows="3" placeholder="Enter one prompt to send to both models… (Ctrl+Enter to run)"></textarea>
+          <div class="arena-actions">
+            <button id="arena-run" class="btn btn-primary">▶ Run both</button>
+            <button id="arena-stop-all" class="btn btn-danger" disabled>■ Stop both</button>
+            <span id="arena-status" class="dim small"></span>
+          </div>
+        </div>
+        <div id="arena-diff-panel" class="arena-diff glass hidden">
+          <div class="arena-diff-head"><span>Unified diff (A → B)</span><span id="arena-diff-stats" class="mono dim small"></span></div>
+          <pre id="arena-diff-output" class="mono"></pre>
+        </div>
+        <div class="arena-panes">
+          <div class="arena-pane glass" id="arena-pane-a">
+            <div class="arena-pane-head">
+              <span class="arena-pane-title">Pane A</span>
+              <span class="badge badge-off" id="arena-status-a">idle</span>
+              <div class="spacer"></div>
+              <button id="arena-stop-a" class="btn btn-ghost btn-sm" disabled>■ Stop</button>
+            </div>
+            <div class="arena-pane-metrics mono small" id="arena-metrics-a">TTFT — · — tok/s · — tok</div>
+            <div class="arena-pane-content" id="arena-content-a"><span class="dim small">Response appears here.</span></div>
+          </div>
+          <div class="arena-pane glass" id="arena-pane-b">
+            <div class="arena-pane-head">
+              <span class="arena-pane-title">Pane B</span>
+              <span class="badge badge-off" id="arena-status-b">idle</span>
+              <div class="spacer"></div>
+              <button id="arena-stop-b" class="btn btn-ghost btn-sm" disabled>■ Stop</button>
+            </div>
+            <div class="arena-pane-metrics mono small" id="arena-metrics-b">TTFT — · — tok/s · — tok</div>
+            <div class="arena-pane-content" id="arena-content-b"><span class="dim small">Response appears here.</span></div>
+          </div>
         </div>
       </section>
 
@@ -361,6 +410,7 @@
   <script src="js/markdown.js"></script>
   <script src="js/commandpalette.js"></script>
   <script src="js/views/chat.js"></script>
+  <script src="js/views/arena.js"></script>
   <script src="js/views/library.js"></script>
   <script src="js/views/engines.js"></script>
   <script src="js/views/servers.js"></script>
