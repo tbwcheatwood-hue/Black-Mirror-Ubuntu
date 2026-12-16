@@ -28,6 +28,13 @@ const DEFAULTS = {
   },
   benchmark: { promptTokens: 512, genTokens: 128, reps: 2 },
   monitor: { intervalMs: 2000 },
+  guardrails: {
+    autoRetryOOM: true,
+    maxRetries: 3,
+    stepDownFactor: 0.5,
+    vramWarnPct: 90,
+    tempWarnC: 80
+  },
   logging: { level: 'info' }
 };
 

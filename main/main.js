@@ -59,18 +59,22 @@ function initCore() {
   });
   controller = new ServerController(registry, logger, {
     dataDir: dd,
+    oomGuardrails: config.get('guardrails', {}),
     onEvent: e => {
       send('server-event', e);
       // Live log stream uses its own channel (Servers view subscribes to it).
       if (e.event === 'server-log') send('server-log', e);
       if (e.event === 'server-ready') send('server-state', controller.list());
       if (e.event === 'server-exit') setTimeout(() => send('server-state', controller.list()), 100);
+      if (e.event === 'server-oom') send('server-state', controller.list());
+      if (e.event === 'server-oom-retry') send('server-state', controller.list());
     }
   });
   monitor = new Monitor(logger, {
     intervalMs: config.get('monitor.intervalMs', 2000),
     getManagedPids: () => controller.list().filter(p => p.pid).map(p => p.pid),
     serverStartTimes: () => Object.fromEntries(controller.list().filter(p => p.startedAt).map(p => [p.id, p.startedAt])),
+    getGuardrails: () => config.get('guardrails', {}),
     onSample: s => { lastMonitorSample = s; send('monitor-sample', s); }
   });
   benchStore = new JsonStore(path.join(dd, 'benchmarks.json'), { results: [] });
@@ -186,16 +190,17 @@ function registerIpc() {
   handle('library:getProfile', p => library.getProfile(p));
   handle('library:saveProfile', (p, prof) => library.saveProfile(p, prof));
   handle('library:deleteProfile', p => library.deleteProfile(p));
-  handle('library:assess', (p, contextLength, slots) => {
+  handle('library:assess', (p, contextLength, slots, opts) => {
     const model = library.get(p);
     if (!model || model.invalid) throw new Error('Model not indexed or invalid');
-    const est = library.estimate(p, { contextLength, kvCacheType: 'f16' });
+    const kvCacheType = (opts && opts.kvCacheType) || config.get('params.kvCacheType', 'f16');
+    const est = library.estimate(p, { contextLength, kvCacheType });
     const os = require('os');
     const verdict = assess(model, est, {
       freeBytes: os.freemem(),
       totalBytes: os.totalmem(),
       commitFreeBytes: lastMonitorSample ? lastMonitorSample.memory.committedFreeBytes : null
-    }, contextLength, slots);
+    }, contextLength, slots, { kvCacheType });
     return { estimate: est, verdict };
   });
 
@@ -218,12 +223,14 @@ function registerIpc() {
   handle('servers:external', () => controller.listExternal());
   handle('servers:start', async opts => {
     bus.emit('bench:pid', null);
-    const p = await controller.start(opts);
+    const startOpts = { autoRetryOnOOM: config.get('guardrails.autoRetryOOM', true), ...(opts || {}) };
+    const p = await controller.start(startOpts);
     bus.emit('bench:pid', p.pid);
     return p;
   });
   handle('servers:stop', id => controller.stop(id));
   handle('servers:restart', id => controller.restart(id));
+  handle('servers:retryLowerNgl', (id, opts) => controller.retryWithLowerNgl(id, opts || {}));
   handle('servers:logs', id => {
     const p = controller._resolve(id);
     return p ? p.logs.slice(-400) : [];
@@ -312,6 +319,10 @@ function registerIpc() {
 
   // ---- monitoring ----
   handle('monitor:sample', () => lastMonitorSample || monitor.sample());
+
+  // ---- GPU telemetry / multi-GPU auto-balance ----
+  handle('gpu:inventory', () => monitor.gpuInventory());
+  handle('gpu:autoBalance', opts => monitor.autoBalanceGpus(opts || {}));
 }
 
 function registerAppLifecycle() {

@@ -37,6 +37,7 @@ const PARAM_SCHEMA = [
   { id: 'mainGpu', label: 'Main GPU index (--main-gpu, -1 = engine default)', type: 'int', min: -1, max: 16, step: 1, default: -1 },
   { id: 'tensorSplit', label: 'Tensor split (comma ratios, e.g. 3,1)', type: 'string', default: '' },
   { id: 'splitMode', label: 'Multi-GPU split mode', type: 'enum', options: ['none', 'layer', 'row'], default: 'none' },
+  { id: 'gpuDeviceIds', label: 'Visible GPU indices (0,1 → CUDA/HIP/Vulkan visibility env)', type: 'string', default: '' },
   { id: 'gpuDevices', label: 'GPU devices (--device, engine-specific names)', type: 'string', default: '' },
   { id: 'mmprojPath', label: 'Multimodal projector (mmproj file)', type: 'path', default: null },
   { id: 'extraArgs', label: 'Extra launch arguments (advanced, space-separated)', type: 'string', default: '' }
@@ -48,6 +49,33 @@ class EngineError extends Error {
     this.name = 'EngineError';
     this.code = code || 'engine';
   }
+}
+
+/** Parse a comma/space separated GPU index list ("0,1" or "1 2"). */
+function parseGpuDeviceIndices(value) {
+  if (Array.isArray(value)) return value.map(Number).filter(n => Number.isInteger(n) && n >= 0);
+  return String(value == null ? '' : value)
+    .split(/[,\s]+/)
+    .map(s => s.trim())
+    .filter(s => /^\d+$/.test(s))
+    .map(Number);
+}
+
+/**
+ * Environment variables that restrict an engine backend to selected GPU
+ * indices. llama.cpp respects CUDA_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES and
+ * GGML_VK_VISIBLE_DEVICES (Vulkan); an empty/invalid selection emits nothing.
+ */
+function gpuSelectionEnv(engine, params) {
+  const ids = parseGpuDeviceIndices(params && (params.gpuDeviceIds ?? params.visibleGpuIds));
+  if (!ids.length) return {};
+  const accel = String((engine && engine.acceleration) || '').toLowerCase();
+  const id = String((engine && engine.id) || '').toLowerCase();
+  const joined = ids.join(',');
+  if (accel.includes('cuda') || id.includes('cuda')) return { CUDA_VISIBLE_DEVICES: joined };
+  if (accel.includes('rocm') || accel.includes('hip') || id.includes('rocm')) return { HIP_VISIBLE_DEVICES: joined };
+  if (accel.includes('vulkan') || id.includes('vulkan')) return { GGML_VK_VISIBLE_DEVICES: joined };
+  return {};
 }
 
 /** Family: llama.cpp — llama-server with CLI flags. */
@@ -117,10 +145,14 @@ class LlamaCppAdapter {
       const par = this._flag('parallelSlots', '--parallel', p.parallelSlots);
       if (par) args.push(...par);
     }
-    if (p.kvCacheType && p.kvCacheType !== 'f16') {
-      const k = this._flag('kvCacheK', '--cache-type-k', p.kvCacheType);
+    const kType = p.kvCacheTypeK || p.kvCacheType;
+    const vType = p.kvCacheTypeV || p.kvCacheType;
+    if (kType && kType !== 'f16') {
+      const k = this._flag('kvCacheK', '--cache-type-k', kType);
       if (k) args.push(...k);
-      const v = this._flag('kvCacheV', '--cache-type-v', p.kvCacheType);
+    }
+    if (vType && vType !== 'f16') {
+      const v = this._flag('kvCacheV', '--cache-type-v', vType);
       if (v) args.push(...v);
     }
     if (p.useMmap === false) args.push('--no-mmap');
@@ -176,6 +208,14 @@ class LlamaCppAdapter {
       for (const a of String(p.extraArgs).split(/\s+/).filter(Boolean)) args.push(a);
     }
     return args;
+  }
+
+  /**
+   * Backend-specific environment for the spawned process. GPU selection uses
+   * the visibility variables understood by CUDA, ROCm/HIP and Vulkan builds.
+   */
+  buildServerEnv(network, dataDir, params, descriptor) {
+    return gpuSelectionEnv(descriptor || this.d, params || {});
   }
 
   /**
@@ -442,4 +482,4 @@ function createAdapter(descriptor, installed, capabilities) {
   return new Cls(descriptor, installed, capabilities);
 }
 
-module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES };
+module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES, parseGpuDeviceIndices, gpuSelectionEnv };

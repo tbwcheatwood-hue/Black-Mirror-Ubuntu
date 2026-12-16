@@ -111,6 +111,18 @@ function recommendProfile(goal, ctx = {}) {
         notes.push('No confirmed CUDA, ROCm or Vulkan runtime. GPU layers left at 0 so this profile cannot pretend acceleration exists.');
       }
       if (faOk && base.gpuLayers > 0) base.flashAttention = true;
+      if (base.gpuLayers > 0 && Array.isArray(hardware && hardware.gpus) && hardware.gpus.length > 1) {
+        const { autoBalanceGpuSplit } = require('./monitor/linuxprobe');
+        const balance = autoBalanceGpuSplit(hardware.gpus);
+        if (balance && balance.tensorSplit) {
+          if (supports('tensorSplit') !== false) base.tensorSplit = balance.tensorSplit;
+          if (supports('mainGpu') !== false) base.mainGpu = balance.mainGpu;
+          if (supports('splitMode') !== false) base.splitMode = 'layer';
+          base.gpuDeviceIds = balance.deviceIndices.join(',');
+          notes.push(`Multi-GPU auto-balance: split ${balance.tensorSplit} across GPU indices ${balance.deviceIndices.join(', ')} (${balance.basis === 'free-vram' ? 'proportional to free VRAM' : 'total VRAM fallback'}); main GPU ${balance.mainGpu}. ${balance.note}`);
+          assumptions.push('Auto-balanced ratios are derived from detected VRAM at recommendation time, not from a benchmark.');
+        }
+      }
       assumptions.push('Offload depth was not benchmarked. Apply explicitly, then measure.');
       break;
     }

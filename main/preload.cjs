@@ -40,7 +40,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
     getProfile: (p) => invoke('library:getProfile', p),
     saveProfile: (p, prof) => invoke('library:saveProfile', p, prof),
     deleteProfile: (p) => invoke('library:deleteProfile', p),
-    assess: (p, contextLength, slots) => invoke('library:assess', p, contextLength, slots)
+    assess: (p, contextLength, slots, opts) => invoke('library:assess', p, contextLength, slots, opts)
   },
 
   // engines
@@ -63,6 +63,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
     start: (opts) => invoke('servers:start', opts),
     stop: (id) => invoke('servers:stop', id),
     restart: (id) => invoke('servers:restart', id),
+    retryLowerNgl: (id, opts) => invoke('servers:retryLowerNgl', id, opts),
     logs: (id) => invoke('servers:logs', id),
     engineModels: (engineId, override) => invoke('servers:engineModels', engineId, override),
     addRemote: (opts) => invoke('servers:addRemote', opts),
@@ -72,6 +73,12 @@ contextBridge.exposeInMainWorld('blackMirror', {
 
   // monitoring
   monitorSample: () => invoke('monitor:sample'),
+
+  // GPU inventory + multi-GPU auto-balance
+  gpu: {
+    inventory: () => invoke('gpu:inventory'),
+    autoBalance: (opts) => invoke('gpu:autoBalance', opts)
+  },
 
   // compatibility lab
   lab: {

@@ -22,6 +22,7 @@ const { JsonStore } = require('../core/store');
 const { EngineError } = require('../engines/adapters');
 const ownership = require('./ownership');
 const proctree = require('./proctree');
+const { detectOOM } = require('./logparse');
 
 const MAX_LOG_LINES = 800; // in-memory ring per process
 
@@ -47,6 +48,10 @@ class ServerController {
     this.onEvent = opts.onEvent || (() => {});
     this.readyTimeoutMs = opts.readyTimeoutMs || 180000;
     this.fetchImpl = opts.fetchImpl || ((...a) => fetch(...a));
+    this.oomGuardrails = { maxRetries: 3, stepDownFactor: 0.5, ...(opts.oomGuardrails || {}) };
+    this.autoRetryOnOOM = opts.autoRetryOnOOM !== undefined
+      ? !!opts.autoRetryOnOOM
+      : !!this.oomGuardrails.autoRetryOOM;
     this._nextId = 1;
     // Ownership records: identity evidence for every process we spawn, so a
     // crashed/restarted app can re-verify ownership instead of trusting PIDs.
@@ -204,6 +209,15 @@ class ServerController {
     const displayName = p.displayName
       || (modelPath ? baseNameAny(modelPath).replace(/\.gguf$/i, '') : null)
       || null;
+    const suggestedParams = p.oom ? nextOomRetryParams(p.params, { factor: this.oomGuardrails.stepDownFactor }) : null;
+    const oom = p.oom ? {
+      backend: p.oom.backend,
+      message: p.oom.message,
+      line: p.oom.line,
+      at: p.oom.at,
+      fromGpuLayers: p.oom.fromGpuLayers,
+      suggestedGpuLayers: p.oom.suggestedGpuLayers
+    } : null;
     return {
       id: p.id, pid: p.pid, engineId: p.engineId, model: modelPath,
       displayName,
@@ -214,7 +228,11 @@ class ServerController {
       pidRecovered: !!p.pidRecovered,
       exePath: p.exePath || null,
       baseUrl: `http://${p.bind === '0.0.0.0' ? '127.0.0.1' : p.bind}:${p.port}`,
-      logLines: p.logs.length
+      logLines: p.logs.length,
+      oom,
+      canRetryLowerNgl: !!suggestedParams,
+      suggestedParams,
+      oomRetryAttempt: p.oomRetryAttempt || 0
     };
   }
 
@@ -228,6 +246,39 @@ class ServerController {
 
   _emit(event, payload) { this.onEvent({ event, ...payload, ts: Date.now() }); }
 
+  _recordOom(p, oom, line) {
+    if (!p || p.oom) return;
+    const params = p.params || {};
+    const nextParams = nextOomRetryParams(params, { factor: this.oomGuardrails.stepDownFactor });
+    p.oom = {
+      backend: oom.backend,
+      message: oom.message || String(line || '').trim(),
+      line: String(line || '').trim(),
+      at: Date.now(),
+      fromGpuLayers: params.gpuLayers ?? null,
+      suggestedGpuLayers: nextParams ? nextParams.gpuLayers : null,
+      suggestedParams: nextParams
+    };
+    this._emit('server-oom', {
+      id: p.id, engineId: p.engineId, model: p.model,
+      backend: p.oom.backend,
+      message: p.oom.message,
+      fromGpuLayers: p.oom.fromGpuLayers,
+      suggestedGpuLayers: p.oom.suggestedGpuLayers,
+      suggestedParams: nextParams,
+      canRetryLowerNgl: !!nextParams
+    });
+  }
+
+  _handleServerLine(p, stream, line) {
+    if (!line) return;
+    this._appendLog(p, stream, line);
+    if (!p.oom) {
+      const oom = detectOOM(line);
+      if (oom) this._recordOom(p, oom, line);
+    }
+  }
+
   _appendLog(p, stream, line) {
     if (!line) return;
     const entry = `[${new Date().toISOString()}][${stream}] ${line}`;
@@ -238,12 +289,53 @@ class ServerController {
   }
 
   /**
-   * Start an inference server for a model.
+   * Start an inference server. When autoRetryOnOOM is enabled and a GPU OOM
+   * is detected during startup, clean up the failed attempt and retry with a
+   * stepped-down -ngl (GPU offload layers), up to the configured limit.
+   */
+  async start(opts) {
+    const auto = opts && opts.autoRetryOnOOM !== undefined ? !!opts.autoRetryOnOOM : !!this.autoRetryOnOOM;
+    const factor = this.oomGuardrails.stepDownFactor;
+    const maxRetries = Number.isFinite(Number(this.oomGuardrails.maxRetries)) ? Number(this.oomGuardrails.maxRetries) : 3;
+    let current = { ...(opts || {}), params: { ...((opts && opts.params) || {}) } };
+    let attempts = 0;
+    while (true) {
+      try {
+        return await this._startOnce(current);
+      } catch (e) {
+        if (!e || e.code !== 'oom' || !auto || attempts >= maxRetries) throw e;
+        const nextParams = nextOomRetryParams(current.params, { factor });
+        if (!nextParams) throw e;
+        const keyModel = current.modelPath || current.modelName;
+        const fromNgl = current.params.gpuLayers;
+        attempts++;
+        this.logger.warn('controller', `GPU OOM during startup — retry ${attempts}/${maxRetries} with -ngl ${nextParams.gpuLayers}`);
+        this._emit('server-oom-retry', {
+          engineId: current.engineId, model: keyModel,
+          attempt: attempts, maxRetries,
+          fromGpuLayers: fromNgl, toGpuLayers: nextParams.gpuLayers
+        });
+        const existing = this.findFor(current.engineId, keyModel);
+        if (existing) {
+          let stopResult = null;
+          try { stopResult = await this.stop(existing.id); } catch (_) { /* inspect process below */ }
+          if (existing.proc && existing.proc.exitCode === null && existing.proc.signalCode === null) throw e;
+          if (this.processes.has(existing.id) && (!stopResult || stopResult.confirmed !== true)) {
+            this.processes.delete(existing.id);
+          }
+        }
+        current = { ...current, params: nextParams, autoRetryOnOOM: false, oomRetryAttempt: attempts };
+      }
+    }
+  }
+
+  /**
+   * Start an inference server once (no OOM retry loop).
    * opts: { engineId, modelPath|modelName, port, bind, params, modelDisplayName }
    * Resolves when the engine reports readiness (or 'detached' for engines
    * without a readiness probe).
    */
-  async start(opts) {
+  async _startOnce(opts) {
     const d = this.registry.descriptor(opts.engineId);
     const adapter = this.registry.adapter(opts.engineId);
     const model = opts.modelPath || opts.modelName;
@@ -287,7 +379,8 @@ class ServerController {
       port: opts.port, bind: opts.bind || '127.0.0.1',
       params: opts.params || {}, startedAt: null, pid: null,
       proc: null, logs: [], status: 'starting', logFile,
-      readyUrl: null, adapter: d.api
+      readyUrl: null, adapter: d.api, oom: null,
+      oomRetryAttempt: opts.oomRetryAttempt || 0
     };
     this.processes.set(id, p);
     this._emit('server-starting', { id, engineId: opts.engineId, model, port: opts.port });
@@ -296,7 +389,7 @@ class ServerController {
     const spawnEnv = {
       ...process.env,
       ...(typeof adapter.buildServerEnv === 'function'
-        ? adapter.buildServerEnv({ port: opts.port, bind: opts.bind || '127.0.0.1' }, this.dataDir)
+        ? adapter.buildServerEnv({ port: opts.port, bind: opts.bind || '127.0.0.1' }, this.dataDir, opts.params, d)
         : {}),
       ...(opts.env || {})
     };
@@ -324,8 +417,8 @@ class ServerController {
     this._saveOwnership();
     this.logger.info('controller', `started pid=${proc.pid} engine=${d.id} model=${model} port=${opts.port}`, { args });
 
-    proc.stdout.on('data', chunk => String(chunk).split(/\r?\n/).forEach(l => this._appendLog(p, 'out', l)));
-    proc.stderr.on('data', chunk => String(chunk).split(/\r?\n/).forEach(l => this._appendLog(p, 'err', l)));
+    proc.stdout.on('data', chunk => String(chunk).split(/\r?\n/).forEach(l => this._handleServerLine(p, 'out', l)));
+    proc.stderr.on('data', chunk => String(chunk).split(/\r?\n/).forEach(l => this._handleServerLine(p, 'err', l)));
     // Piped stdio keeps the parent event loop alive. Drop those refs once the
     // child is gone so a finished test run (and app shutdown) is not pinned
     // by a closed pipe. The child itself stays referenced until exit so a
@@ -401,7 +494,19 @@ class ServerController {
     const deadline = Date.now() + this.readyTimeoutMs;
     let lastErr = null;
     while (Date.now() < deadline) {
+      if (p.oom) {
+        throw new EngineError(`GPU out of memory (${p.oom.backend}) during startup: ${p.oom.message}`, 'oom');
+      }
       if (p.status === 'crashed' || !p.proc || p.proc.exitCode !== null) {
+        if (!p.oom) {
+          for (const line of p.logs.slice(-40)) {
+            const oom = detectOOM(line);
+            if (oom) { this._recordOom(p, oom, line); break; }
+          }
+        }
+        if (p.oom) {
+          throw new EngineError(`GPU out of memory (${p.oom.backend}) during startup: ${p.oom.message}`, 'oom');
+        }
         throw new EngineError(
           `Server exited during startup. Last log lines:\n${p.logs.slice(-8).join('\n')}`,
           'startup-failed');
@@ -543,6 +648,34 @@ class ServerController {
   }
 
   /**
+   * Retry a managed server after GPU OOM with a stepped-down -ngl value.
+   * Stops the previous attempt with the normal verified-termination guard
+   * before spawning the replacement, so no duplicate process can remain.
+   */
+  async retryWithLowerNgl(idOrKey, opts = {}) {
+    const p = this._resolve(idOrKey);
+    if (!p) throw new EngineError(`No managed server "${idOrKey}"`, 'not-found');
+    if (p.mode === 'remote') throw new EngineError('Remote endpoints are never restarted by Black Mirror', 'not-owned');
+    if (p.mode === 'attached') throw new EngineError('The engine owns this attached server; GPU-layer retry is not available.', 'not-owned');
+    const factor = opts && opts.factor !== undefined ? Number(opts.factor) : this.oomGuardrails.stepDownFactor;
+    const nextParams = nextOomRetryParams(p.params, { factor });
+    if (!nextParams) throw new EngineError('GPU offload layers are already 0; no lower -ngl step is available.', 'oom-no-step');
+    const startOpts = {
+      engineId: p.engineId, modelPath: p.model, port: p.port, bind: p.bind,
+      params: nextParams, modelDisplayName: p.displayName, autoRetryOnOOM: false
+    };
+    const stopResult = await this.stop(p.id);
+    if (!stopResult || stopResult.confirmed !== true) {
+      const detail = stopResult
+        ? `exitObserved=${stopResult.exitObserved} alive=${stopResult.pidAliveAfter} portReleased=${stopResult.portReleased} httpDown=${stopResult.httpDown}`
+        : 'no stop result';
+      throw new EngineError(`Retry aborted: previous process termination was not confirmed (${detail}).`, 'stop-unresolved');
+    }
+    await sleep(300);
+    return this.start(startOpts);
+  }
+
+  /**
    * Graceful shutdown of everything WE started (app quit). Returns per-process
    * outcomes; unresolved terminations stay recorded and are reported.
    */
@@ -623,4 +756,22 @@ function baseNameAny(p) {
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
-module.exports = { ServerController, DuplicateProcessError };
+/** Step down GPU offload layers for an OOM retry (default: halve, floor 0). */
+function stepDownGpuLayers(current, opts = {}) {
+  const n = Number(current);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const f = Number(opts.factor);
+  const factor = Number.isFinite(f) && f > 0 && f < 1 ? f : 0.5;
+  let next = Math.floor(n * factor);
+  if (next >= n) next = n - 1;
+  return Math.max(0, next);
+}
+
+function nextOomRetryParams(params, opts = {}) {
+  if (!params || typeof params !== 'object') return null;
+  const next = stepDownGpuLayers(params.gpuLayers, opts);
+  if (next === null) return null;
+  return { ...params, gpuLayers: next };
+}
+
+module.exports = { ServerController, DuplicateProcessError, stepDownGpuLayers, nextOomRetryParams };
