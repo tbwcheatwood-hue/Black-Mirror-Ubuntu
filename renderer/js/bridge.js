@@ -10,3 +10,65 @@
 window.Bridge = window.blackMirror || (wantLive() ? new HttpBridge(apiUrl()) : new MockBridge());
 window.PreviewMode = !window.blackMirror && !(window.Bridge instanceof HttpBridge);
 window.LiveWeb = window.Bridge instanceof HttpBridge;
+
+/**
+ * Keep the MCP surface uniform across Electron, the HTTP live preview and the
+ * browser mock. New bridge methods (status/connect/disconnect/listTools) are
+ * optional in older bridges; the fallbacks keep the UI usable offline.
+ */
+function ensureMcpBridge(bridge) {
+  if (!bridge) return bridge;
+  if (!bridge.mcp || typeof bridge.mcp !== 'object') bridge.mcp = {};
+  const mcp = bridge.mcp;
+  const isHttp = typeof HttpBridge !== 'undefined' && bridge instanceof HttpBridge;
+  const isMock = typeof MockBridge !== 'undefined' && bridge instanceof MockBridge;
+  const offlineStatus = () => ({
+    connected: false,
+    toolCount: 0,
+    serverName: null,
+    lastError: null,
+    url: 'http://127.0.0.1:8765/mcp'
+  });
+
+  if (typeof mcp.status !== 'function') {
+    mcp.status = async () => {
+      if (isHttp) return bridge._rpc('mcp:status');
+      return offlineStatus();
+    };
+  }
+  if (typeof mcp.connect !== 'function') {
+    mcp.connect = async (url) => {
+      if (isHttp) return bridge._rpc('mcp:connect', [url]);
+      return mcp.status();
+    };
+  }
+  if (typeof mcp.disconnect !== 'function') {
+    mcp.disconnect = async () => {
+      if (isHttp) return bridge._rpc('mcp:disconnect');
+      return mcp.status();
+    };
+  }
+  if (typeof mcp.listTools !== 'function') {
+    mcp.listTools = async () => {
+      if (isHttp) return bridge._rpc('mcp:listTools');
+      return { tools: [], openAITools: [], status: await mcp.status() };
+    };
+  }
+
+  const originalCallTool = typeof mcp.callTool === 'function' ? mcp.callTool.bind(mcp) : null;
+  mcp.callTool = async (name, args, opts) => {
+    if (isHttp) return bridge._rpc('mcp:callTool', [name, args, opts]);
+    if (originalCallTool) return originalCallTool(name, args, opts);
+    if (isMock) throw new Error('MCP tools are not available in preview mode');
+    throw new Error('MCP tool execution is not available');
+  };
+  return bridge;
+}
+
+ensureMcpBridge(window.Bridge);
+
+// Compatibility alias used by the agent loop and external callers.
+window.api = window.api || {};
+window.api.mcpCallTool = (name, args, opts) => window.Bridge.mcp.callTool(name, args, opts);
+window.api.mcpListTools = () => window.Bridge.mcp.listTools();
+window.api.mcpStatus = () => window.Bridge.mcp.status();
