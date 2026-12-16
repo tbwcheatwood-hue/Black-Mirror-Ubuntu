@@ -3,6 +3,7 @@ const { test, describe } = require('node:test');
 const assert = require('node:assert');
 
 const { AgentUI } = require('../renderer/js/views/chat');
+const { applyAgenticCodingPreset } = require('../renderer/js/views/servers');
 const {
   normalizeBridgeSettings,
   saveBridgeSettings,
@@ -78,6 +79,42 @@ describe('Agent Mode UI state', () => {
     assert.match(prompt, /run_shell/);
   });
 
+  test('warns when the active Agent Mode server lacks --jinja or 16k context', () => {
+    assert.match(AgentUI.agentServerWarning({
+      status: 'running', family: 'llama.cpp', params: { contextLength: 8192, toolCalling: true }
+    }, {}), /16384 context tokens/);
+    assert.match(AgentUI.agentServerWarning({
+      status: 'running', family: 'llama.cpp', params: { contextLength: 32768, toolCalling: false }
+    }, {}), /--jinja/);
+    assert.match(AgentUI.agentServerWarning({
+      status: 'running', family: 'llama.cpp', params: { contextLength: 32768 },
+      capabilities: { probed: true, toolCalling: false }
+    }, {}), /--jinja/);
+    assert.equal(AgentUI.agentServerWarning({
+      status: 'running', family: 'llama.cpp', params: { contextLength: 32768, toolCalling: true }
+    }, {}), null);
+    assert.equal(AgentUI.agentServerWarning(null, {}), null);
+  });
+
+  test('Agent Mode uses temperature 0.15 unless the user set a non-default override', () => {
+    assert.equal(AgentUI.agentSamplingParams({}).temperature, 0.15);
+    assert.equal(AgentUI.agentSamplingParams({ temperature: 0.8 }).temperature, 0.15);
+    assert.equal(AgentUI.agentSamplingParams({ temperature: 0.4 }).temperature, 0.4);
+    assert.equal(AgentUI.agentSamplingParams({ temperature: 0.2, topP: 0.9 }).topP, 0.9);
+  });
+
+  test('Agentic Coding preset sets --jinja, 16k+ context and temperature 0.15', () => {
+    assert.deepEqual(applyAgenticCodingPreset({ contextLength: 8192 }), {
+      toolCalling: true, contextLength: 16384, temperature: 0.15
+    });
+    assert.deepEqual(applyAgenticCodingPreset({ contextLength: 32768 }), {
+      toolCalling: true, contextLength: 32768, temperature: 0.15
+    });
+    assert.deepEqual(applyAgenticCodingPreset(), {
+      toolCalling: true, contextLength: 16384, temperature: 0.15
+    });
+  });
+
   test('raw MCP tools are wrapped in OpenAI function format', () => {
     const tools = AgentUI.toOpenAITools([
       { name: 'read_file', description: 'Read', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
@@ -123,7 +160,7 @@ describe('MCP bridge settings persistence', () => {
     });
     assert.equal(normalizeBridgeSettings({ maxAgentSteps: 0 }).maxAgentSteps, 1);
     assert.equal(normalizeBridgeSettings({ maxAgentSteps: 999 }).maxAgentSteps, 50);
-    assert.equal(normalizeBridgeSettings({ maxAgentSteps: 'nope' }).maxAgentSteps, 12);
+    assert.equal(normalizeBridgeSettings({ maxAgentSteps: 'nope' }).maxAgentSteps, 15);
   });
 
   test('rejects a bridge URL without http(s)', () => {
