@@ -24,6 +24,7 @@ class MockBridge {
       daemon: { host: '127.0.0.1', port: 8788 },
       params: { contextLength: 8192, threads: 6, gpuLayers: 8, batchSize: 512, parallelSlots: 1, temperature: 0.8, topP: 0.95, topK: 40, repeatPenalty: 1.1, maxTokens: 2048, kvCacheType: 'f16', useMmap: true, flashAttention: false, thinkingMode: 'on' },
       chat: { stream: true, showThinking: true },
+      voice: { enabled: true, ttsUrl: 'http://127.0.0.1:8084', ttsModel: 'tts', ttsVoice: '', ttsSpeed: 1.0, sttUrl: 'http://127.0.0.1:8085', sttModel: 'whisper', sttLanguage: '', autoSpeak: false, pttHotkey: 'Ctrl+Shift+Space' },
       monitor: { intervalMs: 2000 },
       guardrails: { autoRetryOOM: true, maxRetries: 3, stepDownFactor: 0.5, vramWarnPct: 90, tempWarnC: 80 },
       mcp: { servers: [], approvals: {} },
@@ -288,6 +289,15 @@ class MockBridge {
     },
     remove: (id) => { this._convs = this._convs.filter(c => c.id !== id); this._persistConvs(); return Promise.resolve(true); },
     search: (q) => Promise.resolve(this._convs.filter(c => JSON.stringify(c).toLowerCase().includes(q.toLowerCase())).map(c => ({ conversationId: c.id, title: c.title, excerpt: '' })))
+  };
+
+  voice = {
+    status: () => Promise.resolve({ ...(this._config.voice || {}) }),
+    speak: () => Promise.reject(new Error('Local TTS is not available in preview mode')),
+    transcribe: () => Promise.reject(new Error('Local STT is not available in preview mode')),
+    voices: () => Promise.resolve({ voices: ['default'], defaultVoice: 'default', source: 'preview' }),
+    testTts: () => Promise.reject(new Error('Local TTS is not available in preview mode')),
+    testStt: () => Promise.reject(new Error('Local STT is not available in preview mode'))
   };
 
   bench = {

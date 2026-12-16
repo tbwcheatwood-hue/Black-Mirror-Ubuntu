@@ -3,6 +3,18 @@
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790/mcp';
 const DEFAULT_MAX_AGENT_STEPS = 15;
+const DEFAULT_VOICE_SETTINGS = Object.freeze({
+  enabled: true,
+  ttsUrl: 'http://127.0.0.1:8084',
+  ttsModel: 'tts',
+  ttsVoice: '',
+  ttsSpeed: 1.0,
+  sttUrl: 'http://127.0.0.1:8085',
+  sttModel: 'whisper',
+  sttLanguage: '',
+  autoSpeak: false,
+  pttHotkey: 'Ctrl+Shift+Space'
+});
 
 function normalizeBridgeSettings(input = {}) {
   const rawUrl = String(input.bridgeUrl == null ? '' : input.bridgeUrl).trim() || DEFAULT_BRIDGE_URL;
@@ -41,6 +53,49 @@ async function saveBridgeSettings(bridge, input = {}) {
   return settings;
 }
 
+function normalizeVoiceSettings(input = {}) {
+  const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const endpoint = (raw, fallback, label) => {
+    const text = String(raw == null ? '' : raw).trim();
+    if (!text) return fallback;
+    let parsed;
+    try { parsed = new URL(text); } catch (_) { throw new Error(`${label} must start with http:// or https://`); }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`${label} must start with http:// or https://`);
+    }
+    if (parsed.username || parsed.password) throw new Error(`${label} must not contain credentials`);
+    return text.replace(/\/+$/, '');
+  };
+  const text = (value, fallback, max = 512) => {
+    if (value === undefined || value === null) return fallback;
+    const s = String(value).trim().slice(0, max);
+    return s || fallback;
+  };
+  const rawSpeed = Number(src.ttsSpeed !== undefined ? src.ttsSpeed : src.speed);
+  const ttsSpeed = Number.isFinite(rawSpeed)
+    ? Math.min(4, Math.max(0.25, Math.round(rawSpeed * 100) / 100))
+    : DEFAULT_VOICE_SETTINGS.ttsSpeed;
+  return {
+    enabled: src.enabled === undefined ? DEFAULT_VOICE_SETTINGS.enabled : !!src.enabled,
+    ttsUrl: endpoint(src.ttsUrl, DEFAULT_VOICE_SETTINGS.ttsUrl, 'TTS endpoint URL'),
+    ttsModel: text(src.ttsModel, DEFAULT_VOICE_SETTINGS.ttsModel, 128),
+    ttsVoice: text(src.ttsVoice, '', 128),
+    ttsSpeed,
+    sttUrl: endpoint(src.sttUrl, DEFAULT_VOICE_SETTINGS.sttUrl, 'STT endpoint URL'),
+    sttModel: text(src.sttModel, DEFAULT_VOICE_SETTINGS.sttModel, 128),
+    sttLanguage: text(src.sttLanguage, '', 32),
+    autoSpeak: src.autoSpeak === undefined ? DEFAULT_VOICE_SETTINGS.autoSpeak : !!src.autoSpeak,
+    pttHotkey: text(src.pttHotkey, DEFAULT_VOICE_SETTINGS.pttHotkey, 64)
+  };
+}
+
+async function saveVoiceSettings(bridge, input = {}) {
+  const settings = normalizeVoiceSettings(input);
+  if (!bridge || typeof bridge.setConfig !== 'function') throw new Error('Settings bridge is unavailable');
+  await bridge.setConfig('voice', settings);
+  return settings;
+}
+
 const SettingsView = (() => {
   const $ = id => document.getElementById(id);
   const state = { config: null, schema: [], mcpServers: [] };
@@ -52,6 +107,7 @@ const SettingsView = (() => {
     await renderGateway();
     renderParams();
     renderChat();
+    renderVoice();
     renderMcp();
     renderDiag();
     await renderDaemon();
@@ -300,6 +356,143 @@ const SettingsView = (() => {
         toast('Saved', 'ok');
       } catch (e) { toast(e.message, 'err'); }
     } }));
+  }
+
+  function renderVoice() {
+    const box = $('settings-voice');
+    if (!box) return;
+    box.innerHTML = '';
+    let cfg;
+    try { cfg = normalizeVoiceSettings((state.config && state.config.voice) || {}); }
+    catch (_) { cfg = normalizeVoiceSettings({}); }
+    const row = (label, input, hint) => BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: label }), input,
+      hint ? BMUtil.el('span', { class: 'hint', text: hint }) : null
+    ]);
+    const enabled = BMUtil.el('input', { type: 'checkbox' }); enabled.checked = cfg.enabled;
+    const autoSpeak = BMUtil.el('input', { type: 'checkbox' }); autoSpeak.checked = cfg.autoSpeak;
+    const ttsUrl = BMUtil.el('input', { type: 'text', class: 'mono', value: cfg.ttsUrl, placeholder: DEFAULT_VOICE_SETTINGS.ttsUrl });
+    const ttsModel = BMUtil.el('input', { type: 'text', value: cfg.ttsModel, placeholder: 'tts' });
+    const voicesList = BMUtil.el('datalist', { id: 'voice-list' });
+    const ttsVoice = BMUtil.el('input', { type: 'text', value: cfg.ttsVoice, placeholder: 'Voice name / speaker (optional)', list: 'voice-list' });
+    const ttsSpeed = BMUtil.el('input', { type: 'number', min: 0.25, max: 4, step: 0.05, value: cfg.ttsSpeed });
+    const sttUrl = BMUtil.el('input', { type: 'text', class: 'mono', value: cfg.sttUrl, placeholder: DEFAULT_VOICE_SETTINGS.sttUrl });
+    const sttModel = BMUtil.el('input', { type: 'text', value: cfg.sttModel, placeholder: 'whisper' });
+    const sttLanguage = BMUtil.el('input', { type: 'text', value: cfg.sttLanguage, placeholder: 'auto / en / de' });
+    const pttHotkey = BMUtil.el('input', { type: 'text', class: 'mono', value: cfg.pttHotkey, placeholder: 'Ctrl+Shift+Space' });
+    const result = BMUtil.el('div', { class: 'small dim voice-result' });
+    const setResult = (text, ok) => {
+      result.textContent = text || '';
+      result.className = 'small voice-result ' + (ok === true ? 'voice-ok' : ok === false ? 'model-err' : 'dim');
+    };
+    const collect = () => ({
+      enabled: enabled.checked,
+      ttsUrl: ttsUrl.value,
+      ttsModel: ttsModel.value,
+      ttsVoice: ttsVoice.value,
+      ttsSpeed: ttsSpeed.value,
+      sttUrl: sttUrl.value,
+      sttModel: sttModel.value,
+      sttLanguage: sttLanguage.value,
+      autoSpeak: autoSpeak.checked,
+      pttHotkey: pttHotkey.value
+    });
+    const syncInputs = (saved) => {
+      enabled.checked = saved.enabled;
+      autoSpeak.checked = saved.autoSpeak;
+      ttsUrl.value = saved.ttsUrl;
+      ttsModel.value = saved.ttsModel;
+      ttsVoice.value = saved.ttsVoice;
+      ttsSpeed.value = saved.ttsSpeed;
+      sttUrl.value = saved.sttUrl;
+      sttModel.value = saved.sttModel;
+      sttLanguage.value = saved.sttLanguage;
+      pttHotkey.value = saved.pttHotkey;
+    };
+
+    const saveBtn = BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save voice settings', onclick: async () => {
+      try {
+        const saved = await saveVoiceSettings(window.Bridge, collect());
+        state.config.voice = saved;
+        syncInputs(saved);
+        try { window.dispatchEvent(new CustomEvent('bm:voice-settings', { detail: saved })); } catch (_) { /* non-fatal */ }
+        setResult('Saved local voice settings.', true);
+        toast('Voice settings saved', 'ok');
+      } catch (e) { setResult(e.message, false); toast(e.message, 'err'); }
+    } });
+
+    const discoverBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '⌕ Discover voices', onclick: async () => {
+      const voiceBridge = window.Bridge && window.Bridge.voice;
+      if (!voiceBridge || typeof voiceBridge.voices !== 'function') { setResult('Voice bridge unavailable', false); return; }
+      discoverBtn.disabled = true;
+      try {
+        const current = normalizeVoiceSettings(collect());
+        const res = await voiceBridge.voices({ ttsUrl: current.ttsUrl });
+        voicesList.innerHTML = '';
+        for (const v of (res && res.voices) || []) {
+          voicesList.appendChild(BMUtil.el('option', { value: typeof v === 'string' ? v : (v.id || v.name || '') }));
+        }
+        if (res && res.error) {
+          setResult(`Voice discovery failed: ${res.error}`, false);
+        } else {
+          const names = (res && res.voices) || [];
+          if (!ttsVoice.value && res && res.defaultVoice) ttsVoice.value = res.defaultVoice;
+          setResult(names.length ? `Found ${names.length} voice(s): ${names.slice(0, 8).join(', ')}` : 'Endpoint answered but listed no voices — enter a voice name manually.', names.length ? true : null);
+        }
+      } catch (e) { setResult(`Voice discovery failed: ${e.message}`, false); }
+      finally { discoverBtn.disabled = false; }
+    } });
+
+    const testTtsBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '▶ Test TTS', onclick: async () => {
+      const voiceBridge = window.Bridge && window.Bridge.voice;
+      if (!voiceBridge || typeof voiceBridge.testTts !== 'function') { setResult('Voice bridge unavailable', false); return; }
+      testTtsBtn.disabled = true;
+      setResult('Synthesizing local test phrase…');
+      try {
+        const current = normalizeVoiceSettings(collect());
+        const res = await voiceBridge.testTts({ ttsUrl: current.ttsUrl, model: current.ttsModel, voice: current.ttsVoice, speed: current.ttsSpeed });
+        setResult(`TTS OK — received ${res.bytes || 0} bytes (${res.mime || 'audio'})`, true);
+      } catch (e) { setResult(`Test TTS failed: ${e.message}`, false); toast(`Test TTS failed: ${e.message}`, 'err', 5000); }
+      finally { testTtsBtn.disabled = false; }
+    } });
+
+    const testSttBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '▶ Test STT', onclick: async () => {
+      const voiceBridge = window.Bridge && window.Bridge.voice;
+      if (!voiceBridge || typeof voiceBridge.testStt !== 'function') { setResult('Voice bridge unavailable', false); return; }
+      testSttBtn.disabled = true;
+      setResult('Sending a short silent test clip to local STT…');
+      try {
+        const current = normalizeVoiceSettings(collect());
+        const res = await voiceBridge.testStt({ sttUrl: current.sttUrl, model: current.sttModel, language: current.sttLanguage });
+        setResult(`STT OK — ${res.text ? `transcript: "${res.text}"` : 'endpoint accepted the clip (silent test audio)'}`, true);
+      } catch (e) { setResult(`Test STT failed: ${e.message}`, false); toast(`Test STT failed: ${e.message}`, 'err', 5000); }
+      finally { testSttBtn.disabled = false; }
+    } });
+
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('label', { class: 'check' }, [enabled, BMUtil.el('span', { text: 'Enable local voice mode (TTS playback + push-to-talk STT)' })]),
+      BMUtil.el('span', { class: 'hint', text: 'Endpoints are local OpenAI-compatible servers (for example llama-server with a TTS model and whisper.cpp server). No cloud service is used.' })
+    ]));
+    box.appendChild(row('TTS endpoint URL', ttsUrl, 'Base URL of the local /v1/audio/speech server; /v1 is added when omitted.'));
+    box.appendChild(row('TTS model', ttsModel, 'Model name sent to /v1/audio/speech.'));
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'TTS voice' }),
+      BMUtil.el('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' }, [ttsVoice, discoverBtn]),
+      voicesList,
+      BMUtil.el('span', { class: 'hint', text: 'Optional voice/speaker name. Discover queries GET /props on the local TTS server.' })
+    ]));
+    box.appendChild(row('Speaking speed (0.25–4.0)', ttsSpeed, 'Clamped between 0.25× and 4.0× before sending to the endpoint.'));
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('label', { class: 'check' }, [autoSpeak, BMUtil.el('span', { text: 'Auto-speak assistant replies in chat' })]),
+      BMUtil.el('span', { class: 'hint', text: 'Replies are chunked by sentence/paragraph and played through the Web Audio API. A Stop-Audio button is always available.' })
+    ]));
+    box.appendChild(row('STT endpoint URL', sttUrl, 'Base URL of the local /v1/audio/transcriptions server (e.g. whisper.cpp). /v1 is added when omitted.'));
+    box.appendChild(row('STT model', sttModel, 'Model name sent to /v1/audio/transcriptions.'));
+    box.appendChild(row('STT language', sttLanguage, 'Optional language hint (for example en). Leave empty for auto-detect.'));
+    box.appendChild(row('Push-to-talk hotkey', pttHotkey, 'Hold this key in Chat to record; release to transcribe into the composer. The microphone button also works as a toggle.'));
+    box.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px' }, [saveBtn, testTtsBtn, testSttBtn]));
+    box.appendChild(result);
+    box.appendChild(BMUtil.el('p', { class: 'hint', style: 'margin-top:8px', text: 'Voice stays on this machine. Microphone recording only starts after you press the mic button or hold the push-to-talk hotkey.' }));
   }
 
   function splitArgs(text) {
@@ -693,7 +886,7 @@ const SettingsView = (() => {
 })();
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SettingsView, normalizeBridgeSettings, saveBridgeSettings, DEFAULT_BRIDGE_URL, DEFAULT_MAX_AGENT_STEPS };
+  module.exports = { SettingsView, normalizeBridgeSettings, saveBridgeSettings, normalizeVoiceSettings, saveVoiceSettings, DEFAULT_BRIDGE_URL, DEFAULT_MAX_AGENT_STEPS, DEFAULT_VOICE_SETTINGS };
 }
 
 /* ---------- shared toast & modal ---------- */

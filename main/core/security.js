@@ -46,6 +46,7 @@ const NO_ARG_IPC_CHANNELS = new Set([
   'monitor:sample', 'gpu:inventory',
   'lab:results', 'profiles:goals', 'diag:snapshot', 'diag:export', 'daemon:status',
   'chat:list',
+  'voice:status',
   'mcp:list', 'mcp:refresh', 'mcp:tools', 'mcp:status', 'mcp:oauthConnect',
   'mcp:disconnect', 'mcp:listTools',
   'bench:results'
@@ -296,6 +297,27 @@ function validateIpcArgs(channel, args) {
       }
       if (!isPlainObject(args[1]) || !isOptionalPlainObject(args[2])) {
         return { ok: false, error: 'Invalid chat message or options' };
+      }
+      break;
+    case 'voice:speak':
+      if (args.length < 1 || args.length > 2) return { ok: false, error: 'Invalid speech arguments' };
+      if (typeof args[0] !== 'string' || !args[0].trim() || args[0].length > 100000) {
+        return { ok: false, error: 'Invalid speech text' };
+      }
+      if (!isOptionalPlainObject(args[1])) return { ok: false, error: 'Invalid speech options' };
+      break;
+    case 'voice:transcribe':
+      if (args.length < 1 || args.length > 2) return { ok: false, error: 'Invalid transcription arguments' };
+      if (typeof args[0] !== 'string' || !args[0].trim() || args[0].length > 24 * 1024 * 1024) {
+        return { ok: false, error: 'Invalid audio payload' };
+      }
+      if (!isOptionalPlainObject(args[1])) return { ok: false, error: 'Invalid transcription options' };
+      break;
+    case 'voice:voices':
+    case 'voice:testTts':
+    case 'voice:testStt':
+      if (args.length > 1 || !isOptionalPlainObject(args[0])) {
+        return { ok: false, error: 'Invalid voice options' };
       }
       break;
     case 'engines:registerCustomBinary':

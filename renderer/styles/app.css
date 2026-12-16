@@ -560,3 +560,21 @@ pre:hover .code-copy, .code-block:hover .code-copy { opacity: 1; }
   .mcp-bridge-status .mcp-status-label { display: none; }
   .mcp-bridge-status { padding: 6px 8px; }
 }
+
+/* ---------- Local voice mode (TTS / push-to-talk STT) ---------- */
+.voice-mic { min-width: 38px; padding-left: 9px; padding-right: 9px; }
+.voice-mic.recording {
+  color: var(--err);
+  border-color: rgba(248,113,113,0.55);
+  background: rgba(248,113,113,0.12);
+  animation: voice-pulse 1.1s ease-in-out infinite;
+}
+.voice-mic.transcribing { color: var(--warn); border-color: rgba(251,191,36,0.45); }
+@keyframes voice-pulse { 50% { box-shadow: 0 0 0 3px rgba(248,113,113,0.14); } }
+.voice-toggle.active {
+  color: var(--violet-0);
+  border-color: rgba(139,92,246,0.55);
+  background: var(--violet-dim);
+}
+.voice-result { min-height: 18px; line-height: 1.45; overflow-wrap: anywhere; }
+.voice-ok { color: var(--ok); }

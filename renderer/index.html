@@ -76,6 +76,9 @@
               <div class="composer-row">
                 <button id="btn-attach" class="btn btn-ghost" title="Attach text or image">📎</button>
                 <input id="attach-input" type="file" multiple class="hidden" accept=".txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.c,.h,.cc,.cpp,.hpp,.cs,.java,.go,.rs,.rb,.php,.sh,.bash,.sql,.html,.htm,.css,.scss,.xml,.yaml,.yml,.toml,.ini,.cfg,.conf,.env,image/*" />
+                <button id="btn-mic" class="btn btn-ghost voice-mic" type="button" title="Push-to-talk local speech-to-text" aria-label="Push-to-talk local speech-to-text">🎤</button>
+                <button id="btn-auto-speak" class="btn btn-ghost btn-sm voice-toggle" type="button" title="Auto-speak assistant replies" aria-pressed="false">🔇 Auto-Speak</button>
+                <button id="btn-stop-audio" class="btn btn-danger btn-sm hidden" type="button" title="Stop local audio playback">■ Stop audio</button>
                 <textarea id="composer-input" rows="1" placeholder="Speak into the mirror…  (Enter to send, Shift+Enter for newline)"></textarea>
                 <button id="btn-send" class="btn btn-primary">Send</button>
                 <button id="btn-stop" class="btn btn-danger hidden">■ Stop</button>
@@ -312,6 +315,10 @@
           <div class="panel glass">
             <h3>Chat</h3>
             <div id="settings-chat"></div>
+          </div>
+          <div class="panel glass">
+            <h3>Voice (Local TTS / STT)</h3>
+            <div id="settings-voice"></div>
           </div>
           <div class="panel glass">
             <h3>MCP tools</h3>

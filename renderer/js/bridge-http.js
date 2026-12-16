@@ -168,6 +168,14 @@ class HttpBridge {
     exportReport: () => this._rpc('diag:export')
   };
   openDataDir() { return this._rpc('shell:dataDir'); }
+  voice = {
+    status: () => this._rpc('voice:status'),
+    speak: (text, opts) => this._rpc('voice:speak', [text, opts]),
+    transcribe: (audio, opts) => this._rpc('voice:transcribe', [audio, opts]),
+    voices: (opts) => this._rpc('voice:voices', [opts]),
+    testTts: (opts) => this._rpc('voice:testTts', [opts]),
+    testStt: (opts) => this._rpc('voice:testStt', [opts])
+  };
   chat = {
     list: () => this._rpc('chat:list'),
     get: (id) => this._rpc('chat:get', [id]),
