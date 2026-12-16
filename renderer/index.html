@@ -55,6 +55,12 @@
                   <select id="chat-model-select" title="Model served by the current server"></select>
                 </div>
                 <div id="chat-server-badge" class="badge badge-off">no server</div>
+                <button id="btn-agent-toggle" class="agent-toggle" type="button" aria-pressed="false" title="Use MCP tools from tim-mcp-bridge in this chat">
+                  <span class="agent-toggle-dot"></span><span class="agent-toggle-label">Agent Mode</span>
+                </button>
+                <button id="mcp-bridge-status" class="mcp-bridge-status disconnected" type="button" title="MCP bridge status">
+                  <span class="mcp-status-dot off"></span><span class="mcp-status-label">tim-mcp-bridge: Disconnected</span>
+                </button>
                 <div class="spacer"></div>
                 <div id="chat-stats" class="chat-stats mono"></div>
               </div>
@@ -343,6 +349,7 @@
   <script src="js/bridge-mock.js"></script>
   <script src="js/bridge-http.js"></script>
   <script src="js/bridge.js"></script>
+  <script src="js/agentloop.js"></script>
   <script src="js/markdown.js"></script>
   <script src="js/commandpalette.js"></script>
   <script src="js/views/chat.js"></script>

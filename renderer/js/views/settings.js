@@ -1,5 +1,27 @@
 'use strict';
 /* Settings view + shared UI helpers (toast, modal). */
+
+const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8765/mcp';
+const DEFAULT_MAX_AGENT_STEPS = 12;
+
+function normalizeBridgeSettings(input = {}) {
+  const rawUrl = String(input.bridgeUrl == null ? '' : input.bridgeUrl).trim() || DEFAULT_BRIDGE_URL;
+  if (!/^https?:\/\//i.test(rawUrl)) throw new Error('Bridge URL must start with http:// or https://');
+  const rawSteps = Number(input.maxAgentSteps);
+  const maxAgentSteps = Number.isFinite(rawSteps)
+    ? Math.max(1, Math.min(50, Math.round(rawSteps)))
+    : DEFAULT_MAX_AGENT_STEPS;
+  return { bridgeUrl: rawUrl, maxAgentSteps };
+}
+
+async function saveBridgeSettings(bridge, input = {}) {
+  const settings = normalizeBridgeSettings(input);
+  if (!bridge || typeof bridge.setConfig !== 'function') throw new Error('Settings bridge is unavailable');
+  await bridge.setConfig('mcp.bridgeUrl', settings.bridgeUrl);
+  await bridge.setConfig('mcp.maxAgentSteps', settings.maxAgentSteps);
+  return settings;
+}
+
 const SettingsView = (() => {
   const $ = id => document.getElementById(id);
   const state = { config: null, schema: [], mcpServers: [] };
@@ -283,6 +305,69 @@ const SettingsView = (() => {
     const servers = Array.isArray(cfgMcp.servers) ? cfgMcp.servers.map(s => ({ ...s })) : [];
     const rows = BMUtil.el('div');
 
+    const bridgeCfg = {
+      bridgeUrl: cfgMcp.bridgeUrl || DEFAULT_BRIDGE_URL,
+      maxAgentSteps: cfgMcp.maxAgentSteps || DEFAULT_MAX_AGENT_STEPS
+    };
+    const bridgeUrlInput = BMUtil.el('input', { type: 'text', class: 'mono', value: bridgeCfg.bridgeUrl, placeholder: DEFAULT_BRIDGE_URL });
+    const maxStepsInput = BMUtil.el('input', { type: 'number', min: 1, max: 50, step: 1, value: bridgeCfg.maxAgentSteps });
+    const bridgeResult = BMUtil.el('div', { class: 'mcp-bridge-result small dim' });
+    const saveBridgeBtn = BMUtil.el('button', {
+      class: 'btn btn-primary btn-sm', text: 'Save bridge settings',
+      onclick: async () => {
+        try {
+          const saved = await saveBridgeSettings(window.Bridge, {
+            bridgeUrl: bridgeUrlInput.value,
+            maxAgentSteps: maxStepsInput.value
+          });
+          state.config.mcp = { ...(state.config.mcp || {}), ...saved };
+          bridgeUrlInput.value = saved.bridgeUrl;
+          maxStepsInput.value = saved.maxAgentSteps;
+          toast('MCP bridge settings saved', 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+      }
+    });
+    const testBridgeBtn = BMUtil.el('button', {
+      class: 'btn btn-ghost btn-sm', text: 'Test Connection',
+      onclick: async () => {
+        bridgeResult.textContent = 'Connecting…';
+        try {
+          const mcp = (window.Bridge && window.Bridge.mcp) || {};
+          if (typeof mcp.connect === 'function') await mcp.connect();
+          let listed = null;
+          if (typeof mcp.listTools === 'function') listed = await mcp.listTools();
+          else if (typeof mcp.tools === 'function') listed = { tools: await mcp.tools() };
+          const tools = Array.isArray(listed) ? listed : ((listed && listed.tools) || []);
+          const status = listed && listed.status;
+          bridgeResult.innerHTML = '';
+          bridgeResult.appendChild(BMUtil.el('div', { class: 'mcp-tool-line' }, [
+            BMUtil.el('span', { class: 'badge ' + (status && status.connected ? 'badge-on' : 'badge-off'), text: status && status.connected ? 'connected' : 'disconnected' }),
+            BMUtil.el('span', { text: ` ${tools.length} tool(s)` })
+          ]));
+          for (const t of tools) {
+            const fn = t && t.function ? t.function : t;
+            bridgeResult.appendChild(BMUtil.el('div', { class: 'mcp-tool-line mono small', text: '  ' + (fn.name || 'tool') + (fn.description ? ' — ' + fn.description : '') }));
+          }
+          if (!tools.length) bridgeResult.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No tools discovered.' }));
+        } catch (e) {
+          bridgeResult.textContent = 'Connection failed: ' + e.message;
+        }
+      }
+    });
+    box.appendChild(BMUtil.el('div', { class: 'mcp-bridge-section' }, [
+      BMUtil.el('h4', { text: 'MCP Bridge (tim-mcp-bridge)' }),
+      BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { text: 'Bridge URL' }), bridgeUrlInput,
+        BMUtil.el('span', { class: 'hint', text: 'Streamable HTTP endpoint. Default http://127.0.0.1:8765/mcp.' })
+      ]),
+      BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { text: 'Max agent steps' }), maxStepsInput,
+        BMUtil.el('span', { class: 'hint', text: 'Safety cap for tool-call rounds (default 12).' })
+      ]),
+      BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px' }, [saveBridgeBtn, testBridgeBtn]),
+      bridgeResult
+    ]));
+
     function addRow(server = {}) {
       const enabled = BMUtil.el('input', { type: 'checkbox', title: 'Enabled' });
       enabled.checked = server.enabled !== false;
@@ -485,6 +570,10 @@ const SettingsView = (() => {
 
   return { init };
 })();
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { SettingsView, normalizeBridgeSettings, saveBridgeSettings, DEFAULT_BRIDGE_URL, DEFAULT_MAX_AGENT_STEPS };
+}
 
 /* ---------- shared toast & modal ---------- */
 function toast(message, kind = 'info', ms = 3500) {

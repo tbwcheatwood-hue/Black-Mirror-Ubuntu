@@ -1,0 +1,137 @@
+'use strict';
+const { test, describe } = require('node:test');
+const assert = require('node:assert');
+
+const { AgentUI } = require('../renderer/js/views/chat');
+const {
+  normalizeBridgeSettings,
+  saveBridgeSettings,
+  DEFAULT_BRIDGE_URL,
+  DEFAULT_MAX_AGENT_STEPS
+} = require('../renderer/js/views/settings');
+
+describe('Agent Mode UI state', () => {
+  test('classifies read tools separately from write and exec tools', () => {
+    assert.equal(AgentUI.classifyTool('read_file', 'Read a file from disk'), 'read');
+    assert.equal(AgentUI.classifyTool('list_directory'), 'read');
+    assert.equal(AgentUI.classifyTool('search_workspace'), 'read');
+    assert.equal(AgentUI.classifyTool('write_file', 'Write a file'), 'write/exec');
+    assert.equal(AgentUI.classifyTool('delete_path'), 'write/exec');
+    assert.equal(AgentUI.classifyTool('run_shell', 'Run a shell command'), 'write/exec');
+    assert.equal(AgentUI.classifyTool('unknown_tool'), 'write/exec');
+    assert.equal(AgentUI.toolKind('readFile'), 'read');
+    assert.equal(AgentUI.toolKind('runCommand'), 'exec');
+  });
+
+  test('Allow Once moves a pending card to running, then complete', () => {
+    const state = AgentUI.createApprovalState({ id: 'call-1', name: 'read_file', args: { path: 'a.txt' } });
+    assert.equal(state.status, 'pending');
+    assert.equal(state.kind, 'read');
+    AgentUI.decideApproval(state, 'once');
+    assert.equal(state.status, 'running');
+    assert.equal(state.decision, 'once');
+    assert.equal(state.autoApproved, false);
+    AgentUI.completeApproval(state, 'file contents');
+    assert.equal(state.status, 'complete');
+    assert.equal(state.result, 'file contents');
+    assert.equal(state.error, null);
+  });
+
+  test('Auto-Approve Session marks the decision and later calls can be auto-approved', () => {
+    const state = AgentUI.createApprovalState({ id: 'call-2', name: 'write_file', args: {} });
+    AgentUI.decideApproval(state, 'always');
+    assert.equal(state.status, 'running');
+    assert.equal(state.decision, 'always');
+    assert.equal(state.autoApproved, true);
+    AgentUI.completeApproval(state, 'written');
+    assert.equal(state.status, 'complete');
+  });
+
+  test('Deny marks the card denied and completion does not overwrite it', () => {
+    const state = AgentUI.createApprovalState({ id: 'call-3', name: 'run_shell', args: { cmd: 'rm -rf /' } });
+    assert.equal(state.kind, 'exec');
+    AgentUI.decideApproval(state, 'deny');
+    assert.equal(state.status, 'denied');
+    assert.equal(state.decision, 'deny');
+    AgentUI.completeApproval(state, 'should not replace denial');
+    assert.equal(state.status, 'denied');
+    assert.equal(state.result, null);
+  });
+
+  test('tool errors are shown as error cards', () => {
+    const state = AgentUI.createApprovalState({ id: 'call-4', name: 'read_file', args: {} });
+    AgentUI.decideApproval(state, 'once');
+    AgentUI.completeApproval(state, 'permission denied', true);
+    assert.equal(state.status, 'error');
+    assert.equal(state.error, 'permission denied');
+  });
+
+  test('agent prompt includes the non-refusal instruction and active tool names', () => {
+    const prompt = AgentUI.buildAgentSystemPrompt([
+      { type: 'function', function: { name: 'read_file', description: 'Read a file' } },
+      { type: 'function', function: { name: 'run_shell', description: 'Run a command' } }
+    ], 'Base prompt');
+    assert.match(prompt, /Base prompt/);
+    assert.match(prompt, /You have live access to the user's local workspace through the provided MCP tools/);
+    assert.match(prompt, /Never claim you cannot create files or execute code/);
+    assert.match(prompt, /read_file/);
+    assert.match(prompt, /run_shell/);
+  });
+
+  test('raw MCP tools are wrapped in OpenAI function format', () => {
+    const tools = AgentUI.toOpenAITools([
+      { name: 'read_file', description: 'Read', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
+      { type: 'function', function: { name: 'already_openai', parameters: { type: 'object' } } }
+    ]);
+    assert.equal(tools.length, 2);
+    assert.deepEqual(tools[0], {
+      type: 'function',
+      function: {
+        name: 'read_file',
+        description: 'Read',
+        parameters: { type: 'object', properties: { path: { type: 'string' } } }
+      }
+    });
+    assert.equal(tools[1].function.name, 'already_openai');
+  });
+});
+
+describe('MCP bridge settings persistence', () => {
+  test('normalizes defaults and clamps the agent step cap', () => {
+    assert.deepEqual(normalizeBridgeSettings({}), {
+      bridgeUrl: DEFAULT_BRIDGE_URL,
+      maxAgentSteps: DEFAULT_MAX_AGENT_STEPS
+    });
+    assert.deepEqual(normalizeBridgeSettings({ bridgeUrl: ' http://127.0.0.1:9999/mcp ', maxAgentSteps: '7' }), {
+      bridgeUrl: 'http://127.0.0.1:9999/mcp',
+      maxAgentSteps: 7
+    });
+    assert.equal(normalizeBridgeSettings({ maxAgentSteps: 0 }).maxAgentSteps, 1);
+    assert.equal(normalizeBridgeSettings({ maxAgentSteps: 999 }).maxAgentSteps, 50);
+    assert.equal(normalizeBridgeSettings({ maxAgentSteps: 'nope' }).maxAgentSteps, 12);
+  });
+
+  test('rejects a bridge URL without http(s)', () => {
+    assert.throws(() => normalizeBridgeSettings({ bridgeUrl: 'ftp://127.0.0.1/mcp' }), /http:\/\/ or https:\/\//);
+  });
+
+  test('saves bridgeUrl and maxAgentSteps through the settings bridge', async () => {
+    const calls = [];
+    const bridge = {
+      setConfig: async (key, value) => { calls.push([key, value]); return value; }
+    };
+    const saved = await saveBridgeSettings(bridge, {
+      bridgeUrl: 'http://127.0.0.1:8765/mcp',
+      maxAgentSteps: 9
+    });
+    assert.deepEqual(saved, { bridgeUrl: 'http://127.0.0.1:8765/mcp', maxAgentSteps: 9 });
+    assert.deepEqual(calls, [
+      ['mcp.bridgeUrl', 'http://127.0.0.1:8765/mcp'],
+      ['mcp.maxAgentSteps', 9]
+    ]);
+  });
+
+  test('fails clearly when the settings bridge is unavailable', async () => {
+    await assert.rejects(() => saveBridgeSettings(null, {}), /Settings bridge is unavailable/);
+  });
+});
