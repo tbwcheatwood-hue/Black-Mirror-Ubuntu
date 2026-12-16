@@ -65,12 +65,19 @@
               <div id="composer-warn" class="composer-warn hidden"></div>
               <div class="composer-row">
                 <button id="btn-attach" class="btn btn-ghost" title="Attach text or image">📎</button>
-                <input id="attach-input" type="file" multiple class="hidden" accept=".txt,.md,.json,.csv,.py,.js,.ts,.log,.xml,.yaml,.yml,image/*" />
+                <input id="attach-input" type="file" multiple class="hidden" accept=".txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.c,.h,.cc,.cpp,.hpp,.cs,.java,.go,.rs,.rb,.php,.sh,.bash,.sql,.html,.htm,.css,.scss,.xml,.yaml,.yml,.toml,.ini,.cfg,.conf,.env,image/*" />
                 <textarea id="composer-input" rows="1" placeholder="Speak into the mirror…  (Enter to send, Shift+Enter for newline)"></textarea>
                 <button id="btn-send" class="btn btn-primary">Send</button>
                 <button id="btn-stop" class="btn btn-danger hidden">■ Stop</button>
               </div>
               <div id="attachments-preview" class="attachments-preview"></div>
+              <div id="context-budget" class="context-budget" title="Estimated token use of system prompt + attachments + chat history against the active context size">
+                <div class="context-budget-head">
+                  <span>Context budget</span>
+                  <span id="context-budget-text" class="mono">—</span>
+                </div>
+                <div class="context-budget-track"><div id="context-budget-fill" class="context-budget-fill"></div></div>
+              </div>
             </footer>
           </div>
           <aside class="chat-side glass">
@@ -297,6 +304,11 @@
             <div id="settings-chat"></div>
           </div>
           <div class="panel glass">
+            <h3>MCP tools</h3>
+            <div id="settings-mcp"></div>
+            <p class="dim small">Model Context Protocol servers add tools the model can call. Every call asks for approval in chat unless you choose Always Allow. Transport configs are stored locally in config.json.</p>
+          </div>
+          <div class="panel glass">
             <h3>Diagnostics</h3>
             <div id="settings-diag"></div>
           </div>
@@ -312,6 +324,8 @@
   <script src="vendor/highlight.min.js"></script>
   <script src="js/util.js"></script>
   <script src="js/streamclient.js"></script>
+  <script src="js/contextbudget.js"></script>
+  <script src="js/toolloop.js"></script>
   <script src="js/bridge.js"></script>
   <script src="js/markdown.js"></script>
   <script src="js/views/chat.js"></script>

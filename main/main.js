@@ -29,6 +29,7 @@ const { Diagnostics } = require('./diagnostics');
 const { JsonStore } = require('./core/store');
 const { PARAM_SCHEMA } = require('./engines/adapters');
 const { estimateMemory, assess } = require('./models/estimate');
+const { McpManager } = require('./mcp');
 
 // Prevent a second app instance (duplicate managed inference processes).
 const gotLock = app.requestSingleInstanceLock();
@@ -37,7 +38,7 @@ if (!gotLock) {
 }
 
 let win = null;
-let logger, bus, config, conversations, library, registry, installer, controller, monitor, benchStore, bench, lab, diagnostics, gateway;
+let logger, bus, config, conversations, library, registry, installer, controller, monitor, benchStore, bench, lab, diagnostics, gateway, mcp;
 let lastMonitorSample = null;
 
 function dataDir() {
@@ -53,6 +54,7 @@ function initCore() {
   bus = new Emitter();
   config = new Config(dd);
   conversations = new Conversations(dd, logger);
+  mcp = new McpManager(config, logger, { onEvent: e => send('mcp-event', e) });
   library = new ModelLibrary(dd, logger, {
     onDownload: p => send('library-download-progress', p)
   });
@@ -272,12 +274,22 @@ function registerIpc() {
   handle('chat:list', () => conversations.list());
   handle('chat:get', id => conversations.get(id));
   handle('chat:create', opts => conversations.create(opts || {}));
-  handle('chat:append', (id, msg) => conversations.appendMessage(id, msg));
+  handle('chat:append', (id, msg, opts) => conversations.appendMessage(id, msg, opts || {}));
   handle('chat:updateMessage', (id, msgId, patch) => conversations.updateMessage(id, msgId, patch));
+  handle('chat:editMessage', (id, msgId, patch, opts) => conversations.editMessage(id, msgId, patch, opts || {}));
+  handle('chat:selectVariant', (id, msgId, action) => conversations.selectVariant(id, msgId, action));
   handle('chat:truncateFrom', (id, msgId, opts) => conversations.truncateFrom(id, msgId, opts));
   handle('chat:setMeta', (id, patch) => conversations.setMeta(id, patch));
   handle('chat:remove', id => conversations.remove(id));
   handle('chat:search', q => conversations.search(q));
+
+  // ---- MCP tools ----
+  handle('mcp:list', () => mcp.list());
+  handle('mcp:refresh', () => mcp.refresh());
+  handle('mcp:tools', () => mcp.openAITools());
+  handle('mcp:callTool', (name, args) => mcp.callTool(name, args));
+  handle('mcp:setServers', servers => mcp.setServers(servers));
+  handle('mcp:setApproval', (name, allowed) => mcp.setApproval(name, allowed));
 
   // ---- benchmark ----
   handle('bench:results', () => bench.results());
@@ -374,6 +386,8 @@ function registerAppLifecycle() {
     }).catch(e => logger.warn('app', `library refresh failed: ${e.message}`));
     monitor.start();
     gateway.applyConfig().catch(e => logger.warn('app', `gateway start failed: ${e.message}`));
+    // Connect configured MCP servers without blocking window startup.
+    mcp.ensureReady().catch(e => logger.warn('mcp', `startup connection failed: ${e.message}`));
   });
 
   // Clean shutdown: stop every process WE started, save everything, exit.
@@ -386,6 +400,7 @@ function registerAppLifecycle() {
       logger.info('app', 'shutdown: stopping managed servers');
       if (gateway) await gateway.stop();
       await controller.stopAll('app-shutdown');
+      try { await mcp.closeAll(); } catch (_) { /* non-fatal */ }
       monitor.stop();
       logger.close();
     } catch (e) {

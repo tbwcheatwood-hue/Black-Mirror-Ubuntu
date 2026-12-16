@@ -49,6 +49,13 @@ class JsonStore {
     return value;
   }
 
+  /** Replace the whole stored object (used by index rebuilds). */
+  replace(value) {
+    this._data = value;
+    this.save();
+    return this._data;
+  }
+
   get(key, fallback) {
     const v = this.data[key];
     return v === undefined ? fallback : v;

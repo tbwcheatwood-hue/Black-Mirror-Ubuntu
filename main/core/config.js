@@ -48,6 +48,10 @@ const DEFAULTS = {
     vramWarnPct: 90,
     tempWarnC: 80
   },
+  mcp: {
+    servers: [],            // stdio/HTTP MCP servers (see main/mcp/manager.js)
+    approvals: {}           // "Always Allow" tool approvals by OpenAI tool name
+  },
   logging: { level: 'info' }
 };
 
@@ -70,15 +74,28 @@ class Config {
       this.store.data.gateway = structuredClone(DEFAULTS.gateway);
       this.store.save();
     } else {
-      let changed = false;
+      let gatewayChanged = false;
       for (const [k, v] of Object.entries(DEFAULTS.gateway)) {
         if (this.store.data.gateway[k] === undefined) {
           this.store.data.gateway[k] = structuredClone(v);
-          changed = true;
+          gatewayChanged = true;
         }
       }
-      if (changed) this.store.save();
+      if (gatewayChanged) this.store.save();
     }
+    // Ensure the MCP section exists for configs created before MCP support.
+    let changed = false;
+    if (!this.store.data.mcp || typeof this.store.data.mcp !== 'object') {
+      this.store.data.mcp = { servers: [], approvals: {} };
+      changed = true;
+    } else {
+      if (!Array.isArray(this.store.data.mcp.servers)) { this.store.data.mcp.servers = []; changed = true; }
+      if (!this.store.data.mcp.approvals || typeof this.store.data.mcp.approvals !== 'object' || Array.isArray(this.store.data.mcp.approvals)) {
+        this.store.data.mcp.approvals = {};
+        changed = true;
+      }
+    }
+    if (changed) this.store.save();
   }
 
   get data() { return this.store.data; }

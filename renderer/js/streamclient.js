@@ -26,6 +26,30 @@ class StreamClient {
     let usage = null;
     let stopped = false;
     let serverDone = false;
+    let finishReason = null;
+    const toolCallMap = new Map();
+    const mergeToolCall = (tc) => {
+      if (!tc || typeof tc !== 'object') return;
+      const idx = Number.isInteger(tc.index)
+        ? tc.index
+        : (tc.index != null && !Number.isNaN(Number(tc.index)) ? Number(tc.index) : toolCallMap.size);
+      let cur = toolCallMap.get(idx);
+      if (!cur) {
+        cur = { id: null, type: 'function', function: { name: '', arguments: '' } };
+        toolCallMap.set(idx, cur);
+      }
+      if (tc.id) cur.id = tc.id;
+      if (tc.type) cur.type = tc.type;
+      const fn = tc.function || {};
+      if (fn.name) cur.function.name += String(fn.name);
+      if (fn.arguments !== undefined && fn.arguments !== null) {
+        cur.function.arguments += typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments);
+      }
+      if (!fn.name && tc.name) cur.function.name += String(tc.name);
+      if (fn.arguments === undefined && tc.arguments !== undefined && tc.arguments !== null) {
+        cur.function.arguments += typeof tc.arguments === 'string' ? tc.arguments : JSON.stringify(tc.arguments);
+      }
+    };
 
     const thinking = opts.thinking
       || (opts.params && opts.params.thinkingMode)
@@ -42,6 +66,12 @@ class StreamClient {
     // the engine default untouched.
     // llama.cpp streams include usage only when explicitly requested.
     if (opts.engineFamily === 'llama.cpp') body.stream_options = { include_usage: true };
+    if (Array.isArray(opts.tools) && opts.tools.length) {
+      body.tools = opts.tools;
+      if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
+    } else if (opts.toolChoice !== undefined) {
+      body.tool_choice = opts.toolChoice;
+    }
     if (thinking === 'on') {
       body.think = true;
       body.chat_template_kwargs = { enable_thinking: true };
@@ -92,6 +122,14 @@ class StreamClient {
           if (j.error) throw new Error(j.error.message || 'engine error');
           const choice = (j.choices && j.choices[0]) || {};
           const delta = choice.delta || {};
+          if (choice.finish_reason) finishReason = choice.finish_reason;
+          if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+            if (firstTokenAt === null) firstTokenAt = Date.now();
+            for (const tc of delta.tool_calls) mergeToolCall(tc);
+          }
+          if (Array.isArray(choice.message && choice.message.tool_calls)) {
+            for (const tc of choice.message.tool_calls) mergeToolCall(tc);
+          }
           // reasoning channel: llama.cpp deepseek format / ollama
           const rChunk = delta.reasoning_content !== undefined ? delta.reasoning_content
             : (delta.reasoning !== undefined ? delta.reasoning : null);
@@ -157,6 +195,10 @@ class StreamClient {
     // Clamp to at least 1ms so instantaneous mock streams still yield a finite tps.
     const rawGenMs = firstTokenAt ? (Date.now() - firstTokenAt) : elapsedMs;
     const genElapsedMs = Math.max(rawGenMs > 0 ? rawGenMs : elapsedMs, 1);
+    const toolCalls = [...toolCallMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, tc]) => tc)
+      .filter(tc => tc.function && tc.function.name);
     return {
       content,
       reasoning: reasoning || null,
@@ -166,6 +208,8 @@ class StreamClient {
       tps: genTokens != null ? genTokens / (genElapsedMs / 1000) : null,
       stopped,
       serverDone,
+      finishReason,
+      toolCalls,
       thinkingMode: thinking
     };
   }
@@ -173,10 +217,15 @@ class StreamClient {
   /** Non-streaming helper (benchmarks, connection tests). */
   static async complete(opts) {
     const fetchImpl = opts.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+    const body = { model: opts.model || 'default', messages: opts.messages || [], stream: false, ...buildSampling(opts.params) };
+    if (Array.isArray(opts.tools) && opts.tools.length) {
+      body.tools = opts.tools;
+      if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
+    }
     const res = await fetchImpl(`${opts.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: opts.model || 'default', messages: opts.messages || [], stream: false, ...buildSampling(opts.params) }),
+      body: JSON.stringify(body),
       signal: opts.signal
     });
     if (!res.ok) throw new Error(`Request failed: HTTP ${res.status}`);
