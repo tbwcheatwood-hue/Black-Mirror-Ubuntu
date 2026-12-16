@@ -124,6 +124,237 @@ const AgentUI = (() => {
 
 if (typeof window !== 'undefined') window.AgentUI = AgentUI;
 
+/** Pure structured-output helpers (JSON Schema presets, validation, request shape). */
+const StructuredOutput = (() => {
+  const PRESETS = {
+    'json-object': {
+      label: 'JSON Object',
+      name: 'json_object',
+      strict: true,
+      schema: { type: 'object', additionalProperties: true }
+    },
+    'key-value': {
+      label: 'Key-Value Extraction',
+      name: 'key_value_extraction',
+      strict: true,
+      schema: {
+        type: 'object',
+        properties: {
+          pairs: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                key: { type: 'string' },
+                value: { type: 'string' }
+              },
+              required: ['key', 'value'],
+              additionalProperties: false
+            }
+          }
+        },
+        required: ['pairs'],
+        additionalProperties: false
+      }
+    },
+    'code-diff': {
+      label: 'Code Diff',
+      name: 'code_diff',
+      strict: true,
+      schema: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string' },
+          diff: { type: 'string' }
+        },
+        required: ['summary', 'diff'],
+        additionalProperties: false
+      }
+    }
+  };
+
+  function listPresets() {
+    return Object.entries(PRESETS).map(([id, p]) => ({ id, label: p.label, name: p.name, strict: p.strict, schema: p.schema }));
+  }
+
+  function preset(id) {
+    return PRESETS[id] || null;
+  }
+
+  function defaultState() {
+    return {
+      enabled: false,
+      mode: 'json_schema',
+      preset: 'custom',
+      schemaText: '',
+      grammarText: '',
+      name: 'black_mirror_output',
+      strict: true
+    };
+  }
+
+  function normalizeState(input) {
+    const base = defaultState();
+    const src = input && typeof input === 'object' ? input : {};
+    return {
+      enabled: !!src.enabled,
+      mode: src.mode === 'grammar' ? 'grammar' : 'json_schema',
+      preset: PRESETS[src.preset] ? src.preset : 'custom',
+      schemaText: typeof src.schemaText === 'string' ? src.schemaText : base.schemaText,
+      grammarText: typeof src.grammarText === 'string' ? src.grammarText : base.grammarText,
+      name: typeof src.name === 'string' && src.name.trim() ? src.name : base.name,
+      strict: src.strict !== false
+    };
+  }
+
+  function stripCodeFence(text) {
+    const raw = String(text == null ? '' : text).trim();
+    const m = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    return m ? m[1].trim() : raw;
+  }
+
+  function parseJsonOutput(text) {
+    const raw = stripCodeFence(text);
+    if (!raw) return { ok: false, value: null, error: 'No JSON output yet' };
+    try {
+      return { ok: true, value: JSON.parse(raw), error: null };
+    } catch (e) {
+      return { ok: false, value: null, error: e.message || 'Invalid JSON' };
+    }
+  }
+
+  function sameJson(a, b) {
+    try { return JSON.stringify(a) === JSON.stringify(b); } catch (_) { return false; }
+  }
+
+  /** Minimal dependency-free JSON Schema validation for live output feedback. */
+  function validateSchema(value, schema, path = '$') {
+    const errors = [];
+    if (schema === true || schema == null) return errors;
+    if (schema === false) { errors.push(`${path}: no value is allowed`); return errors; }
+    if (typeof schema !== 'object' || Array.isArray(schema)) return errors;
+    const typeOf = v => {
+      if (v === null) return 'null';
+      if (Array.isArray(v)) return 'array';
+      if (typeof v === 'number') return Number.isInteger(v) ? 'integer' : 'number';
+      return typeof v;
+    };
+    if (schema.type) {
+      const allowed = Array.isArray(schema.type) ? schema.type : [schema.type];
+      const actual = typeOf(value);
+      const match = allowed.some(t => t === actual || (t === 'number' && actual === 'integer'));
+      if (!match) {
+        errors.push(`${path}: expected ${allowed.join(' | ')}, got ${actual}`);
+        return errors;
+      }
+    }
+    if (Array.isArray(schema.enum) && !schema.enum.some(v => sameJson(v, value))) {
+      errors.push(`${path}: value is not one of the allowed enum values`);
+    }
+    if (typeof value === 'string') {
+      if (schema.minLength != null && value.length < Number(schema.minLength)) errors.push(`${path}: shorter than minLength ${schema.minLength}`);
+      if (schema.maxLength != null && value.length > Number(schema.maxLength)) errors.push(`${path}: longer than maxLength ${schema.maxLength}`);
+    }
+    if (typeof value === 'number') {
+      if (schema.minimum != null && value < Number(schema.minimum)) errors.push(`${path}: below minimum ${schema.minimum}`);
+      if (schema.maximum != null && value > Number(schema.maximum)) errors.push(`${path}: above maximum ${schema.maximum}`);
+    }
+    if (Array.isArray(value)) {
+      if (schema.minItems != null && value.length < Number(schema.minItems)) errors.push(`${path}: fewer than minItems ${schema.minItems}`);
+      if (schema.maxItems != null && value.length > Number(schema.maxItems)) errors.push(`${path}: more than maxItems ${schema.maxItems}`);
+      if (schema.items && typeof schema.items === 'object') {
+        value.forEach((item, i) => errors.push(...validateSchema(item, schema.items, `${path}[${i}]`)));
+      }
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const required = Array.isArray(schema.required) ? schema.required : [];
+      for (const key of required) {
+        if (!Object.prototype.hasOwnProperty.call(value, key)) errors.push(`${path}.${key}: required property is missing`);
+      }
+      const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
+      for (const [key, val] of Object.entries(value)) {
+        if (props[key]) {
+          errors.push(...validateSchema(val, props[key], `${path}.${key}`));
+        } else if (schema.additionalProperties === false) {
+          errors.push(`${path}.${key}: additional property is not allowed`);
+        } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+          errors.push(...validateSchema(val, schema.additionalProperties, `${path}.${key}`));
+        }
+      }
+    }
+    return errors;
+  }
+
+  function validateJsonOutput(text, schema) {
+    const parsed = parseJsonOutput(text);
+    if (!parsed.ok) return { ok: false, value: null, error: parsed.error, errors: [parsed.error] };
+    let schemaObj = schema;
+    if (typeof schema === 'string' && schema.trim()) {
+      try { schemaObj = JSON.parse(schema); } catch (e) {
+        return { ok: false, value: parsed.value, error: `Invalid schema: ${e.message}`, errors: [`Invalid schema: ${e.message}`] };
+      }
+    }
+    const errors = schemaObj && typeof schemaObj === 'object' ? validateSchema(parsed.value, schemaObj) : [];
+    return {
+      ok: errors.length === 0,
+      value: parsed.value,
+      error: errors.length ? errors[0] : null,
+      errors
+    };
+  }
+
+  function buildRequest(rawState) {
+    const s = normalizeState(rawState);
+    if (!s.enabled) return { opts: null, summary: 'Off', error: null };
+    if (s.mode === 'grammar') {
+      const grammar = s.grammarText.trim();
+      if (!grammar) return { opts: null, summary: 'GBNF Grammar', error: 'Enter a GBNF grammar before sending' };
+      return { opts: { grammar }, summary: 'GBNF Grammar', error: null };
+    }
+    const schemaText = s.schemaText.trim();
+    if (!schemaText) return { opts: null, summary: 'JSON Schema', error: 'Enter a JSON Schema before sending' };
+    let schema;
+    try { schema = JSON.parse(schemaText); } catch (e) {
+      return { opts: null, summary: 'JSON Schema', error: `Invalid JSON Schema: ${e.message}` };
+    }
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+      return { opts: null, summary: 'JSON Schema', error: 'JSON Schema must be a JSON object' };
+    }
+    return {
+      opts: { jsonSchema: schema, jsonSchemaName: s.name, strict: s.strict, responseFormat: 'json_schema' },
+      summary: 'JSON Schema',
+      error: null
+    };
+  }
+
+  function applyPreset(id) {
+    const p = PRESETS[id];
+    if (!p) return null;
+    return {
+      mode: 'json_schema',
+      preset: id,
+      schemaText: JSON.stringify(p.schema, null, 2),
+      name: p.name,
+      strict: p.strict
+    };
+  }
+
+  return {
+    PRESETS,
+    listPresets,
+    preset,
+    defaultState,
+    normalizeState,
+    parseJsonOutput,
+    validateSchema,
+    validateJsonOutput,
+    buildRequest,
+    applyPreset
+  };
+})();
+
+if (typeof window !== 'undefined') window.StructuredOutput = StructuredOutput;
+
 const ChatView = (() => {
   const $ = id => document.getElementById(id);
   const TEXT_EXT = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|py|js|mjs|cjs|ts|tsx|jsx|c|h|cc|cpp|hpp|cs|java|go|rs|rb|php|sh|bash|zsh|sql|html|htm|css|scss|xml|yaml|yml|toml|ini|cfg|conf|env|dockerfile|makefile)$/i;
@@ -138,6 +369,7 @@ const ChatView = (() => {
     agentApprovalCards: new Map(),
     agentToolHost: null,
     mcpBridge: { connected: false, connecting: false, toolCount: 0, serverName: null, lastError: null, url: 'http://127.0.0.1:8790/mcp' },
+    structured: StructuredOutput.defaultState(),
     windowStart: null, windowEnd: null
   };
   const WINDOW_SIZE = 80;
@@ -154,6 +386,7 @@ const ChatView = (() => {
 
   async function init() {
     wireComposer();
+    wireStructuredDrawer();
     wireSide();
     wireDropZone();
     try { state.config = await window.Bridge.getConfig(); } catch (_) { state.config = null; }
@@ -371,6 +604,13 @@ const ChatView = (() => {
     if (m.role === 'assistant' && thinkingEnabled() && parsed.reasoning) {
       wrap.appendChild(renderThinking(parsed.reasoning, m));
     }
+    if (m.role === 'assistant' && !live) {
+      const schema = structuredSchemaForValidation();
+      if (schema) {
+        const badge = structuredValidationElement(parsed.content, schema);
+        if (badge) wrap.appendChild(badge);
+      }
+    }
     const trace = m.toolCalls || m.tool_calls;
     if (m.role === 'assistant' && Array.isArray(trace) && trace.length) {
       wrap.appendChild(renderToolTrace(trace));
@@ -563,6 +803,187 @@ const ChatView = (() => {
     const base = state.convMessages.slice(0, idx);
     if (!base.some(x => x.role === 'user')) return;
     await generate({ variantOf: m.id, baseMessages: base });
+  }
+
+  /* ---------- structured output drawer ---------- */
+  function structuredSchemaForValidation() {
+    const s = state.structured;
+    if (!s || !s.enabled || s.mode !== 'json_schema') return null;
+    const text = String(s.schemaText || '').trim();
+    if (!text) return null;
+    try {
+      const schema = JSON.parse(text);
+      return schema && typeof schema === 'object' && !Array.isArray(schema) ? schema : null;
+    } catch (_) { return null; }
+  }
+
+  function structuredValidationElement(text, schema) {
+    if (!schema) return null;
+    const res = StructuredOutput.validateJsonOutput(text, schema);
+    const el = BMUtil.el('div', { class: 'structured-validation small ' + (res.ok ? 'valid' : 'invalid') });
+    el.textContent = res.ok ? '✓ Valid JSON' : '✕ Invalid JSON: ' + (res.error || 'parse error');
+    return el;
+  }
+
+  function updateStructuredValidationBadge(el, text, schema) {
+    if (!el || !schema) return;
+    const res = StructuredOutput.validateJsonOutput(text, schema);
+    el.className = 'structured-validation small ' + (res.ok ? 'valid' : 'invalid');
+    el.textContent = res.ok ? '✓ Valid JSON' : '✕ Invalid JSON: ' + (res.error || 'parse error');
+  }
+
+  function persistStructured() {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('bm-structured-output', JSON.stringify(state.structured));
+      }
+    } catch (_) { /* storage is optional */ }
+  }
+
+  function syncStructuredUi() {
+    const enable = $('structured-enable');
+    const modeSel = $('structured-mode');
+    const presetSel = $('structured-preset');
+    const nameInput = $('structured-name');
+    const strictCheck = $('structured-strict');
+    const schemaArea = $('structured-schema');
+    const grammarArea = $('structured-grammar');
+    const schemaSection = $('structured-schema-section');
+    const grammarSection = $('structured-grammar-section');
+    const badge = $('structured-summary-badge');
+    const configStatus = $('structured-config-status');
+    const s = state.structured;
+    if (enable) enable.checked = !!s.enabled;
+    if (modeSel) modeSel.value = s.mode;
+    if (presetSel) { presetSel.value = s.preset; presetSel.disabled = s.mode !== 'json_schema'; }
+    if (nameInput) { nameInput.value = s.name; nameInput.disabled = s.mode !== 'json_schema'; }
+    if (strictCheck) { strictCheck.checked = s.strict; strictCheck.disabled = s.mode !== 'json_schema'; }
+    if (schemaArea) schemaArea.value = s.schemaText;
+    if (grammarArea) grammarArea.value = s.grammarText;
+    if (schemaSection) schemaSection.classList.toggle('hidden', s.mode !== 'json_schema');
+    if (grammarSection) grammarSection.classList.toggle('hidden', s.mode !== 'grammar');
+    if (badge) {
+      badge.textContent = !s.enabled ? 'Off' : (s.mode === 'grammar' ? 'GBNF Grammar' : 'JSON Schema');
+      badge.className = 'badge ' + (!s.enabled ? 'badge-off' : 'badge-on');
+    }
+    if (configStatus) {
+      if (!s.enabled) {
+        configStatus.textContent = 'Structured output is off. JSON Schema uses OpenAI response_format; GBNF is sent as llama.cpp grammar.';
+        configStatus.className = 'small dim';
+      } else {
+        const req = StructuredOutput.buildRequest({ ...s, enabled: true });
+        configStatus.textContent = req.error || `Ready: ${req.summary} will be attached to the next request.`;
+        configStatus.className = 'small ' + (req.error ? 'model-err' : 'structured-ready');
+      }
+    }
+  }
+
+  function wireStructuredDrawer() {
+    const composer = document.querySelector('.composer');
+    if (!composer || $('structured-drawer')) { syncStructuredUi(); return; }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const saved = JSON.parse(localStorage.getItem('bm-structured-output') || 'null');
+        if (saved) state.structured = StructuredOutput.normalizeState(saved);
+      }
+    } catch (_) { /* ignore invalid persisted state */ }
+
+    const drawer = BMUtil.el('details', { id: 'structured-drawer', class: 'structured-drawer' });
+    const badge = BMUtil.el('span', { id: 'structured-summary-badge', class: 'badge badge-off', text: 'Off' });
+    drawer.appendChild(BMUtil.el('summary', {}, [
+      BMUtil.el('span', { text: 'Structured Output' }),
+      badge
+    ]));
+    const body = BMUtil.el('div', { class: 'structured-body' });
+    const enable = BMUtil.el('input', { type: 'checkbox', id: 'structured-enable' });
+    body.appendChild(BMUtil.el('label', { class: 'check' }, [enable, BMUtil.el('span', { text: 'Attach structured output to chat requests' })]));
+
+    const modeSel = BMUtil.el('select', { id: 'structured-mode' }, [
+      BMUtil.el('option', { value: 'json_schema', text: 'JSON Schema (OpenAI response_format)' }),
+      BMUtil.el('option', { value: 'grammar', text: 'GBNF Grammar (llama.cpp grammar)' })
+    ]);
+    const presetSel = BMUtil.el('select', { id: 'structured-preset' }, [
+      BMUtil.el('option', { value: 'custom', text: 'Custom' }),
+      ...StructuredOutput.listPresets().map(p => BMUtil.el('option', { value: p.id, text: p.label }))
+    ]);
+    const nameInput = BMUtil.el('input', { type: 'text', id: 'structured-name', placeholder: 'schema name', spellcheck: 'false' });
+    const strictCheck = BMUtil.el('input', { type: 'checkbox', id: 'structured-strict' });
+
+    const controls = BMUtil.el('div', { class: 'structured-controls' }, [
+      BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Mode' }), modeSel]),
+      BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Preset' }), presetSel]),
+      BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Schema name' }), nameInput]),
+      BMUtil.el('label', { class: 'check structured-strict' }, [strictCheck, BMUtil.el('span', { text: 'Strict schema' })])
+    ]);
+    body.appendChild(controls);
+
+    const schemaArea = BMUtil.el('textarea', { id: 'structured-schema', rows: '6', spellcheck: 'false', placeholder: '{\n  "type": "object",\n  "properties": {}\n}' });
+    const grammarArea = BMUtil.el('textarea', { id: 'structured-grammar', rows: '5', spellcheck: 'false', placeholder: 'root ::= "yes" | "no"' });
+    const schemaSection = BMUtil.el('div', { id: 'structured-schema-section', class: 'structured-section' }, [
+      BMUtil.el('label', {}, [BMUtil.el('span', { text: 'JSON Schema' }), schemaArea])
+    ]);
+    const grammarSection = BMUtil.el('div', { id: 'structured-grammar-section', class: 'structured-section hidden' }, [
+      BMUtil.el('label', {}, [BMUtil.el('span', { text: 'GBNF grammar' }), grammarArea])
+    ]);
+    body.appendChild(schemaSection);
+    body.appendChild(grammarSection);
+    const configStatus = BMUtil.el('div', { id: 'structured-config-status', class: 'small dim' });
+    const resetBtn = BMUtil.el('button', {
+      class: 'btn btn-ghost btn-sm', type: 'button', text: 'Reset structured output',
+      onclick: () => {
+        state.structured = StructuredOutput.defaultState();
+        persistStructured();
+        syncStructuredUi();
+      }
+    });
+    body.appendChild(BMUtil.el('div', { class: 'structured-footer' }, [configStatus, resetBtn]));
+    drawer.appendChild(body);
+
+    enable.addEventListener('change', () => {
+      state.structured.enabled = !!enable.checked;
+      persistStructured();
+      syncStructuredUi();
+    });
+    modeSel.addEventListener('change', () => {
+      state.structured.mode = modeSel.value === 'grammar' ? 'grammar' : 'json_schema';
+      persistStructured();
+      syncStructuredUi();
+    });
+    presetSel.addEventListener('change', () => {
+      const id = presetSel.value;
+      state.structured.preset = id;
+      if (id !== 'custom') {
+        const applied = StructuredOutput.applyPreset(id);
+        if (applied) Object.assign(state.structured, applied);
+      }
+      persistStructured();
+      syncStructuredUi();
+    });
+    schemaArea.addEventListener('input', () => {
+      state.structured.schemaText = schemaArea.value;
+      if (state.structured.preset !== 'custom') state.structured.preset = 'custom';
+      persistStructured();
+      syncStructuredUi();
+    });
+    grammarArea.addEventListener('input', () => {
+      state.structured.grammarText = grammarArea.value;
+      persistStructured();
+      syncStructuredUi();
+    });
+    nameInput.addEventListener('input', () => {
+      state.structured.name = nameInput.value;
+      persistStructured();
+      syncStructuredUi();
+    });
+    strictCheck.addEventListener('change', () => {
+      state.structured.strict = !!strictCheck.checked;
+      persistStructured();
+      syncStructuredUi();
+    });
+
+    const anchor = composer.querySelector('.context-budget');
+    composer.insertBefore(drawer, anchor || null);
+    syncStructuredUi();
   }
 
   /* ---------- composer ---------- */
@@ -968,6 +1389,13 @@ const ChatView = (() => {
   async function generate(opts = {}) {
     const server = activeServer();
     if (!server || !state.current) return;
+    let structuredOpts = null;
+    if (state.structured && state.structured.enabled) {
+      const req = StructuredOutput.buildRequest(state.structured);
+      if (req.error) { toast(req.error, 'warn'); return; }
+      structuredOpts = req.opts;
+    }
+    const structuredSchema = structuredOpts && structuredOpts.jsonSchema ? structuredOpts.jsonSchema : null;
     const baseMessages = Array.isArray(opts.baseMessages) ? opts.baseMessages : state.convMessages;
     const modelLabel = serverModelLabel(server);
     const messages = buildApiMessages(baseMessages);
@@ -979,6 +1407,10 @@ const ChatView = (() => {
     bubble.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span>';
     const liveTools = BMUtil.el('div', { class: 'msg-tools' });
     live.appendChild(liveTools);
+    const liveValidation = structuredSchema
+      ? BMUtil.el('div', { class: 'structured-validation small', text: '… validating JSON' })
+      : null;
+    if (liveValidation) live.appendChild(liveValidation);
 
     if (modelLabel && state.current && !convModelLabel(state.current)) {
       try {
@@ -1036,6 +1468,7 @@ const ChatView = (() => {
         bubble.innerHTML = '';
         bubble.appendChild(BMMarkdown.render(streamed));
         bubble.appendChild(BMUtil.el('span', { class: 'stream-cursor' }));
+        if (liveValidation) updateStructuredValidationBadge(liveValidation, streamed, structuredSchema);
         box.scrollTop = box.scrollHeight;
       }
     });
@@ -1087,6 +1520,7 @@ const ChatView = (() => {
         thinking: thinkingMode,
         engineFamily: server.family || null,
         tools: roundTools,
+        ...(structuredOpts || {}),
         signal: state.abort.signal,
         onDelta,
         onReasoning
@@ -1379,5 +1813,5 @@ const ChatView = (() => {
 })();
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { ChatView, AgentUI };
+  module.exports = { ChatView, AgentUI, StructuredOutput };
 }
