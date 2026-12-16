@@ -13,6 +13,32 @@
  */
 const { findExecutable, findInstalledBinary } = require('../core/util');
 
+/** Split a CLI flag string, honouring simple single/double quotes. */
+function splitArgs(text) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) { quote = null; continue; }
+      if (ch === '\\' && i + 1 < s.length) { cur += s[++i]; continue; }
+      cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+    } else if (ch === '\\' && i + 1 < s.length) {
+      cur += s[++i];
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
 /**
  * Parameter schema shared by all engines (used to build the Settings UI).
  * Each field: id, label, type, min, max, step, default, engineKey.
@@ -105,6 +131,11 @@ class LlamaCppAdapter {
     const p = params || {};
     const num = (v, dflt) => (typeof v === 'number' && !isNaN(v) ? v : dflt);
     const args = ['-m', modelPath, '--host', network.bind, '--port', String(network.port)];
+    // Default flags registered with a custom binary apply before explicit
+    // profile flags, so a user's launch/profile parameters can override them.
+    if (this.installed && this.installed.customDefaultFlags) {
+      args.push(...splitArgs(this.installed.customDefaultFlags));
+    }
     const jinja = this._flag('jinja', '--jinja');
     if (jinja) args.push(...jinja);
 
@@ -244,7 +275,11 @@ class OllamaAdapter {
     throw new EngineError('Ollama not found. Install it (Inference Engines → Install) or set a custom path.', 'binary-missing');
   }
 
-  buildServerArgs() { return ['serve']; }
+  buildServerArgs() {
+    const args = ['serve'];
+    if (this.installed && this.installed.customDefaultFlags) args.push(...splitArgs(this.installed.customDefaultFlags));
+    return args;
+  }
 
   /**
    * Isolate a Black Mirror-managed Ollama from any system install.
@@ -326,6 +361,7 @@ class LemonadeAdapter {
   buildServerArgs(modelName, params, network) {
     const args = ['serve'];
     if (network && network.port) args.push('--port', String(network.port));
+    if (this.installed && this.installed.customDefaultFlags) args.push(...splitArgs(this.installed.customDefaultFlags));
     if (network && network.bind && network.bind !== '127.0.0.1') args.push('--host', network.bind);
     if (params && params.extraArgs) {
       for (const a of String(params.extraArgs).split(/\s+/).filter(Boolean)) args.push(a);
@@ -442,4 +478,4 @@ function createAdapter(descriptor, installed, capabilities) {
   return new Cls(descriptor, installed, capabilities);
 }
 
-module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES };
+module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES, splitArgs };

@@ -198,9 +198,12 @@ class EngineInstaller {
       if (this.logger) this.logger.info('installer', `${engineId} ${resolvedTag} already installed`);
       return { tag: resolvedTag, via: resolved.via, dir: existing.dir, alreadyInstalled: true };
     }
-    const dir = path.join(this.registry.enginesDir, engineId, resolvedTag);
-    fs.rmSync(dir, { recursive: true, force: true });
-    fs.mkdirSync(dir, { recursive: true });
+    const engineDir = path.join(this.registry.enginesDir, engineId);
+    const dir = path.join(engineDir, resolvedTag);
+    // Never delete a target version directory before the replacement has been
+    // downloaded, extracted and validated. Previous versions stay on disk for
+    // rollback; the staging tree is swapped in only after validation passes.
+    fs.mkdirSync(engineDir, { recursive: true });
 
     if (d.install.type === 'github-release-zip') {
       const asset = await this.resolveAsset(d, resolvedTag, resolved.recentTags || []);
@@ -235,11 +238,11 @@ class EngineInstaller {
       const finalDir = path.join(this.registry.enginesDir, engineId, finalTag);
       const existingFinal = fs.existsSync(finalDir);
       if (existingFinal) {
-        // Re-install/update: keep the old tree until the new one is in place.
-        fs.renameSync(finalDir, `${finalDir}.old-${Date.now()}`);
+        // Re-install/update of the same tag: keep the previous known-good tree
+        // intact under a versioned backup directory for manual recovery.
+        fs.renameSync(finalDir, `${finalDir}.prev-${Date.now()}`);
       }
       if (staging !== finalDir) fs.renameSync(staging, finalDir);
-      if (finalDir !== dir) fs.rmSync(dir, { recursive: true, force: true });
       this.registry.registerVersion(engineId, finalTag, finalDir, { activate: true });
       if (this.logger) this.logger.info('installer', `${engineId} ${finalTag} installed+validated at ${finalDir} (tag via ${resolved.via}, asset via ${asset.via})`);
       return { tag: finalTag, dir: finalDir, via: { tag: resolved.via, asset: asset.via }, alreadyInstalled: false, validated: true };
@@ -260,6 +263,7 @@ class EngineInstaller {
       return { tag: resolvedTag, dir: tmp, needsManualInstall: true };
     }
 
+    fs.mkdirSync(dir, { recursive: true });
     this.registry.registerVersion(engineId, resolvedTag, dir, { activate: true });
     if (this.logger) this.logger.info('installer', `${engineId} ${resolvedTag} installed at ${dir}`);
     return { tag: resolvedTag, dir, via: { tag: resolved.via }, alreadyInstalled: false };

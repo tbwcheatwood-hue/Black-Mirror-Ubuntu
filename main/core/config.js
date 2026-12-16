@@ -28,6 +28,10 @@ const DEFAULTS = {
   },
   benchmark: { promptTokens: 512, genTokens: 128, reps: 2 },
   monitor: { intervalMs: 2000 },
+  daemon: {
+    host: '127.0.0.1',      // loopback only by default
+    port: 8788              // headless daemon RPC/API port
+  },
   logging: { level: 'info' }
 };
 
@@ -40,11 +44,23 @@ class Config {
 
   /** v1.0.0 → v1.1.0: thinkingMode bool → 'auto'|'on'|'off' enum. */
   _migrate() {
+    let changed = false;
     const p = this.store.data.params;
     if (p && typeof p.thinkingMode === 'boolean') {
       p.thinkingMode = p.thinkingMode ? 'on' : 'auto';
-      this.store.save();
+      changed = true;
     }
+    if (this.store.data.daemon === undefined || this.store.data.daemon === null) {
+      this.store.data.daemon = { ...DEFAULTS.daemon };
+      changed = true;
+    } else if (typeof this.store.data.daemon === 'object') {
+      const merged = { ...DEFAULTS.daemon, ...this.store.data.daemon };
+      if (JSON.stringify(merged) !== JSON.stringify(this.store.data.daemon)) {
+        this.store.data.daemon = merged;
+        changed = true;
+      }
+    }
+    if (changed) this.store.save();
   }
 
   get data() { return this.store.data; }
@@ -85,6 +101,8 @@ class Config {
   }
 
   network() { return { ...DEFAULTS.network, ...(this.store.data.network || {}) }; }
+
+  daemon() { return { ...DEFAULTS.daemon, ...(this.store.data.daemon || {}) }; }
 
   markFirstRunDone() {
     this.store.data.firstRunDone = true;

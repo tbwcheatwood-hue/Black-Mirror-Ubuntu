@@ -11,6 +11,7 @@ const SettingsView = (() => {
     renderParams();
     renderChat();
     renderDiag();
+    await renderDaemon();
   }
 
   function renderNetwork() {
@@ -99,6 +100,80 @@ const SettingsView = (() => {
       await window.Bridge.setConfig('logging.level', sel.value);
       toast('Log level saved (applies on next start)', 'ok');
     } }));
+  }
+
+  async function renderDaemon() {
+    let box = $('settings-daemon');
+    if (!box) {
+      const layout = document.querySelector('.settings-layout');
+      if (!layout) return;
+      box = BMUtil.el('div', { id: 'settings-daemon' });
+      layout.appendChild(BMUtil.el('div', { class: 'panel glass' }, [
+        BMUtil.el('h3', { text: 'Headless daemon (systemd user service)' }),
+        box
+      ]));
+    }
+    box.innerHTML = '';
+    let st;
+    try {
+      if (!window.Bridge.daemon) throw new Error('Daemon controls are unavailable in this bridge');
+      st = await window.Bridge.daemon.status();
+    } catch (err) {
+      box.appendChild(BMUtil.el('div', { class: 'model-err', text: 'Daemon status unavailable: ' + err.message }));
+      return;
+    }
+    const modeText = st.attached
+      ? `attached to daemon ${st.daemon && st.daemon.url ? st.daemon.url : ''}`.trim()
+      : (st.daemon ? `daemon ${st.daemon.url || ''}`.trim() : 'embedded backend (this window owns the servers)');
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Current mode' }),
+      BMUtil.el('span', { class: 'mono small', text: modeText }),
+      BMUtil.el('span', { class: 'hint', text: st.attached ? 'This window is using the running daemon. Closing the window leaves the daemon and its servers running.' : 'Start the systemd user service and restart Black Mirror to attach the GUI to the background daemon instead of spawning servers from the window.' })
+    ]));
+    if (!st.supported) {
+      box.appendChild(BMUtil.el('div', { class: 'small dim', text: 'Background service mode needs Linux with systemd user services.' }));
+      return;
+    }
+    const summary = [
+      st.installed ? 'unit installed' : 'unit not installed',
+      `service: ${st.state || (st.active ? 'active' : 'inactive')}`,
+      `enabled: ${st.enabledState || (st.enabled ? 'enabled' : 'disabled')}`
+    ].join(' · ');
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Service status' }),
+      BMUtil.el('span', { class: `mono small ${st.active ? '' : 'dim'}`, text: summary }),
+      BMUtil.el('span', { class: 'hint mono', text: st.unitFile || '' }),
+      st.error ? BMUtil.el('span', { class: 'hint', style: 'color:var(--warn)', text: st.error }) : null
+    ]));
+    const daemonCfg = (state.config && state.config.daemon) || { host: '127.0.0.1', port: 8788 };
+    box.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Daemon bind / RPC port' }),
+      BMUtil.el('span', { class: 'mono small', text: `${daemonCfg.host || '127.0.0.1'}:${daemonCfg.port || 8788}` }),
+      BMUtil.el('span', { class: 'hint', text: 'Edit daemon.host and daemon.port in config.json before installing the service, then reinstall the unit to update ExecStart.' })
+    ]));
+    const runAction = async (action, label) => {
+      try {
+        const r = await window.Bridge.daemon.service(action);
+        toast(`${label} completed${r && r.state ? ' — ' + r.state : ''}`, 'ok');
+        await renderDaemon();
+      } catch (err) { toast(err.message, 'err'); }
+    };
+    const btnRow = BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' });
+    const addBtn = (action, text, cls) => {
+      const b = BMUtil.el('button', { class: `btn ${cls || 'btn-ghost'} btn-sm`, text, onclick: () => runAction(action, text) });
+      if (!st.available) b.disabled = true;
+      btnRow.appendChild(b);
+    };
+    addBtn('install', 'Install user unit', 'btn-primary');
+    addBtn('enable', 'Enable at login');
+    addBtn('start', 'Start daemon', 'btn-primary');
+    addBtn('stop', 'Stop daemon');
+    addBtn('restart', 'Restart');
+    addBtn('status', 'Refresh status');
+    box.appendChild(btnRow);
+    if (!st.available) {
+      box.appendChild(BMUtil.el('p', { class: 'hint', text: st.error || 'systemctl --user is not available in this session.' }));
+    }
   }
 
   return { init };
