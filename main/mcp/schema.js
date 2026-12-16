@@ -44,8 +44,67 @@ const KEEP_FORMATS = new Set([
   'uuid'
 ]);
 
+const READ_WORDS = new Set([
+  'read', 'list', 'search', 'find', 'get', 'stat', 'tree', 'grep', 'open',
+  'view', 'show', 'inspect', 'fetch', 'query', 'glob', 'ls', 'cat', 'head',
+  'tail', 'describe', 'info'
+]);
+const EXEC_WORDS = new Set([
+  'run', 'exec', 'execute', 'shell', 'command', 'bash', 'sh', 'terminal',
+  'spawn', 'kill', 'chmod', 'chown', 'sudo', 'process'
+]);
+const WRITE_WORDS = new Set([
+  'write', 'edit', 'create', 'delete', 'remove', 'move', 'rename', 'mkdir',
+  'rmdir', 'patch', 'append', 'update', 'save', 'copy', 'cp', 'mv', 'rm',
+  'touch', 'apply', 'install', 'uninstall', 'upload', 'download', 'set',
+  'put', 'post', 'send', 'push'
+]);
+
 function isPlainObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function tokensFor(name, description) {
+  return `${name || ''} ${description || ''}`
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/**
+ * Classify a tool as read, write or exec for UI safety badges.
+ * MCP annotations win when present; destructive tools are never read-only.
+ * Unknown tools are treated as mutating (write).
+ */
+function toolKind(toolOrName, description = '', annotations = {}) {
+  let name = toolOrName;
+  let desc = description;
+  let hints = annotations;
+  if (isPlainObject(toolOrName)) {
+    name = toolOrName.name;
+    desc = toolOrName.description;
+    hints = toolOrName.annotations || annotations;
+  }
+  const ann = isPlainObject(hints) ? hints : {};
+  const destructive = ann.destructiveHint !== undefined ? ann.destructiveHint : ann.destructive_hint;
+  const readOnly = ann.readOnlyHint !== undefined ? ann.readOnlyHint : ann.read_only_hint;
+  const tokens = tokensFor(name, desc);
+  const inferredExec = tokens.some(t => EXEC_WORDS.has(t));
+  const inferredWrite = tokens.some(t => WRITE_WORDS.has(t));
+  const inferredRead = tokens.some(t => READ_WORDS.has(t));
+
+  if (destructive === true) return inferredExec ? 'exec' : 'write';
+  if (readOnly === true) return 'read';
+  if (readOnly === false) return inferredExec ? 'exec' : 'write';
+  if (inferredExec) return 'exec';
+  if (inferredWrite) return 'write';
+  if (inferredRead) return 'read';
+  return 'write';
+}
+
+function classifyTool(toolOrName, description = '', annotations = {}) {
+  return toolKind(toolOrName, description, annotations) === 'read' ? 'read' : 'write/exec';
 }
 
 /** Make a name that OpenAI/llama.cpp accepts, while staying readable. */
@@ -175,5 +234,7 @@ module.exports = {
   sanitizeToolName,
   sanitizeSchema,
   mcpToolToOpenAI,
-  translateTools
+  translateTools,
+  toolKind,
+  classifyTool
 };

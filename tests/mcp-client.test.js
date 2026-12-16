@@ -14,7 +14,9 @@ const {
   sanitizeSchema,
   sanitizeToolName,
   mcpToolToOpenAI,
-  translateTools
+  translateTools,
+  toolKind,
+  classifyTool
 } = require('../main/mcp/schema');
 const { Config } = require('../main/core/config');
 
@@ -199,6 +201,28 @@ describe('MCP schema translation', () => {
     assert.equal(resultToText({ content: [{ type: 'image', mimeType: 'image/png' }] }), '[image: image/png]');
     assert.equal(resultToText({ content: [{ type: 'resource', resource: { text: 'body' } }] }), 'body');
     assert.equal(resultToText('plain'), 'plain');
+  });
+
+  test('classifies read tools separately from write and exec tools', () => {
+    assert.equal(toolKind('read_file', 'Read a file'), 'read');
+    assert.equal(toolKind('list_directory'), 'read');
+    assert.equal(toolKind('search_workspace'), 'read');
+    assert.equal(toolKind('write_file', 'Write a file'), 'write');
+    assert.equal(toolKind('delete_path'), 'write');
+    assert.equal(toolKind('run_shell', 'Run a shell command'), 'exec');
+    assert.equal(toolKind('unknown_tool'), 'write');
+    assert.equal(classifyTool('readFile'), 'read');
+    assert.equal(classifyTool('runCommand'), 'write/exec');
+    assert.equal(classifyTool('write_file'), 'write/exec');
+  });
+
+  test('MCP annotations override name heuristics safely', () => {
+    assert.equal(toolKind({ name: 'mystery', description: '', annotations: { readOnlyHint: true } }), 'read');
+    assert.equal(toolKind({ name: 'read_file', annotations: { readOnlyHint: false } }), 'write');
+    assert.equal(toolKind({ name: 'read_file', annotations: { destructiveHint: true } }), 'write');
+    assert.equal(toolKind({ name: 'run_command', annotations: { destructiveHint: true } }), 'exec');
+    assert.equal(classifyTool({ name: 'mystery', annotations: { readOnlyHint: true } }), 'read');
+    assert.equal(classifyTool({ name: 'mystery', annotations: { destructiveHint: true } }), 'write/exec');
   });
 });
 
@@ -416,7 +440,7 @@ describe('MCP bridge config and wiring', () => {
     assert.equal(cfg.get('mcp.bridgeRefreshToken'), null);
     assert.equal(cfg.get('mcp.bridgeClientId'), null);
     assert.equal(cfg.get('mcp.bridgeClientSecret'), null);
-    assert.equal(cfg.get('mcp.maxAgentSteps'), 12);
+    assert.equal(cfg.get('mcp.maxAgentSteps'), 15);
     assert.equal(cfg.get('mcp.servers')[0].id, 'legacy');
     assert.equal(cfg.get('mcp.approvals').legacy__echo, true);
     fs.rmSync(dir, { recursive: true, force: true });
