@@ -21,10 +21,11 @@ const BPW = {
   TQ1_0: 1.69, TQ2_0: 2.06, MXFP4: 4.25
 };
 
-// llama.cpp KV-cache block formats: q8_0 stores 32 values in 34 bytes
-// (8.5 bits/value), q4_0 stores 32 values in 18 bytes (4.5 bits/value).
-// Using the real block sizes matters: q8_0 is ~53% of f16, not exactly 50%.
-const KV_BITS = { f16: 16, bf16: 16, q8_0: 8.5, q4_0: 4.5 };
+// llama.cpp KV-cache formats: f8_e4m3 (OCP FP8) stores exactly 8 bits per
+// element (no per-block scale); q8_0 stores 32 values in 34 bytes (8.5 bits)
+// and q4_0 stores 32 values in 18 bytes (4.5 bits). Using the real sizes
+// matters: q8_0 is ~53% of f16, not exactly 50%, while FP8 is 50%.
+const KV_BITS = { f16: 16, bf16: 16, f8_e4m3: 8, q8_0: 8.5, q4_0: 4.5 };
 const KV_BYTES = Object.fromEntries(Object.entries(KV_BITS).map(([k, bits]) => [k, bits / 8]));
 
 function bitsPerWeight(quant) {

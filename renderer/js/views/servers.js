@@ -217,6 +217,21 @@ const ServersView = (() => {
     head.addEventListener('click', () => selectServer(s));
     c.appendChild(head);
 
+    if (s.params && s.params.apiKey) {
+      const keyRow = BMUtil.el('div', { class: 'dim small', style: 'margin-top:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap' }, [
+        BMUtil.el('span', { text: 'Bearer API key:' }),
+        BMUtil.el('code', { class: 'mono', text: s.params.apiKey }),
+        BMUtil.el('button', {
+          class: 'btn btn-ghost btn-sm', text: 'Copy',
+          onclick: () => {
+            if (navigator.clipboard) navigator.clipboard.writeText(s.params.apiKey).catch(() => {});
+            toast('API key copied', 'ok');
+          }
+        })
+      ]);
+      c.appendChild(keyRow);
+    }
+
     if (s.oom) {
       const warn = BMUtil.el('div', { class: 'assess-box assess-warning', style: 'margin:8px 0' });
       warn.appendChild(BMUtil.el('strong', { text: `⚠ GPU out-of-memory (${s.oom.backend || 'GPU'})` }));
@@ -391,7 +406,18 @@ const ServersView = (() => {
         const val = (state.config.params || {})[f.id] ?? f.default;
         let input;
         if (f.type === 'enum') {
-          input = BMUtil.el('select', {}, f.options.map(o => BMUtil.el('option', { value: o, text: o === 'auto' ? 'auto (model default)' : o === 'on' ? 'on (enable reasoning)' : o === 'off' ? 'off (explicitly disable)' : o, selected: o === val ? '' : null })));
+          const optionText = (o) => {
+            if (f.id === 'kvCacheType') {
+              return ({
+                f16: 'f16 — full precision',
+                f8_e4m3: 'f8_e4m3 — OCP FP8 (8-bit)',
+                q8_0: 'q8_0 — ~half memory',
+                q4_0: 'q4_0 — ~quarter memory'
+              })[o] || o;
+            }
+            return o === 'auto' ? 'auto (model default)' : o === 'on' ? 'on (enable reasoning)' : o === 'off' ? 'off (explicitly disable)' : o;
+          };
+          input = BMUtil.el('select', {}, f.options.map(o => BMUtil.el('option', { value: o, text: optionText(o), selected: o === val ? '' : null })));
         } else if (f.type === 'bool') {
           input = BMUtil.el('input', { type: 'checkbox' }); input.checked = !!val;
         } else if (f.type === 'path') {
@@ -452,7 +478,7 @@ const ServersView = (() => {
       const portInput = BMUtil.el('input', { type: 'number', value: state.config.network.defaultPort || 8081 });
       const bindSel = BMUtil.el('select', {}, [
         BMUtil.el('option', { value: '127.0.0.1', text: '127.0.0.1 — this machine only (recommended)' }),
-        BMUtil.el('option', { value: '0.0.0.0', text: '0.0.0.0 — expose to LAN (no auth!)' })
+        BMUtil.el('option', { value: '0.0.0.0', text: '0.0.0.0 — expose to LAN (auto API key with tool calling)' })
       ]);
       const idleDefault = state.config.gateway && state.config.gateway.idleTtlSeconds !== undefined
         ? state.config.gateway.idleTtlSeconds : 600;
@@ -460,6 +486,10 @@ const ServersView = (() => {
       netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'API port' }), portInput]));
       netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Network binding' }), bindSel]));
       netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Idle unload after (s, 0 = never)' }), idleInput]));
+      netGrid.appendChild(BMUtil.el('div', {
+        class: 'dim small',
+        text: 'Non-loopback hosts (0.0.0.0, LAN or Tailscale IPs) with tool calling enabled automatically receive a per-launch --api-key. --allow-unauthenticated-tools is never used.'
+      }));
 
       // assessment box
       const assessBox = BMUtil.el('div', { class: 'assess-box assess-ok' });
@@ -541,7 +571,8 @@ const ServersView = (() => {
             modelDisplayName: model ? model.split(/[\\/]/).pop().replace(/\.gguf$/, '') : 'engine-managed'
           });
           closeModal();
-          toast(`Server running on port ${s.port}`, 'ok');
+          const keyNote = s && s.params && s.params.apiKey ? ' — API key generated (copy it from the server card)' : '';
+          toast(`Server running on port ${s.port}${keyNote}`, 'ok');
           reload();
         } catch (e) {
           toast(e.message, 'err');

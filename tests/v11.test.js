@@ -50,10 +50,10 @@ describe('Capability discovery', () => {
       thinkingMode: 'on', cpuMoeLayers: 4, parallelSlots: 2
     }, { port: 1, bind: '127.0.0.1' });
     assert.ok(!args.includes('--reasoning-format'), 'unsupported thinking flag omitted');
-    assert.ok(!args.includes('--cache-type-v'), 'unsupported cache-v omitted');
-    assert.ok(!args.includes('--flash-attn'), 'unsupported flash-attn omitted');
+    assert.ok(!args.includes('-ctv'), 'unsupported cache-v omitted');
+    assert.ok(!args.includes('-fa'), 'unsupported flash-attn omitted');
     assert.ok(!args.includes('--n-cpu-moe'), 'unsupported cpu-moe omitted');
-    assert.ok(args.includes('--cache-type-k'), 'supported cache-k still emitted');
+    assert.ok(args.includes('-ctk'), 'supported cache-k still emitted');
     assert.ok(args.includes('--parallel'), 'supported parallel emitted');
     // request-level explicit disable still applies (harness-independent)
     const ov = a.buildRequestOverrides({ thinkingMode: 'off' });
@@ -64,7 +64,7 @@ describe('Capability discovery', () => {
     const d = { id: 'x', family: 'llama.cpp', serverBinary: 'llama-server' };
     const a = new LlamaCppAdapter(d, {}, null);
     const args = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, flashAttention: true, thinkingMode: 'on', kvCacheType: 'q8_0' }, { port: 1, bind: '127.0.0.1' });
-    assert.ok(args.includes('--flash-attn'));
+    assert.ok(args.includes('-fa') && args[args.indexOf('-fa') + 1] === 'on');
     assert.ok(args.includes('--reasoning-format'));
   });
 

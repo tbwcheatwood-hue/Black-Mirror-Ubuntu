@@ -5,11 +5,12 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { EngineRegistry } = require('../main/engines/registry');
-const { LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, PARAM_SCHEMA, EngineError, createAdapter } = require('../main/engines/adapters');
+const { LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, PARAM_SCHEMA, EngineError, createAdapter, stripLegacyFlags, isLoopbackBind } = require('../main/engines/adapters');
 const { EngineInstaller } = require('../main/engines/installer');
+const { estimateMemory, KV_BITS } = require('../main/models/estimate');
 const { fakeExecutable } = require('./helpers/fakebin');
 const capabilities = require('../main/engines/capabilities');
-const { recommendProfile, agenticCodingPreset, buildAgentSystemPrompt, AGENT_TOOL_DIRECTIVE } = require('../main/profiles');
+const { recommendProfile, agenticCodingPreset, buildAgentSystemPrompt, buildOptimalProfileFromAssessment, AGENT_TOOL_DIRECTIVE } = require('../main/profiles');
 
 function tmpdir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bm-eng-' + name + '-'));
@@ -96,12 +97,13 @@ describe('llama.cpp adapter argument mapping', () => {
   });
 
   test('all core parameters map to the correct flags', () => {
-    const args = a.buildServerArgs('/m/x.gguf', {
+    const params = {
       contextLength: 16384, threads: 6, threadsBatch: 8, gpuLayers: 12,
       batchSize: 1024, parallelSlots: 2, kvCacheType: 'q8_0',
       useMmap: false, flashAttention: true, thinkingMode: 'on', cpuMoeLayers: 10,
       extraArgs: '--verbose-prompt'
-    }, { port: 9000, bind: '0.0.0.0' });
+    };
+    const args = a.buildServerArgs('/m/x.gguf', params, { port: 9000, bind: '0.0.0.0' });
     const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
     assert.equal(get('--ctx-size'), '16384');
     assert.equal(get('--threads'), '6');
@@ -109,19 +111,26 @@ describe('llama.cpp adapter argument mapping', () => {
     assert.equal(get('--n-gpu-layers'), '12');
     assert.equal(get('--batch-size'), '1024');
     assert.equal(get('--parallel'), '2');
-    assert.equal(get('--cache-type-k'), 'q8_0');
-    assert.equal(get('--cache-type-v'), 'q8_0');
+    assert.equal(get('-ctk'), 'q8_0');
+    assert.equal(get('-ctv'), 'q8_0');
     assert.equal(get('--host'), '0.0.0.0');
     assert.equal(get('--port'), '9000');
-    assert.ok(args.includes('--no-mmap'));
-    assert.ok(args.includes('--flash-attn'));
+    assert.equal(get('--load-mode'), 'none');
+    assert.ok(args.includes('-fa') && get('-fa') === 'on');
     assert.deepEqual(args.slice(args.indexOf('--reasoning-format'), args.indexOf('--reasoning-format') + 2), ['--reasoning-format', 'deepseek']);
     assert.equal(get('--n-cpu-moe'), '10');
     assert.ok(args.includes('--verbose-prompt'));
+    // Non-loopback + tool calling enabled gets an auto-generated API key.
+    assert.match(get('--api-key'), /^bm-[0-9a-f]{48}$/);
+    assert.equal(params.apiKey, get('--api-key'), 'generated key is exposed on the server params');
+    assert.ok(!args.includes('--allow-unauthenticated-tools'));
   });
 
-  test('kv f16 default emits no cache-type flags', () => {
+  test('kv f16 default emits no cache-type or flash-attention flags', () => {
     const args = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, kvCacheType: 'f16' }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!args.includes('-ctk'));
+    assert.ok(!args.includes('-ctv'));
+    assert.ok(!args.includes('-fa'));
     assert.ok(!args.includes('--cache-type-k'));
   });
 
@@ -141,6 +150,154 @@ describe('llama.cpp adapter argument mapping', () => {
     assert.throws(() => a2.executablePath(), e => e instanceof EngineError && e.code === 'binary-missing');
     const a3 = new LlamaCppAdapter(d, { customPath: '/definitely/not/here/llama-server.exe' });
     assert.throws(() => a3.executablePath(), /Configured executable not found/);
+  });
+});
+
+describe('llama.cpp v1.0 KV, MoE, flag hygiene and network auth', () => {
+  const d = { id: 'llamacpp-cpu', family: 'llama.cpp', serverBinary: 'llama-server' };
+  const a = new LlamaCppAdapter(d, {});
+
+  test('FP8 KV emits short -ctk/-ctv flags and enables flash attention automatically', () => {
+    const args = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, kvCacheType: 'f8_e4m3' }, { port: 1, bind: '127.0.0.1' });
+    const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
+    assert.equal(get('-ctk'), 'f8_e4m3');
+    assert.equal(get('-ctv'), 'f8_e4m3');
+    assert.equal(get('-fa'), 'auto');
+    assert.ok(!args.includes('--ctk'), 'never emit --ctk');
+    assert.ok(!args.includes('--cache-type-k') && !args.includes('--cache-type-v'), 'short flags only');
+  });
+
+  test('quantized KV uses -fa on when flash attention is requested and -fa auto otherwise', () => {
+    const on = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, kvCacheType: 'q8_0', flashAttention: true }, { port: 1, bind: '127.0.0.1' });
+    assert.equal(on[on.indexOf('-fa') + 1], 'on');
+    assert.equal(on[on.indexOf('-ctk') + 1], 'q8_0');
+    assert.equal(on[on.indexOf('-ctv') + 1], 'q8_0');
+    const auto = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, kvCacheType: 'q4_0', flashAttention: false }, { port: 1, bind: '127.0.0.1' });
+    assert.equal(auto[auto.indexOf('-fa') + 1], 'auto');
+  });
+
+  test('FP8 KV-cache estimate uses 8 bits/element and saves 50% vs f16', () => {
+    const model = {
+      sizeBytes: 8 * 1024 ** 3, quant: 'Q4_K_M', nLayers: 32,
+      nEmbd: 4096, nHead: 32, nHeadKv: 8, keyLength: 128, valueLength: 128,
+      ctxTrain: 131072, isMoE: false, expertCount: 0
+    };
+    const f16 = estimateMemory(model, { contextLength: 4096, kvCacheType: 'f16' });
+    const fp8 = estimateMemory(model, { contextLength: 4096, kvCacheType: 'f8_e4m3' });
+    assert.equal(KV_BITS.f8_e4m3, 8);
+    assert.equal(fp8.kvPerTokenBytes, 2048); // 8 KV heads × 256 dims × 1 byte
+    assert.equal(fp8.kvBytes, 32 * 4096 * 2048);
+    assert.equal(fp8.kvCacheType, 'f8_e4m3');
+    assert.equal(fp8.kvSavingsBytes, f16.kvBytes - fp8.kvBytes);
+    assert.equal(fp8.kvSavingsPct, 50);
+    assert.ok(fp8.totalBytes < f16.totalBytes);
+  });
+
+  test('PARAM_SCHEMA and optimal profiles include f8_e4m3 and MoE expert-cache controls', () => {
+    const kv = PARAM_SCHEMA.find(p => p.id === 'kvCacheType');
+    assert.deepEqual(kv.options, ['f16', 'f8_e4m3', 'q8_0', 'q4_0']);
+    const ids = PARAM_SCHEMA.map(p => p.id);
+    for (const id of ['cpuMoe', 'moeCacheMib', 'moeCacheCpuShare']) assert.ok(ids.includes(id), `schema includes ${id}`);
+    const profile = buildOptimalProfileFromAssessment({
+      model: { ctxTrain: 32768, mtimeMs: 1 },
+      assessment: { status: 'likely-compatible' },
+      requested: { engineId: 'llamacpp-cuda12', params: { contextLength: 8192, kvCacheType: 'f8_e4m3', flashAttention: true } },
+      engine: { id: 'llamacpp-cuda12', activeTag: 'b1', acceleration: 'gpu-cuda' }
+    });
+    assert.equal(profile.kvCacheType, 'f8_e4m3');
+  });
+
+  test('removed v1.0 legacy flags and --allow-unauthenticated-tools are stripped everywhere', () => {
+    const legacy = new LlamaCppAdapter(d, {
+      customDefaultFlags: '--defrag-thold 0.1 -dt 0.2 --no-mmap --mlock --keep-default --allow-unauthenticated-tools'
+    });
+    const args = legacy.buildServerArgs('/m/My Model.gguf', {
+      contextLength: 4096,
+      useMmap: false,
+      extraArgs: '--defrag-thold "0.5" --defrag-thold=0.7 --mmap --direct-io 1 --unrelated value --allow-unauthenticated-tools'
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!args.some(x => /defrag|allow-unauthenticated/i.test(x)));
+    assert.ok(!args.includes('-dt') && !args.includes('0.1') && !args.includes('0.2') && !args.includes('0.5') && !args.includes('0.7'));
+    assert.ok(!args.includes('--no-mmap') && !args.includes('--mmap') && !args.includes('--mlock') && !args.includes('--direct-io'));
+    assert.equal(args[args.indexOf('--load-mode') + 1], 'none');
+    assert.ok(args.includes('--keep-default'));
+    assert.ok(args.includes('--unrelated') && args.includes('value'));
+    assert.deepEqual(stripLegacyFlags(['--defrag-thold', '0.1', '--x']), ['--x']);
+  });
+
+  test('MoE host-memory expert cache flags emit and stay capability-gated', () => {
+    const args = a.buildServerArgs('/m/x.gguf', {
+      contextLength: 4096, cpuMoe: true, moeCacheMib: 4096, moeCacheCpuShare: 0.25
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(args.includes('-cmoe'));
+    assert.equal(args[args.indexOf('--moe-cache-mib') + 1], '4096');
+    assert.equal(args[args.indexOf('--moe-cache-cpu-share') + 1], '0.25');
+    const legacyLayers = a.buildServerArgs('/m/x.gguf', { contextLength: 4096, cpuMoeLayers: 8 }, { port: 1, bind: '127.0.0.1' });
+    assert.equal(legacyLayers[legacyLayers.indexOf('--n-cpu-moe') + 1], '8');
+
+    const supported = new LlamaCppAdapter(d, {}, { probed: true, helpFlags: { cpuMoe: true, moeCacheMib: true, moeCacheCpuShare: true } });
+    const yes = supported.buildServerArgs('/m/x.gguf', { contextLength: 4096, cpuMoe: true, moeCacheMib: 2048, moeCacheCpuShare: 0.5 }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(yes.includes('-cmoe') && yes.includes('--moe-cache-mib') && yes.includes('--moe-cache-cpu-share'));
+    const unsupported = new LlamaCppAdapter(d, {}, { probed: true, helpFlags: { cpuMoe: false, moeCacheMib: false, moeCacheCpuShare: false } });
+    const no = unsupported.buildServerArgs('/m/x.gguf', { contextLength: 4096, cpuMoe: true, moeCacheMib: 2048, moeCacheCpuShare: 0.5 }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!no.includes('-cmoe') && !no.includes('--moe-cache-mib') && !no.includes('--moe-cache-cpu-share'));
+  });
+
+  test('recommended MoE profile sets host expert cache only when supported', () => {
+    const model = { ctxTrain: 32768, isMoE: true };
+    const caps = { helpFlags: { cpuMoeLayers: true, cpuMoe: true, moeCacheMib: true, moeCacheCpuShare: true, flashAttention: true } };
+    const p = recommendProfile('moe', { model, capabilities: caps, logicalCores: 12 });
+    assert.equal(p.params.cpuMoeLayers, 12);
+    assert.equal(p.params.moeCacheMib, 4096);
+    assert.equal(p.params.moeCacheCpuShare, 0.25);
+    assert.ok(p.notes.some(n => /\-\-moe-cache-mib/.test(n)));
+    const oldCaps = recommendProfile('moe', { model, capabilities: { helpFlags: { cpuMoeLayers: true } }, logicalCores: 12 });
+    assert.ok(!('moeCacheMib' in oldCaps.params));
+    assert.ok(!('moeCacheCpuShare' in oldCaps.params));
+    const allCpu = recommendProfile('moe', {
+      model,
+      capabilities: { helpFlags: { cpuMoeLayers: false, cpuMoe: true, moeCacheMib: false, moeCacheCpuShare: false } },
+      logicalCores: 12
+    });
+    assert.equal(allCpu.params.cpuMoe, true);
+    assert.ok(!('cpuMoeLayers' in allCpu.params));
+  });
+
+  test('non-loopback host with tool calling auto-generates --api-key and never allows unauthenticated tools', () => {
+    const params = { contextLength: 4096, extraArgs: '--allow-unauthenticated-tools' };
+    const args = a.buildServerArgs('/m/x.gguf', params, { port: 1, bind: '0.0.0.0' });
+    const i = args.indexOf('--api-key');
+    assert.ok(i >= 0, '--api-key present');
+    const key = args[i + 1];
+    assert.match(key, /^bm-[0-9a-f]{48}$/);
+    assert.equal(params.apiKey, key, 'generated key exposed on server params');
+    assert.ok(!args.includes('--allow-unauthenticated-tools'));
+    for (const host of ['192.168.1.20', '100.64.0.7', 'tailscale-host']) {
+      const p = { contextLength: 4096 };
+      const lan = a.buildServerArgs('/m/x.gguf', p, { port: 1, bind: host });
+      assert.ok(lan.includes('--api-key'), `${host} is non-loopback`);
+    }
+  });
+
+  test('loopback and tools-disabled hosts stay unauthenticated; explicit apiKey is reused', () => {
+    for (const host of ['127.0.0.1', 'localhost', '::1', '[::1]']) {
+      const params = { contextLength: 4096 };
+      const args = a.buildServerArgs('/m/x.gguf', params, { port: 1, bind: host });
+      assert.ok(!args.includes('--api-key'), `${host} stays unauthenticated`);
+      assert.equal(params.apiKey, undefined);
+    }
+    const offParams = { contextLength: 4096, toolCalling: false };
+    const off = a.buildServerArgs('/m/x.gguf', offParams, { port: 1, bind: '192.168.1.5' });
+    assert.ok(!off.includes('--api-key'), 'tools disabled does not need a key');
+    const mcpParams = { contextLength: 4096, toolCalling: false, mcpEnabled: true };
+    const mcp = a.buildServerArgs('/m/x.gguf', mcpParams, { port: 1, bind: '192.168.1.5' });
+    assert.ok(mcp.includes('--api-key'), 'MCP enabled on non-loopback still gets a key');
+    const explicit = { contextLength: 4096, apiKey: 'my-secret' };
+    const args = a.buildServerArgs('/m/x.gguf', explicit, { port: 1, bind: '0.0.0.0' });
+    assert.equal(args[args.indexOf('--api-key') + 1], 'my-secret');
+    assert.equal(isLoopbackBind('127.0.0.1'), true);
+    assert.equal(isLoopbackBind('0.0.0.0'), false);
+    assert.equal(isLoopbackBind('100.64.0.1'), false);
   });
 });
 

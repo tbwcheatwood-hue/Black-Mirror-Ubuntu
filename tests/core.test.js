@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const { Conversations } = require('../main/core/conversations');
 const { Config, defaultParams } = require('../main/core/config');
+const { PARAM_SCHEMA } = require('../main/engines/adapters');
 const { Monitor, readMemInfo } = require('../main/monitor/monitor');
 
 function tmpdir(name) {
@@ -109,6 +110,29 @@ describe('Config', () => {
     const eff = cfg2.effectiveParams({ contextLength: 4096, threads: 4 });
     assert.equal(eff.contextLength, 4096);
     assert.equal(eff.temperature, p.temperature, 'non-overridden values stay global');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('llama.cpp v1.0 FP8 KV and MoE expert-cache params default and persist', () => {
+    const dir = tmpdir('cfg-v1');
+    const cfg = new Config(dir);
+    const p = cfg.params();
+    assert.equal(p.kvCacheType, 'f16');
+    assert.equal(p.cpuMoe, false);
+    assert.equal(p.moeCacheMib, 0);
+    assert.equal(p.moeCacheCpuShare, 0);
+    const kvSchema = PARAM_SCHEMA.find(f => f.id === 'kvCacheType');
+    assert.ok(kvSchema.options.includes('f8_e4m3'), 'FP8 KV option available to the UI');
+    const schemaIds = PARAM_SCHEMA.map(f => f.id);
+    for (const id of ['cpuMoe', 'moeCacheMib', 'moeCacheCpuShare']) {
+      assert.ok(schemaIds.includes(id), `schema exposes ${id}`);
+    }
+    cfg.setParams({ kvCacheType: 'f8_e4m3', cpuMoe: true, moeCacheMib: 4096, moeCacheCpuShare: 0.25 });
+    const cfg2 = new Config(dir);
+    assert.equal(cfg2.get('params.kvCacheType'), 'f8_e4m3');
+    assert.equal(cfg2.params().cpuMoe, true);
+    assert.equal(cfg2.params().moeCacheMib, 4096);
+    assert.equal(cfg2.params().moeCacheCpuShare, 0.25);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

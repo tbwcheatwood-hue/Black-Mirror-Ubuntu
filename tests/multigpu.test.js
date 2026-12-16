@@ -169,9 +169,9 @@ describe('Multi-GPU adapter flags and profile wiring', () => {
     }, { port: 9090, bind: '127.0.0.1' });
     assert.equal(args[args.indexOf('--ctx-size') + 1], '16384');
     assert.equal(args[args.indexOf('--n-gpu-layers') + 1], '33');
-    assert.ok(args.includes('--flash-attn'));
-    assert.equal(args[args.indexOf('--cache-type-k') + 1], 'q4_0');
-    assert.equal(args[args.indexOf('--cache-type-v') + 1], 'q4_0');
+    assert.ok(args.includes('-fa') && args[args.indexOf('-fa') + 1] === 'on');
+    assert.equal(args[args.indexOf('-ctk') + 1], 'q4_0');
+    assert.equal(args[args.indexOf('-ctv') + 1], 'q4_0');
     assert.equal(args[args.indexOf('--main-gpu') + 1], '1');
     assert.equal(args[args.indexOf('--tensor-split') + 1], '2,1');
     assert.equal(args[args.indexOf('--split-mode') + 1], 'layer');
@@ -179,8 +179,9 @@ describe('Multi-GPU adapter flags and profile wiring', () => {
     assert.deepEqual(a.buildServerEnv({}, null, { gpuDeviceIds: '0,1' }, desc), { CUDA_VISIBLE_DEVICES: '0,1' });
 
     const splitTypes = a.buildServerArgs('/m/x.gguf', { contextLength: 2048, kvCacheTypeK: 'q8_0', kvCacheTypeV: 'f16' }, { port: 1, bind: '127.0.0.1' });
-    assert.equal(splitTypes[splitTypes.indexOf('--cache-type-k') + 1], 'q8_0');
-    assert.ok(!splitTypes.includes('--cache-type-v'), 'f16 V cache stays on the engine default');
+    assert.equal(splitTypes[splitTypes.indexOf('-ctk') + 1], 'q8_0');
+    assert.ok(!splitTypes.includes('-ctv'), 'f16 V cache stays on the engine default');
+    assert.ok(splitTypes.includes('-fa') && splitTypes[splitTypes.indexOf('-fa') + 1] === 'auto');
   });
 
   test('discrete-gpu profile recommends auto-balanced split fields for multi-GPU hosts', () => {

@@ -59,6 +59,9 @@ function recommendProfile(goal, ctx = {}) {
   const kvOk = supports('kvCacheV');
   const faOk = supports('flashAttention');
   const moeOk = supports('cpuMoeLayers');
+  const moeAllOk = supports('cpuMoe');
+  const moeCacheOk = supports('moeCacheMib');
+  const moeShareOk = supports('moeCacheCpuShare');
   const jinjaOk = supports('jinja');
   const isMoE = !!(model && model.isMoE);
 
@@ -148,11 +151,22 @@ function recommendProfile(goal, ctx = {}) {
     case 'moe': {
       if (!isMoE) notes.push('This model is not a mixture-of-experts model — the profile still applies, but expert-offload settings are irrelevant for it.');
       base.contextLength = Math.min(8192, ctxTrain);
-      if (moeOk && isMoE) {
+      if (isMoE && (moeOk || moeOk === null)) {
         base.cpuMoeLayers = 12;
         notes.push('Expert offload starts at 12 layers on CPU (tune 0..N): ALL experts stay resident either way — offload changes compute placement, not total memory.');
-      } else if (!moeOk) {
+      } else if (isMoE && moeAllOk) {
+        base.cpuMoe = true;
+        notes.push('All MoE experts stay in system RAM (-cmoe) while hot experts are cached in VRAM; offload changes compute placement, not total memory.');
+      } else if (!moeOk && !moeAllOk) {
         notes.push('CPU expert offload not advertised by this binary — parameter omitted.');
+      }
+      if (isMoE && moeCacheOk !== false) {
+        base.moeCacheMib = 4096;
+        notes.push('MoE expert cache reserves 4096 MiB of GPU VRAM for hot experts kept in system RAM (--moe-cache-mib); lower it if the GPU needs the memory.');
+      }
+      if (isMoE && moeShareOk !== false) {
+        base.moeCacheCpuShare = 0.25;
+        notes.push('MoE cache misses compute 25% on the CPU (--moe-cache-cpu-share 0.25) to avoid uploading every cold expert.');
       }
       if (faOk) base.flashAttention = true;
       break;
@@ -252,9 +266,12 @@ function agenticCodingPreset(ctx = {}) {
  * Nothing is applied silently — saving is an explicit user action.
  * ------------------------------------------------------------------ */
 
-const OPTIMAL_KV_TYPES = ['f16', 'q8_0', 'q4_0'];
+const OPTIMAL_KV_TYPES = ['f16', 'f8_e4m3', 'q8_0', 'q4_0'];
 const BLOCKED_ASSESSMENT_STATUSES = ['unsupported', 'insufficient-information', 'previously-failed'];
-const OPTIONAL_PARAM_KEYS = ['threadsBatch', 'cpuMoeLayers', 'thinkingMode', 'toolCalling', 'gpuDevices', 'mmprojPath', 'extraArgs'];
+const OPTIONAL_PARAM_KEYS = [
+  'threadsBatch', 'cpuMoeLayers', 'cpuMoe', 'moeCacheMib', 'moeCacheCpuShare',
+  'thinkingMode', 'toolCalling', 'gpuDevices', 'mmprojPath', 'extraArgs'
+];
 
 function toFiniteNumber(value, fallback) {
   if (value === null || value === undefined || value === '') return fallback;
