@@ -37,6 +37,58 @@ const LABELS = {
   'custom': 'Custom'
 };
 
+// Optional speculative-decoding and LoRA profile fields.
+const DRAFT_MAX_MIN = 1;
+const DRAFT_MAX_MAX = 256;
+const DRAFT_MAX_DEFAULT = 4;
+const LORA_SCALE_MIN = 0;
+const LORA_SCALE_MAX = 2;
+
+function normalizeDraftMax(value, fallback = DRAFT_MAX_DEFAULT) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(DRAFT_MAX_MAX, Math.max(DRAFT_MAX_MIN, Math.round(n)));
+}
+
+/** Normalize draft-model pairing fields stored in a launch profile. */
+function normalizeDraftParams(params = {}) {
+  const p = params && typeof params === 'object' ? params : {};
+  const rawId = p.draftModelId != null ? String(p.draftModelId).trim() : '';
+  const out = { draftModelId: rawId || null, draftMax: null };
+  if (rawId && p.draftMax !== undefined && p.draftMax !== null && p.draftMax !== '') {
+    const n = Number(p.draftMax);
+    if (Number.isFinite(n)) out.draftMax = normalizeDraftMax(n);
+  }
+  return out;
+}
+
+function normalizeLoraScale(value, fallback = 1) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(LORA_SCALE_MAX, Math.max(LORA_SCALE_MIN, Math.round(n * 1000) / 1000));
+}
+
+/** Normalize LoRA attachments stored in a launch profile. */
+function normalizeLoraAdapters(adapters) {
+  if (!Array.isArray(adapters)) return [];
+  const out = [];
+  for (const entry of adapters) {
+    let rawPath = null;
+    let rawScale = 1;
+    if (typeof entry === 'string') rawPath = entry;
+    else if (entry && typeof entry === 'object') {
+      rawPath = entry.path || entry.filePath || entry.file || entry.adapter || null;
+      rawScale = entry.scale;
+    }
+    const p = rawPath == null ? '' : String(rawPath).trim();
+    if (!p) continue;
+    out.push({ path: p, scale: normalizeLoraScale(rawScale) });
+  }
+  return out;
+}
+
 /**
  * @param {string} goal one of GOALS
  * @param {object} ctx { model, hardware, capabilities, engine, physicalCores }
@@ -75,7 +127,11 @@ function recommendProfile(goal, ctx = {}) {
     useMmap: true,
     // Agent Mode needs llama.cpp's Jinja template path. Unknown capability
     // keeps the default on; a probed binary without --jinja turns it off.
-    toolCalling: jinjaOk !== false
+    toolCalling: jinjaOk !== false,
+    // Optional speculative decoding and LoRA attachments (off by default).
+    draftModelId: null,
+    draftMax: null,
+    loras: []
   };
 
   switch (goal) {
@@ -233,7 +289,10 @@ function agenticCodingPreset(ctx = {}) {
     batchSize: 512,
     parallelSlots: 1,
     kvCacheType: 'f16',
-    useMmap: true
+    useMmap: true,
+    draftModelId: null,
+    draftMax: null,
+    loras: []
   };
   if (supports('flashAttention')) params.flashAttention = true;
   notes.push(`Context ${contextLength.toLocaleString()} tokens for agentic coding tasks; temperature 0.15; tool calling enabled with --jinja.`);
@@ -270,7 +329,8 @@ const OPTIMAL_KV_TYPES = ['f16', 'f8_e4m3', 'q8_0', 'q4_0'];
 const BLOCKED_ASSESSMENT_STATUSES = ['unsupported', 'insufficient-information', 'previously-failed'];
 const OPTIONAL_PARAM_KEYS = [
   'threadsBatch', 'cpuMoeLayers', 'cpuMoe', 'moeCacheMib', 'moeCacheCpuShare',
-  'thinkingMode', 'toolCalling', 'gpuDevices', 'mmprojPath', 'extraArgs'
+  'thinkingMode', 'toolCalling', 'gpuDevices', 'mmprojPath', 'extraArgs',
+  'draftModelId', 'draftMax', 'loras'
 ];
 
 function toFiniteNumber(value, fallback) {
@@ -304,6 +364,15 @@ function copyOptionalParams(target, source) {
   for (const key of OPTIONAL_PARAM_KEYS) {
     if (source[key] !== undefined && source[key] !== null) target[key] = source[key];
   }
+  const draft = normalizeDraftParams(source);
+  if (draft.draftModelId) {
+    target.draftModelId = draft.draftModelId;
+    if (draft.draftMax != null) target.draftMax = draft.draftMax;
+  } else {
+    if ('draftModelId' in target) target.draftModelId = null;
+    delete target.draftMax;
+  }
+  if (Array.isArray(source.loras)) target.loras = normalizeLoraAdapters(source.loras);
   return target;
 }
 
@@ -522,5 +591,14 @@ module.exports = {
   buildOptimalProfile,
   buildOptimalProfileFromAssessment,
   buildOptimalProfileFromBenchmark,
-  saveOptimalProfile
+  saveOptimalProfile,
+  DRAFT_MAX_MIN,
+  DRAFT_MAX_MAX,
+  DRAFT_MAX_DEFAULT,
+  LORA_SCALE_MIN,
+  LORA_SCALE_MAX,
+  normalizeDraftMax,
+  normalizeDraftParams,
+  normalizeLoraScale,
+  normalizeLoraAdapters
 };

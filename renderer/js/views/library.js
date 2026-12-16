@@ -16,6 +16,7 @@ const LibraryView = (() => {
   async function init() {
     $('btn-refresh-library').addEventListener('click', () => refresh(true).catch(e => toast(e.message, 'err')));
     $('lib-search').addEventListener('input', BMUtil.debounce(() => { state.filter.search = $('lib-search').value; render(); }, 200));
+    ensureKindFilter();
     $('lib-arch').addEventListener('change', () => { state.filter.arch = $('lib-arch').value || undefined; render(); });
     $('lib-cat').addEventListener('change', () => { state.filter.category = $('lib-cat').value || undefined; render(); });
     $('lib-fav').addEventListener('change', () => { state.filter.favorites = $('lib-fav').checked; render(); });
@@ -47,6 +48,22 @@ const LibraryView = (() => {
     await updateFitContext();
   }
 
+  function ensureKindFilter() {
+    let sel = $('lib-kind');
+    if (!sel) {
+      sel = BMUtil.el('select', { id: 'lib-kind', 'aria-label': 'Filter by file type' }, [
+        BMUtil.el('option', { value: '', text: 'All file types' }),
+        BMUtil.el('option', { value: 'model', text: 'Base models' }),
+        BMUtil.el('option', { value: 'lora', text: 'LoRA adapters' }),
+        BMUtil.el('option', { value: 'mmproj', text: 'mmproj projectors' })
+      ]);
+      const search = $('lib-search');
+      if (search && search.parentNode) search.parentNode.insertBefore(sel, search.nextSibling);
+    }
+    sel.addEventListener('change', () => { state.filter.kind = sel.value || undefined; render(); });
+    return sel;
+  }
+
   async function refresh(fromUser) {
     if (fromUser) toast('Refreshing library…');
     const res = await window.Bridge.library.refresh();
@@ -71,6 +88,7 @@ const LibraryView = (() => {
     let models = state.models;
     const f = state.filter;
     if (f.search) { const s = f.search.toLowerCase(); models = models.filter(m => (m.name || '').toLowerCase().includes(s) || (m.fileName || '').toLowerCase().includes(s) || (m.architecture || '').toLowerCase().includes(s)); }
+    if (f.kind) models = models.filter(m => m.kind === f.kind);
     if (f.arch) models = models.filter(m => m.architecture === f.arch);
     if (f.category) models = models.filter(m => (m.categories || []).includes(f.category));
     if (f.favorites) models = models.filter(m => m.favorite);
@@ -109,6 +127,7 @@ const LibraryView = (() => {
       if (m.isMoE) meta.appendChild(BMUtil.el('span', { class: 'badge badge-on', text: `MoE ${m.expertCount}e` }));
       if (m.split) meta.appendChild(BMUtil.el('span', { class: 'badge', text: `split ${m.split.index}/${m.split.total}${m.splitComplete === false ? ' (incomplete)' : ''}` }));
       if (m.kind === 'mmproj') meta.appendChild(BMUtil.el('span', { class: 'badge badge-remote', text: 'mmproj projector' }));
+      if (m.kind === 'lora') meta.appendChild(BMUtil.el('span', { class: 'badge badge-warn', text: m.adapterType ? `LoRA adapter (${m.adapterType})` : 'LoRA adapter' }));
       if (m.mmprojPath) meta.appendChild(BMUtil.el('span', { class: 'badge badge-remote', text: `mmproj: ${m.mmprojFileName || 'paired'}` }));
       if (m.supportsTools) meta.appendChild(BMUtil.el('span', { class: 'badge', text: 'tools' }));
       if (m.supportsThinking) meta.appendChild(BMUtil.el('span', { class: 'badge', text: 'thinking' }));
@@ -135,7 +154,7 @@ const LibraryView = (() => {
     }
     const reasoning = (m.reasoningTags || []).map(t => `${t.open} … ${t.close}`).join(', ');
     const rows = [
-      ['File', m.path], ['Architecture', m.architecture], ['Quantization', m.quant],
+      ['File', m.path], ['File type', m.kind === 'lora' ? `LoRA adapter${m.adapterType ? ' (' + m.adapterType + ')' : ''}${m.loraRank != null ? ` · rank ${m.loraRank}` : ''}` : (m.kind === 'mmproj' ? 'mmproj projector' : 'base model')], ['Architecture', m.architecture], ['Quantization', m.quant],
       ['Size', m.splitTotalBytes ? `${BMUtil.formatBytes(m.splitTotalBytes)} across ${m.split.total} shards (${BMUtil.formatBytes(m.sizeBytes)} this shard)` : `${BMUtil.formatBytes(m.sizeBytes)} (${m.sizeMB} MB)`],
       ['Split shards', m.split ? `${m.split.total} · loading shard ${m.split.index}${m.splitComplete === false ? ` · MISSING: ${m.splitMissingShards.join(', ')}` : ''}` : 'single file'],
       ['Layers', m.nLayers], ['Trainable context', Number(m.ctxTrain || 0).toLocaleString()],
@@ -162,6 +181,11 @@ const LibraryView = (() => {
         BMUtil.el('summary', { class: 'small dim', text: 'View embedded chat template' }),
         BMUtil.el('pre', { class: 'small mono', style: 'white-space:pre-wrap;max-height:220px;overflow:auto;background:rgba(0,0,0,0.25);padding:8px;border-radius:8px', text: preview })
       ]));
+    }
+
+    if (m.kind === 'lora') {
+      wrap.appendChild(BMUtil.el('p', { class: 'dim small', style: 'margin-top:12px', text: 'LoRA adapter: attach this file to a base model in the server launch form. It is not loaded as a standalone model.' }));
+      return;
     }
 
     // memory estimate at default context

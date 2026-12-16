@@ -10,7 +10,7 @@ const { EngineInstaller } = require('../main/engines/installer');
 const { estimateMemory, KV_BITS } = require('../main/models/estimate');
 const { fakeExecutable } = require('./helpers/fakebin');
 const capabilities = require('../main/engines/capabilities');
-const { recommendProfile, agenticCodingPreset, buildAgentSystemPrompt, buildOptimalProfileFromAssessment, AGENT_TOOL_DIRECTIVE } = require('../main/profiles');
+const { recommendProfile, agenticCodingPreset, buildAgentSystemPrompt, buildOptimalProfileFromAssessment, buildOptimalProfileFromBenchmark, AGENT_TOOL_DIRECTIVE } = require('../main/profiles');
 
 function tmpdir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bm-eng-' + name + '-'));
@@ -439,6 +439,92 @@ describe('Tool-calling flags and Agent Mode prompt', () => {
     const empty = buildAgentSystemPrompt([], '');
     assert.ok(empty.includes(AGENT_TOOL_DIRECTIVE));
     assert.match(empty, /No MCP tools are connected/);
+  });
+});
+
+describe('Speculative decoding draft pairing and LoRA flags', () => {
+  const d = { id: 'llamacpp-cpu', family: 'llama.cpp', serverBinary: 'llama-server' };
+  const a = new LlamaCppAdapter(d, {}, { probed: true, helpFlags: { jinja: true }, devices: [] });
+
+  test('toolCalling:false emits -md draft path and --draft-max', () => {
+    const args = a.buildServerArgs('/m/base.gguf', {
+      contextLength: 4096,
+      toolCalling: false,
+      draftModelId: '/m/draft model.gguf',
+      draftMax: 8
+    }, { port: 1, bind: '127.0.0.1' });
+    const md = args.indexOf('-md');
+    assert.ok(md >= 0, '-md is present');
+    assert.equal(args[md + 1], '/m/draft model.gguf', 'draft path stays one argument');
+    const dm = args.indexOf('--draft-max');
+    assert.ok(dm >= 0);
+    assert.equal(args[dm + 1], '8');
+  });
+
+  test('draft pairing is suppressed while tool calling or Agent Mode is active', () => {
+    const defaultOn = a.buildServerArgs('/m/base.gguf', {
+      contextLength: 4096,
+      draftModelId: '/m/draft.gguf',
+      draftMax: 8
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!defaultOn.includes('-md'), 'default tool calling suppresses draft decoding');
+    assert.ok(!defaultOn.includes('--draft-max'));
+    assert.ok(!defaultOn.includes('/m/draft.gguf'));
+    const agentOn = a.buildServerArgs('/m/base.gguf', {
+      contextLength: 4096,
+      toolCalling: false,
+      agentMode: true,
+      draftModelId: '/m/draft.gguf',
+      draftMax: 8
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(!agentOn.includes('-md'), 'Agent Mode suppresses draft decoding');
+    assert.ok(!agentOn.includes('/m/draft.gguf'));
+  });
+
+  test('LoRA adapters emit --lora or --lora-scaled with clamped scales', () => {
+    const args = a.buildServerArgs('/m/base.gguf', {
+      contextLength: 4096,
+      toolCalling: false,
+      loras: [
+        { path: '/m/adapter A.gguf', scale: 1 },
+        { path: '/m/b.gguf', scale: 0.5 },
+        { path: '/m/c.gguf', scale: 3 },
+        '/m/d.gguf',
+        { path: '', scale: 0.5 }
+      ]
+    }, { port: 1, bind: '127.0.0.1' });
+    const flags = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--lora' || args[i] === '--lora-scaled') flags.push([args[i], args[i + 1]]);
+    }
+    assert.deepEqual(flags, [
+      ['--lora', '/m/adapter A.gguf'],
+      ['--lora-scaled', '/m/b.gguf:0.5'],
+      ['--lora-scaled', '/m/c.gguf:2'],
+      ['--lora', '/m/d.gguf']
+    ]);
+  });
+
+  test('profile builders preserve normalized draft and LoRA fields', () => {
+    const profile = buildOptimalProfileFromBenchmark({
+      model: { ctxTrain: 8192 },
+      run: {
+        engineId: 'llamacpp-cpu',
+        params: {
+          contextLength: 4096,
+          draftModelId: '/m/draft.gguf',
+          draftMax: '16',
+          loras: [{ path: '/m/a.gguf', scale: 0.5 }, { path: '/m/b.gguf', scale: 5 }]
+        },
+        summary: { okReps: 1, tg128: 10 }
+      }
+    });
+    assert.equal(profile.draftModelId, '/m/draft.gguf');
+    assert.equal(profile.draftMax, 16);
+    assert.deepEqual(profile.loras, [
+      { path: '/m/a.gguf', scale: 0.5 },
+      { path: '/m/b.gguf', scale: 2 }
+    ]);
   });
 });
 

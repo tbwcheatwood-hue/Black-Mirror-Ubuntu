@@ -59,6 +59,41 @@ function stringTags(md) {
   return [...raw].filter(v => typeof v === 'string');
 }
 
+/**
+ * Detect LoRA/adapter metadata without guessing from tensor weights (only
+ * header metadata is read). Filename heuristics are applied separately by
+ * isLoraFile() for files whose metadata omits general.type.
+ */
+function detectLoraMetadata(md = {}) {
+  const rawType = md['general.type'];
+  const type = typeof rawType === 'string' ? rawType.trim().toLowerCase() : '';
+  const rawArch = md['general.architecture'];
+  const arch = typeof rawArch === 'string' ? rawArch.trim().toLowerCase() : '';
+  const typeHint = type === 'adapter' || type === 'lora' ||
+    /(?:^|[^a-z0-9])(?:lora|adapter)(?:[^a-z0-9]|$)/i.test(type) ||
+    /(?:^|[^a-z0-9])(?:lora|adapter)(?:[^a-z0-9]|$)/i.test(arch);
+  const tags = stringTags(md);
+  const tagHint = tags.some(t => /(?:^|[^a-z0-9])(?:lora|adapter)(?:[^a-z0-9]|$)/i.test(t));
+  const keys = Object.keys(md);
+  const keyHint = keys.some(k => /^(?:lora|adapter)(?:[._-]|$)/i.test(k));
+  const rank = plainNumber(md['lora.rank'] ?? md['adapter.rank'] ?? md['lora.alpha'] ?? null);
+  return {
+    isLora: typeHint || tagHint || keyHint,
+    adapterType: typeHint ? (type || 'adapter') : null,
+    loraRank: typeof rank === 'number' ? rank : null
+  };
+}
+
+/** Is this GGUF a LoRA adapter (metadata or filename hint)? */
+function isLoraFile(fileName, metadata) {
+  if (metadata && typeof metadata === 'object') {
+    if (metadata.isLora === true || metadata.kind === 'lora') return true;
+    if (metadata.metadata && typeof metadata.metadata === 'object' && detectLoraMetadata(metadata.metadata).isLora) return true;
+    if (detectLoraMetadata(metadata).isLora) return true;
+  }
+  return /(?:^|[._\-\s])(?:lora|adapter)(?:$|[._\-\s])/i.test(String(fileName || ''));
+}
+
 function detectReasoningTags(chatTemplate, md) {
   const hay = typeof chatTemplate === 'string' ? chatTemplate : '';
   const tags = stringTags(md);
@@ -96,6 +131,7 @@ function extractMetadata(md = {}) {
   const tool = detectToolCapabilities(chatTemplate, md);
   const reasoning = detectReasoningTags(chatTemplate, md);
   const keys = Object.keys(md);
+  const lora = detectLoraMetadata(md);
   const hasVision = !!(
     md['clip.has_vision_encoder'] === true ||
     keys.some(k => k.startsWith('clip.') || k.startsWith('vision.') || k.startsWith('mmproj.')) ||
@@ -115,6 +151,9 @@ function extractMetadata(md = {}) {
     addBosToken: typeof md['tokenizer.ggml.add_bos_token'] === 'boolean' ? md['tokenizer.ggml.add_bos_token'] : null,
     addEosToken: typeof md['tokenizer.ggml.add_eos_token'] === 'boolean' ? md['tokenizer.ggml.add_eos_token'] : null,
     hasVision,
+    isLora: lora.isLora,
+    adapterType: lora.adapterType,
+    loraRank: lora.loraRank,
     supportsTools: tool.supported,
     toolCallStyle: tool.style,
     toolCallMarkers: tool.markers,
@@ -408,7 +447,7 @@ function isMmprojFile(fileName) {
 }
 
 module.exports = {
-  GgufParseError, GgufReader, parseGguf, summarize, FILE_TYPE_MAP, T, detectSplit, isMmprojFile,
+  GgufParseError, GgufReader, parseGguf, summarize, FILE_TYPE_MAP, T, detectSplit, isMmprojFile, isLoraFile,
   GGUF_METADATA_VERSION, REASONING_TAG_CONVENTIONS, TOOL_CALL_MARKERS, extractMetadata,
-  detectReasoningTags, detectToolCapabilities
+  detectReasoningTags, detectToolCapabilities, detectLoraMetadata
 };

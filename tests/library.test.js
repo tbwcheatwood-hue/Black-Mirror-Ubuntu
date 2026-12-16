@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const { buildGguf } = require('./helpers/ggufbuilder');
 const { ModelLibrary } = require('../main/models/library');
+const { isLoraFile } = require('../main/models/gguf');
 
 function tmpdir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bm-lib-' + name + '-'));
@@ -129,6 +130,64 @@ describe('Model library', () => {
     assert.equal(lib.getProfile(a).threads, 8);
     lib.deleteProfile(a);
     assert.equal(lib.getProfile(a), null);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(modelsDir, { recursive: true, force: true });
+  });
+
+  test('detects LoRA adapters, filters them, and resolves attachment paths safely', async () => {
+    const dataDir = makeDataDir();
+    const modelsDir = tmpdir('models-lora');
+    const base = path.join(modelsDir, 'base-model.gguf');
+    const loraByName = path.join(modelsDir, 'Qwen3-8B-lora.gguf');
+    const loraByMeta = path.join(modelsDir, 'my-update.gguf');
+    const projector = path.join(modelsDir, 'mmproj-base-f16.gguf');
+    fs.writeFileSync(base, buildGguf({ kv: { 'general.name': ['string', 'Base'] } }));
+    fs.writeFileSync(loraByName, buildGguf({ kv: { 'general.name': ['string', 'DeliveryLoRA'] } }));
+    fs.writeFileSync(loraByMeta, buildGguf({ kv: {
+      'general.name': ['string', 'StyleAdapter'],
+      'general.type': ['string', 'adapter'],
+      'lora.rank': ['u32', 16]
+    } }));
+    fs.writeFileSync(projector, buildGguf({ kv: { 'general.name': ['string', 'Projector'] } }));
+
+    assert.equal(isLoraFile('Qwen3-8B-lora.gguf'), true);
+    assert.equal(isLoraFile('my-update.gguf', { 'general.type': 'adapter' }), true);
+    assert.equal(isLoraFile('base-model.gguf'), false);
+
+    const lib = new ModelLibrary(dataDir, console);
+    lib.addScanDir(modelsDir);
+    await lib.refresh();
+
+    assert.equal(lib.get(base).kind, 'model');
+    assert.equal(lib.get(projector).kind, 'mmproj');
+    const byName = lib.get(loraByName);
+    const byMeta = lib.get(loraByMeta);
+    assert.equal(byName.kind, 'lora');
+    assert.equal(byMeta.kind, 'lora');
+    assert.equal(byMeta.isLora, true);
+    assert.equal(byMeta.adapterType, 'adapter');
+    assert.equal(byMeta.loraRank, 16);
+    assert.equal(lib.listLoras().length, 2);
+    assert.equal(lib.listLoraAdapters().length, 2);
+    assert.equal(lib.list({ onlyValid: true, kind: 'lora' }).length, 2);
+    assert.equal(lib.list({ onlyValid: true, kind: 'model' }).length, 1);
+    assert.equal(lib.list({ onlyValid: true, excludeKinds: ['lora', 'mmproj'] }).length, 1);
+
+    assert.equal(lib.resolveLoraPath(loraByName), loraByName);
+    assert.equal(lib.resolveLoraPath(base), null, 'base models are rejected as LoRA adapters');
+    assert.equal(lib.resolveLoraPath(path.join(modelsDir, 'missing.gguf')), null);
+    const resolved = lib.resolveLoraAdapters([
+      { path: loraByName, scale: 1 },
+      loraByMeta,
+      { path: loraByName, scale: 2.5 },
+      { path: base, scale: 0.5 },
+      { path: path.join(modelsDir, 'missing.gguf'), scale: 0.5 }
+    ]);
+    assert.deepEqual(resolved, [
+      { path: loraByName, scale: 1 },
+      { path: loraByMeta, scale: 1 },
+      { path: loraByName, scale: 2 }
+    ]);
     fs.rmSync(dataDir, { recursive: true, force: true });
     fs.rmSync(modelsDir, { recursive: true, force: true });
   });

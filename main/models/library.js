@@ -104,10 +104,12 @@ class ModelLibrary {
     try {
       const summary = gguf.summarize(filePath, stat);
       const fileName = path.basename(filePath);
+      const isMmproj = gguf.isMmprojFile(fileName);
+      const isLora = !isMmproj && gguf.isLoraFile(fileName, summary);
       const model = {
         ...summary,
         fileName,
-        kind: gguf.isMmprojFile(fileName) ? 'mmproj' : 'model',
+        kind: isMmproj ? 'mmproj' : (isLora ? 'lora' : 'model'),
         split: gguf.detectSplit(fileName), // null for single-file models
         mtimeMs: stat.mtimeMs,
         indexedAt: Date.now(),
@@ -116,6 +118,7 @@ class ModelLibrary {
         origin: this.data.origins[filePath] || null
       };
       if (model.kind === 'mmproj') model.hasVision = true;
+      if (model.kind === 'lora') model.isLora = true;
       this.data.models[filePath] = model;
       return model;
     } catch (e) {
@@ -207,7 +210,7 @@ class ModelLibrary {
   _annotateSplits() {
     const groups = new Map(); // `${dir}::${base}` -> [models]
     for (const m of Object.values(this.data.models)) {
-      if (m.invalid || !m.split) continue;
+      if (m.invalid || !m.split || m.kind !== 'model') continue;
       const key = `${path.dirname(m.path)}::${m.split.base}`;
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(m);
@@ -238,8 +241,56 @@ class ModelLibrary {
     return Object.values(this.data.models).filter(m => m.kind === 'mmproj' && !m.invalid);
   }
 
+  /** LoRA/adapter GGUF files found in the library. */
+  listLoras() {
+    return Object.values(this.data.models).filter(m => m.kind === 'lora' && !m.invalid);
+  }
+
+  /** Convenience alias for callers that prefer the explicit adapter name. */
+  listLoraAdapters() {
+    return this.listLoras();
+  }
+
+  /**
+   * Resolve a LoRA adapter path safely. Rejects empty/NUL paths, non-GGUF
+   * files, missing files and indexed files that are not LoRA adapters.
+   */
+  resolveLoraPath(filePath) {
+    if (typeof filePath !== 'string' || !filePath.trim() || filePath.includes('\u0000')) return null;
+    const p = path.resolve(filePath.trim());
+    if (!p.toLowerCase().endsWith('.gguf')) return null;
+    try { if (!fs.statSync(p).isFile()) return null; } catch (_) { return null; }
+    const indexed = this.data.models[p];
+    if (indexed && (indexed.invalid || indexed.kind !== 'lora')) return null;
+    return p;
+  }
+
+  /**
+   * Normalize a list of LoRA attachments into [{ path, scale }].
+   * Accepts path strings or { path, scale } objects; scales clamp to 0..2.
+   */
+  resolveLoraAdapters(adapters) {
+    if (!Array.isArray(adapters)) return [];
+    const out = [];
+    for (const entry of adapters) {
+      let rawPath = null;
+      let rawScale = 1;
+      if (typeof entry === 'string') rawPath = entry;
+      else if (entry && typeof entry === 'object') {
+        rawPath = entry.path || entry.filePath || entry.file || entry.adapter || null;
+        if (entry.scale !== undefined && entry.scale !== null && entry.scale !== '') rawScale = entry.scale;
+      }
+      const resolved = this.resolveLoraPath(rawPath);
+      if (!resolved) continue;
+      const n = Number(rawScale);
+      const scale = Number.isFinite(n) ? Math.min(2, Math.max(0, Math.round(n * 1000) / 1000)) : 1;
+      out.push({ path: resolved, scale });
+    }
+    return out;
+  }
+
   _mmprojCandidates(model) {
-    if (!model || model.kind === 'mmproj' || model.invalid) return [];
+    if (!model || model.kind !== 'model' || model.invalid) return [];
     const dir = path.dirname(model.path);
     const projectors = this.listMmproj();
     const sameDirCount = projectors.filter(p => path.dirname(p.path) === dir).length;
@@ -279,7 +330,7 @@ class ModelLibrary {
       if (m.kind === 'mmproj') delete m.pairedModelPath;
     }
     for (const m of Object.values(this.data.models)) {
-      if (!m || m.invalid || m.kind === 'mmproj') continue;
+      if (!m || m.invalid || m.kind !== 'model') continue;
       const explicitPath = links[m.path] ? path.resolve(links[m.path]) : null;
       const explicit = explicitPath ? this.data.models[explicitPath] : null;
       if (explicit && !explicit.invalid && explicit.kind === 'mmproj') {
@@ -307,7 +358,7 @@ class ModelLibrary {
   linkedMmprojFor(modelPath) {
     const p = path.resolve(modelPath);
     const model = this.data.models[p];
-    if (!model || model.invalid || model.kind === 'mmproj') return null;
+    if (!model || model.invalid || model.kind !== 'model') return null;
     const links = this.data.mmprojLinks || {};
     if (links[p]) {
       const explicitPath = path.resolve(links[p]);
@@ -454,6 +505,9 @@ class ModelLibrary {
     }
     if (filter.arch) models = models.filter(m => m.architecture === filter.arch);
     if (filter.quant) models = models.filter(m => m.quant === filter.quant);
+    if (filter.kind) models = models.filter(m => m.kind === filter.kind);
+    if (Array.isArray(filter.kinds)) models = models.filter(m => filter.kinds.includes(m.kind));
+    if (Array.isArray(filter.excludeKinds)) models = models.filter(m => !filter.excludeKinds.includes(m.kind));
     if (filter.category) models = models.filter(m => (this.data.categories[filter.category] || []).includes(m.path));
     if (filter.onlyValid) models = models.filter(m => !m.invalid);
     // decorate with favorite flag + profile existence
