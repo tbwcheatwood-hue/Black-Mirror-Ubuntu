@@ -12,8 +12,9 @@ const { LmStudioAdapter } = require('../main/engines/adapters');
 
 /** LM Studio-shaped library, as /api/v0/models reports it. */
 const LIBRARY = [
-  { id: 'qwen3.5-9b', type: 'vlm', state: 'loaded', quantization: 'Q4_K_M', arch: 'qwen35' },
-  { id: 'ibm/granite-3.2-8b', type: 'llm', state: 'not-loaded', quantization: 'Q4_K_M', arch: 'granite' },
+  { id: 'qwen3.5-9b', type: 'vlm', state: 'loaded', quantization: 'Q4_K_M', arch: 'qwen35', max_context_length: 131072, loaded_context_length: 32768 },
+  { id: 'qwen/loaded-no-ctx', type: 'llm', state: 'loaded', quantization: 'Q4_K_M', arch: 'qwen3', max_context_length: 262144 },
+  { id: 'ibm/granite-3.2-8b', type: 'llm', state: 'not-loaded', quantization: 'Q4_K_M', arch: 'granite', max_context_length: 65536 },
   { id: 'text-embedding-nomic-embed-text-v1.5', type: 'embeddings', state: 'not-loaded' }
 ];
 
@@ -44,10 +45,19 @@ describe('attach-lifecycle engines (LM Studio)', () => {
     const seen = [];
     const list = await new LmStudioAdapter({ id: 'lmstudio' }, {}).listModels('http://127.0.0.1:1234', async url => { seen.push(url); return online(); });
     assert.deepEqual(seen, ['http://127.0.0.1:1234/api/v0/models']);
-    assert.deepEqual(list.map(m => m.id), ['qwen3.5-9b', 'ibm/granite-3.2-8b']);
+    assert.deepEqual(list.map(m => m.id), ['qwen3.5-9b', 'qwen/loaded-no-ctx', 'ibm/granite-3.2-8b']);
     assert.equal(list[0].state, 'loaded');
-    assert.equal(list[1].quant, 'Q4_K_M');
-    assert.equal(list[1].architecture, 'granite');
+    assert.equal(list[0].loadedContextLength, 32768);
+    assert.equal(list[0].maxContextLength, 131072);
+    assert.equal(list[0].contextLength, 32768, 'chat uses the loaded context, not the model maximum');
+    assert.equal(list[1].state, 'loaded');
+    assert.equal(list[1].loadedContextLength, null);
+    assert.equal(list[1].maxContextLength, 262144);
+    assert.equal(list[1].contextLength, null, 'a loaded model without loaded_context_length does not fall back to max_context_length');
+    assert.equal(list[2].quant, 'Q4_K_M');
+    assert.equal(list[2].architecture, 'granite');
+    assert.equal(list[2].loadedContextLength, null);
+    assert.equal(list[2].contextLength, 65536);
   });
 
   test('attaches without spawning: no pid, mode attached, model key kept as identity', async () => {

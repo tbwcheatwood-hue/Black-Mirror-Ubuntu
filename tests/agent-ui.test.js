@@ -5,7 +5,10 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const { AgentUI, buildChatApiMessages } = require('../renderer/js/views/chat');
+const {
+  AgentUI, buildChatApiMessages, buildChatTargets, chooseChatTargetId,
+  chatContextLimit, fitChatMessages, formatChatError
+} = require('../renderer/js/views/chat');
 const ContextBudget = require('../renderer/js/contextbudget');
 const { applyAgenticCodingPreset } = require('../renderer/js/views/servers');
 const {
@@ -332,6 +335,105 @@ describe('Renderer audit regressions', () => {
     assert.equal(out[2].tool_calls.length, 1);
     assert.equal(out[2].tool_calls[0].id, 'call_1');
     assert.equal(out[3].tool_call_id, 'call_1');
+  });
+
+  test('chat targets follow the model LM Studio actually has loaded', () => {
+    const server = {
+      id: 'srv-lm', status: 'running', engineId: 'lmstudio', family: 'lmstudio', mode: 'attached',
+      model: 'qwen/qwen3-30b-a3b', displayName: 'qwen/qwen3-30b-a3b', port: 1234,
+      startedAt: 100, params: { contextLength: 32768 }
+    };
+    const targets = buildChatTargets([server], {
+      'srv-lm': [
+        { id: 'qwen/qwen4-35b-a3b', displayName: 'qwen/qwen4-35b-a3b', state: 'loaded', loadedContextLength: 12288, maxContextLength: 1048576, contextLength: 12288 },
+        { id: 'qwen/qwen3-30b-a3b', displayName: 'qwen/qwen3-30b-a3b', state: 'not-loaded', maxContextLength: 32768, contextLength: 32768 }
+      ]
+    });
+    assert.equal(targets.length, 1, 'only loaded LM Studio models are offered');
+    assert.equal(targets[0].modelKey, 'qwen/qwen4-35b-a3b');
+    assert.equal(targets[0].loaded, true);
+    assert.equal(targets[0].contextLength, 12288);
+    assert.equal(chatContextLimit(targets[0], { params: { contextLength: 32768 } }), 12288);
+  });
+
+  test('chat target selection prefers the newest running server, not the first stale one', () => {
+    const servers = [
+      { id: 'srv-old', status: 'running', engineId: 'lmstudio', family: 'lmstudio', mode: 'attached', model: 'qwen/qwen3-30b-a3b', displayName: 'qwen/qwen3-30b-a3b', port: 1234, startedAt: 100, params: {} },
+      { id: 'srv-new', status: 'running', engineId: 'llamacpp-vulkan', family: 'llama.cpp', model: '/models/new.gguf', displayName: 'new', port: 8082, startedAt: 200, params: { contextLength: 32768 } }
+    ];
+    const targets = buildChatTargets(servers, {});
+    assert.equal(targets.length, 2);
+    const chosen = chooseChatTargetId(targets);
+    const target = targets.find(t => t.id === chosen);
+    assert.equal(target.serverId, 'srv-new');
+    assert.equal(chooseChatTargetId(targets, 'srv-old::qwen/qwen3-30b-a3b'), 'srv-old::qwen/qwen3-30b-a3b', 'explicit selection is kept');
+  });
+
+  test('unloaded LM Studio model uses a conservative context cap until loaded', () => {
+    const server = {
+      id: 'srv-lm', status: 'running', engineId: 'lmstudio', family: 'lmstudio', mode: 'attached',
+      model: 'qwen/qwen4-35b-a3b', displayName: 'qwen/qwen4-35b-a3b', port: 1234, startedAt: 100, params: { contextLength: 32768 }
+    };
+    const targets = buildChatTargets([server], {
+      'srv-lm': [{ id: 'qwen/qwen4-35b-a3b', state: 'not-loaded', maxContextLength: 1048576, contextLength: 1048576 }]
+    });
+    assert.equal(targets.length, 1);
+    assert.equal(targets[0].loaded, false);
+    assert.equal(chatContextLimit(targets[0], { params: { contextLength: 32768 } }), 8192);
+  });
+
+  test('loaded LM Studio model without loaded context does not use max_context_length', () => {
+    const server = {
+      id: 'srv-lm', status: 'running', engineId: 'lmstudio', family: 'lmstudio', mode: 'attached',
+      model: 'qwen/loaded-no-ctx', displayName: 'qwen/loaded-no-ctx', port: 1234, startedAt: 100, params: { contextLength: 32768 }
+    };
+    const targets = buildChatTargets([server], {
+      'srv-lm': [
+        { id: 'qwen/loaded-no-ctx', state: 'loaded', loadedContextLength: null, maxContextLength: 262144, contextLength: null }
+      ]
+    });
+    assert.equal(targets.length, 1);
+    assert.equal(targets[0].loaded, true);
+    assert.equal(targets[0].maxContextLength, 262144);
+    assert.equal(targets[0].contextLength, null, 'the model max is not the loaded context');
+    assert.equal(chatContextLimit(targets[0], { params: { contextLength: 32768 } }), 8192, 'falls back to the safe LM Studio default, not 262144');
+  });
+
+  test('fitChatMessages trims oldest history, keeps system and latest user, and pairs tool calls', () => {
+    const messages = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'a'.repeat(400) },
+      {
+        role: 'assistant', content: null,
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: '{}' } }]
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'x'.repeat(400) },
+      { role: 'assistant', content: 'b'.repeat(400) },
+      { role: 'user', content: 'latest' }
+    ];
+    const fit = fitChatMessages(messages, { contextLength: 90, tools: [], reserveTokens: 0 });
+    assert.equal(fit.over, false);
+    assert.ok(fit.omitted >= 2);
+    assert.equal(fit.messages[0].role, 'system');
+    assert.equal(fit.messages[fit.messages.length - 1].content, 'latest');
+    assert.equal(fit.messages.some(m => m.role === 'tool'), false, 'dropped tool call group has no orphan tool message');
+  });
+
+  test('fitChatMessages reports over-limit when even the latest user message cannot fit', () => {
+    const fit = fitChatMessages([
+      { role: 'system', content: 's'.repeat(400) },
+      { role: 'user', content: 'u'.repeat(400) }
+    ], { contextLength: 50, tools: [], reserveTokens: 0 });
+    assert.equal(fit.over, true);
+    assert.equal(fit.messages.length, 2);
+  });
+
+  test('formatChatError explains LM Studio terminated errors with the context limit', () => {
+    const msg = formatChatError('terminated', { contextLength: 8192 });
+    assert.match(msg, /terminated/);
+    assert.match(msg, /8,192 tokens/);
+    assert.match(msg, /context window/i);
+    assert.equal(formatChatError('some other failure'), 'some other failure');
   });
 
   test('formatTps keeps a measured zero value', () => {

@@ -78,6 +78,191 @@ function buildChatApiMessages(messages = [], systemPrompt = '') {
   return out;
 }
 
+const ChatContextBudget = (typeof ContextBudget !== 'undefined')
+  ? ContextBudget
+  : (typeof require === 'function' ? require('../contextbudget') : null);
+
+/** Build the model label shown for a server (never "undefined" or empty). */
+function serverLabelForTarget(server) {
+  if (!server) return null;
+  const raw = server.displayName
+    || (server.model ? String(server.model).split(/[/\\]/).pop() : null)
+    || null;
+  if (!raw || raw === 'undefined' || raw === 'null') return null;
+  return String(raw).replace(/\.gguf$/i, '');
+}
+
+function chatTargetId(serverId, modelKey) {
+  return `${serverId}::${modelKey || ''}`;
+}
+
+/**
+ * Build selectable chat targets from running servers.
+ * LM Studio is attach-only: follow the model LM Studio currently has loaded
+ * instead of the stale model key saved when the server was attached.
+ */
+function buildChatTargets(servers = [], lmModelsByServer = {}) {
+  const list = Array.isArray(servers) ? servers : [];
+  const modelsByServer = lmModelsByServer && typeof lmModelsByServer === 'object' ? lmModelsByServer : {};
+  const out = [];
+  for (const s of list) {
+    if (!s || !(s.status === 'running' || s.status === 'starting')) continue;
+    const family = String(s.family || s.engineId || '').toLowerCase();
+    const isLmStudio = family === 'lmstudio';
+    if (isLmStudio) {
+      const models = Array.isArray(modelsByServer[s.id]) ? modelsByServer[s.id] : [];
+      const loaded = models.filter(m => m && m.id && (m.state === 'loaded' || m.loaded === true));
+      const fallback = s.model ? models.find(m => m && m.id === s.model) : null;
+      const chosen = loaded.length
+        ? loaded
+        : (fallback ? [fallback] : (s.model ? [{ id: s.model, state: s.state || 'not-loaded' }] : []));
+      for (const m of chosen) {
+        const key = String(m.id);
+        const isLoaded = m.state === 'loaded' || m.loaded === true;
+        const loadedContextLength = Number(m.loadedContextLength) || null;
+        const maxContextLength = Number(m.maxContextLength) || null;
+        out.push({
+          id: chatTargetId(s.id, key),
+          serverId: s.id,
+          server: s,
+          modelKey: key,
+          label: m.displayName || key,
+          engineId: s.engineId || 'lmstudio',
+          family: s.family || 'lmstudio',
+          port: s.port,
+          mode: s.mode || null,
+          loaded: isLoaded,
+          // Loaded models only use their loaded context. A max is never the real limit.
+          contextLength: isLoaded
+            ? (loadedContextLength || null)
+            : (Number(m.contextLength) || maxContextLength || null),
+          maxContextLength,
+          startedAt: Number(s.startedAt) || 0
+        });
+      }
+      continue;
+    }
+    const label = serverLabelForTarget(s) || 'loaded model';
+    const ctx = Number(s.params && s.params.contextLength) || null;
+    out.push({
+      id: chatTargetId(s.id, label),
+      serverId: s.id,
+      server: s,
+      modelKey: label,
+      label,
+      engineId: s.engineId || null,
+      family: s.family || null,
+      port: s.port,
+      mode: s.mode || null,
+      loaded: s.status === 'running',
+      contextLength: ctx,
+      maxContextLength: ctx,
+      startedAt: Number(s.startedAt) || 0
+    });
+  }
+  return out;
+}
+
+/** Keep the current target if it still exists; otherwise prefer the newest server/model. */
+function chooseChatTargetId(targets = [], currentId = null) {
+  const list = Array.isArray(targets) ? targets : [];
+  if (!list.length) return null;
+  if (currentId && list.some(t => t.id === currentId)) return currentId;
+  const sorted = list.slice().sort((a, b) =>
+    (Number(b.startedAt) - Number(a.startedAt))
+    || (Number(b.loaded) - Number(a.loaded))
+  );
+  return sorted[0].id;
+}
+
+/** Effective context limit for a chat target (loaded LM Studio context, not launch params). */
+function chatContextLimit(target, config) {
+  if (!target) return null;
+  const family = String(target.family || target.engineId || '').toLowerCase();
+  const ctx = Number(target.contextLength);
+  if (family === 'lmstudio') {
+    if (target.loaded && Number.isFinite(ctx) && ctx > 0) return ctx;
+    // An unloaded LM Studio model is loaded on the first request with LM Studio's
+    // own default (often 8192). Use a conservative cap until the real loaded value exists.
+    if (Number.isFinite(ctx) && ctx > 0) return Math.min(ctx, 8192);
+    return 8192;
+  }
+  if (Number.isFinite(ctx) && ctx > 0) return ctx;
+  if (target.server && target.server.params && target.server.params.contextLength) {
+    return Number(target.server.params.contextLength) || null;
+  }
+  if (config && config.params && config.params.contextLength) return Number(config.params.contextLength) || null;
+  return null;
+}
+
+/**
+ * Drop the oldest chat messages until the request fits the context limit.
+ * Keeps leading system messages and the newest user message. Tool-call groups
+ * are dropped together so OpenAI message pairing stays valid.
+ */
+function fitChatMessages(messages = [], opts = {}) {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const limit = Number(opts.contextLength) || 0;
+  if (!list.length || !limit || !ChatContextBudget) {
+    return { messages: list, omitted: 0, over: false, used: null, limit };
+  }
+  const tools = Array.isArray(opts.tools) ? opts.tools : [];
+  const toolsTokens = tools.length ? ChatContextBudget.estimateTokens(JSON.stringify(tools)) : 0;
+  const reserve = Math.max(0, Number(opts.reserveTokens) || 0);
+  const messageTokens = m => ChatContextBudget.messageTokens(m);
+  const count = arr => arr.reduce((sum, m) => sum + messageTokens(m), 0);
+  let used = count(list) + toolsTokens + reserve;
+  if (used <= limit) return { messages: list, omitted: 0, over: false, used, limit, toolsTokens };
+
+  let systemEnd = 0;
+  while (systemEnd < list.length && list[systemEnd] && list[systemEnd].role === 'system') systemEnd++;
+  const out = list.slice();
+  let omitted = 0;
+  while (used > limit) {
+    let lastUser = -1;
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (out[i] && out[i].role === 'user') { lastUser = i; break; }
+    }
+    if (lastUser < 0) lastUser = out.length - 1;
+    let dropAt = -1;
+    for (let i = systemEnd; i < lastUser; i++) {
+      if (!out[i] || out[i].role === 'system') continue;
+      dropAt = i;
+      break;
+    }
+    if (dropAt < 0) break;
+    const first = out[dropAt];
+    used -= messageTokens(first);
+    out.splice(dropAt, 1);
+    omitted++;
+    if (first && first.role === 'assistant' && Array.isArray(first.tool_calls) && first.tool_calls.length) {
+      while (out[dropAt] && out[dropAt].role === 'tool') {
+        used -= messageTokens(out[dropAt]);
+        out.splice(dropAt, 1);
+        omitted++;
+      }
+    }
+  }
+  return { messages: out, omitted, over: used > limit, used, limit, toolsTokens };
+}
+
+/** Turn raw engine errors such as LM Studio's "terminated" into actionable text. */
+function formatChatError(message, opts = {}) {
+  const raw = String(message == null ? '' : message).trim();
+  const lower = raw.toLowerCase();
+  const limit = Number(opts.contextLength);
+  const ctx = Number.isFinite(limit) && limit > 0 ? ` (context limit ${limit.toLocaleString()} tokens)` : '';
+  const contextFailure = lower === 'terminated'
+    || lower.includes('terminated')
+    || lower.includes('exceeds the available context')
+    || lower.includes('context size')
+    || lower.includes('out of memory');
+  if (contextFailure) {
+    return `The engine stopped this request ("${raw || 'terminated'}")${ctx}. The prompt is probably larger than the model's context window. Load the model with a larger context in the engine, start a new conversation, or turn off Agent Mode.`;
+  }
+  return raw || 'Inference request failed';
+}
+
 /** Pure Agent Mode helpers (also exported for Node tests). */
 const AgentUI = (() => {
   const READ_WORDS = new Set(['read', 'list', 'search', 'find', 'get', 'stat', 'tree', 'grep', 'open', 'view', 'show', 'inspect', 'fetch', 'query', 'glob', 'ls', 'cat', 'head', 'tail']);
@@ -603,7 +788,8 @@ const ChatView = (() => {
       audioCtx: null, audioSource: null, audioToken: 0, speaking: false, speakingId: null
     },
     structured: StructuredOutput.defaultState(),
-    windowStart: null, windowEnd: null
+    windowStart: null, windowEnd: null,
+    targets: [], selectedTargetId: null, targetPicked: false, lmModels: {}, targetSeq: 0
   };
   const WINDOW_SIZE = 80;
 
@@ -633,6 +819,9 @@ const ChatView = (() => {
     window.Bridge.on('server-state', onServerState);
     try { window.Bridge.on('mcp-event', () => { refreshMcpBridge().catch(() => {}); }); } catch (_) { /* bridge without events */ }
     onServerState(await window.Bridge.servers.list());
+    try {
+      window.addEventListener('focus', () => { refreshChatTargets().catch(() => {}); });
+    } catch (_) { /* non-fatal */ }
     updateBudget();
   }
 
@@ -663,11 +852,11 @@ const ChatView = (() => {
   }
 
   async function newConv({ silent } = {}) {
-    const server = state.servers.find(s => s.status === 'running');
-    const label = serverModelLabel(server);
+    const target = activeTarget();
+    const label = target ? (target.modelKey || target.label) : null;
     state.current = await window.Bridge.chat.create({
       model: label,
-      engineId: server ? (server.engineId || null) : null
+      engineId: target ? (target.engineId || null) : null
     });
     state.convMessages = [];
     state.searchHits = null;
@@ -953,14 +1142,28 @@ const ChatView = (() => {
   }
 
   function currentContextMax() {
-    const server = activeServer();
-    if (server && server.params && server.params.contextLength) return Number(server.params.contextLength);
+    const target = activeTarget();
+    if (target) {
+      const limit = chatContextLimit(target, state.config);
+      if (limit) return limit;
+    }
     if (state.config && state.config.params && state.config.params.contextLength) return Number(state.config.params.contextLength);
     return null;
   }
 
+  function activeTarget() {
+    if (!state.targets.length) return null;
+    let target = state.targets.find(t => t.id === state.selectedTargetId) || null;
+    if (!target) {
+      state.selectedTargetId = chooseChatTargetId(state.targets);
+      target = state.targets.find(t => t.id === state.selectedTargetId) || null;
+    }
+    return target;
+  }
+
   function activeServer() {
-    return state.servers.find(s => s.status === 'running' || s.status === 'starting') || null;
+    const target = activeTarget();
+    return target ? target.server : null;
   }
 
   function thinkingEnabled() {
@@ -1790,7 +1993,18 @@ const ChatView = (() => {
   function updateAgentWarning() {
     const el = $('agent-mode-warning');
     if (!el) return;
-    const warning = state.agentMode ? AgentUI.agentServerWarning(activeServer(), state.config) : null;
+    const target = activeTarget();
+    let serverForWarning = target ? target.server : activeServer();
+    if (target && serverForWarning) {
+      const limit = chatContextLimit(target, state.config);
+      if (limit) {
+        serverForWarning = {
+          ...serverForWarning,
+          params: { ...(serverForWarning.params || {}), contextLength: limit }
+        };
+      }
+    }
+    const warning = state.agentMode ? AgentUI.agentServerWarning(serverForWarning, state.config) : null;
     if (warning) {
       el.textContent = warning;
       el.classList.remove('hidden');
@@ -1889,51 +2103,134 @@ const ChatView = (() => {
     updateAgentUi();
   }
 
-  function onServerState(servers) {
-    state.servers = servers || [];
-    const running = state.servers.find(s => s.status === 'running');
-    const badge = $('chat-server-badge');
-    if (running) {
-      badge.className = 'badge badge-on';
-      const model = serverModelLabel(running) || 'model';
-      const engine = running.engineId || running.family || 'engine';
-      badge.textContent = `${model} · ${engine} · :${running.port}`;
-      $('api-endpoint-chip').textContent = running.baseUrl + '/v1';
-      $('composer-warn').classList.add('hidden');
-      populateModelSelect(running);
+  function rebuildTargets() {
+    const pickedId = state.targetPicked ? state.selectedTargetId : null;
+    state.targets = buildChatTargets(state.servers, state.lmModels);
+    const keepPicked = pickedId && state.targets.some(t => t.id === pickedId);
+    if (keepPicked) {
+      state.selectedTargetId = pickedId;
     } else {
-      badge.className = 'badge badge-off';
-      badge.textContent = 'no server running';
-      $('composer-warn').classList.remove('hidden');
-      $('composer-warn').textContent = 'No local server is running. Launch one from Servers → Launch model server. Chat requires a local inference process.';
-      $('chat-model-select').innerHTML = '<option>—</option>';
+      // Follow the newest running server/model unless the user picked a target that still exists.
+      state.selectedTargetId = chooseChatTargetId(state.targets, null);
+      state.targetPicked = false;
     }
-    updateBudget();
-    updateAgentWarning();
+    updateChatTargetsUi();
   }
 
-  function populateModelSelect(server) {
+  async function refreshChatTargets() {
+    const seq = ++state.targetSeq;
+    const running = (state.servers || []).filter(s => s && (s.status === 'running' || s.status === 'starting'));
+    const liveIds = new Set(running.map(s => s.id));
+    for (const id of Object.keys(state.lmModels)) {
+      if (!liveIds.has(id)) delete state.lmModels[id];
+    }
+    for (const s of running) {
+      const family = String(s.family || s.engineId || '').toLowerCase();
+      if (family !== 'lmstudio') continue;
+      try {
+        if (window.Bridge.servers && typeof window.Bridge.servers.engineModels === 'function') {
+          const list = await window.Bridge.servers.engineModels(s.engineId || 'lmstudio', { port: Number(s.port) });
+          if (seq !== state.targetSeq) return;
+          state.lmModels[s.id] = Array.isArray(list) ? list : [];
+        }
+      } catch (_) {
+        if (seq !== state.targetSeq) return;
+        state.lmModels[s.id] = state.lmModels[s.id] || [];
+      }
+    }
+    if (seq !== state.targetSeq) return;
+    rebuildTargets();
+    updateBudget();
+    updateAgentWarning();
+    syncConversationModel().catch(() => {});
+  }
+
+  function onServerState(servers) {
+    state.servers = servers || [];
+    rebuildTargets();
+    updateBudget();
+    updateAgentWarning();
+    refreshChatTargets().catch(() => {});
+  }
+
+  function updateChatTargetsUi() {
+    const target = activeTarget();
+    const badge = $('chat-server-badge');
     const sel = $('chat-model-select');
-    const label = serverModelLabel(server) || 'loaded model';
+    const warn = $('composer-warn');
+    if (!target) {
+      if (badge) { badge.className = 'badge badge-off'; badge.textContent = 'no server running'; }
+      if (sel) { sel.innerHTML = '<option>—</option>'; sel.disabled = true; }
+      if (warn) {
+        warn.classList.remove('hidden');
+        warn.textContent = 'No local server is running. Launch one from Servers → Launch model server. Chat requires a local inference process.';
+      }
+      return;
+    }
+    const server = target.server;
+    if (badge) {
+      badge.className = 'badge badge-on';
+      badge.textContent = `${target.label} · ${target.engineId || target.family || 'engine'} · :${target.port || server.port}`;
+    }
+    const chip = $('api-endpoint-chip');
+    if (chip && server.baseUrl) chip.textContent = server.baseUrl + '/v1';
+    if (warn) warn.classList.add('hidden');
+    populateModelSelect(target);
+  }
+
+  function populateModelSelect(target) {
+    const sel = $('chat-model-select');
+    if (!sel) return;
     sel.innerHTML = '';
-    const option = document.createElement('option');
-    option.textContent = label;
-    sel.appendChild(option);
-    sel.disabled = true;
+    for (const t of state.targets) {
+      const option = document.createElement('option');
+      option.value = t.id;
+      option.textContent = `${t.label}${t.loaded ? ' · loaded' : ''}${t.port ? ' · :' + t.port : ''}`;
+      sel.appendChild(option);
+    }
+    sel.value = target.id;
+    sel.disabled = state.targets.length <= 1;
+    sel.onchange = () => {
+      state.selectedTargetId = sel.value;
+      state.targetPicked = true;
+      updateChatTargetsUi();
+      updateBudget();
+      updateAgentWarning();
+      syncConversationModel().catch(() => {});
+    };
+  }
+
+  async function syncConversationModel(target = activeTarget()) {
+    if (!target || !state.current) return;
+    const model = target.modelKey || target.label;
+    const engineId = target.engineId || null;
+    if (state.current.model === model && (state.current.engineId || null) === engineId) return;
+    try {
+      state.current = await window.Bridge.chat.setMeta(state.current.id, { model, engineId });
+      const item = state.convs.find(c => c.id === state.current.id);
+      if (item) { item.model = model; item.engineId = engineId; }
+      renderConvList();
+    } catch (_) { /* non-fatal */ }
   }
 
   async function send() {
     const input = $('composer-input');
     const text = input.value.trim();
     if ((!text && !state.attachments.length) || state.streaming) return;
-    const server = activeServer();
-    if (!server) { toast('Start a server first (Servers view)', 'warn'); return; }
+    await refreshChatTargets().catch(() => {});
+    const target = activeTarget();
+    if (!target) { toast('Start a server first (Servers view)', 'warn'); return; }
     input.value = '';
     input.style.height = 'auto';
+    await syncConversationModel(target);
 
     const attachments = state.attachments.splice(0, state.attachments.length);
     renderAttachments();
-    const userMsg = await window.Bridge.chat.append(state.current.id, { role: 'user', content: text, attachments });
+    const userMsg = await window.Bridge.chat.append(state.current.id, {
+      role: 'user', content: text, attachments,
+      model: target.modelKey || target.label,
+      engineId: target.engineId || null
+    });
     state.convMessages.push(userMsg);
     resetWindow();
     renderMessages();
@@ -1946,7 +2243,8 @@ const ChatView = (() => {
   }
 
   async function generate(opts = {}) {
-    const server = activeServer();
+    const target = activeTarget();
+    const server = target ? target.server : null;
     if (!server || !state.current) return;
     let structuredOpts = null;
     if (state.structured && state.structured.enabled) {
@@ -1959,30 +2257,13 @@ const ChatView = (() => {
       ? { mode: 'json_schema', name: structuredOpts.jsonSchemaName || null, schema: structuredSchema }
       : (structuredOpts && structuredOpts.grammar ? { mode: 'grammar' } : null);
     const baseMessages = Array.isArray(opts.baseMessages) ? opts.baseMessages : state.convMessages;
-    const modelLabel = serverModelLabel(server);
-    const messages = buildApiMessages(baseMessages);
-    const box = $('chat-messages');
-    const live = renderMessage({ role: 'assistant', content: '', ts: Date.now(), model: modelLabel }, true);
-    box.appendChild(live);
-    box.scrollTop = box.scrollHeight;
-    const bubble = live.querySelector('.msg-bubble');
-    bubble.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span>';
-    const liveTools = BMUtil.el('div', { class: 'msg-tools' });
-    live.appendChild(liveTools);
-    const liveValidation = structuredSchema
-      ? BMUtil.el('div', { class: 'structured-validation small', text: '… validating JSON' })
-      : null;
-    if (liveValidation) live.appendChild(liveValidation);
+    const modelLabel = target ? (target.label || target.modelKey) : serverModelLabel(server);
+    const requestModel = target && String(target.family || target.engineId || '').toLowerCase() === 'lmstudio'
+      ? (target.modelKey || modelLabel || 'default')
+      : (modelLabel || serverModelLabel(server) || 'default');
+    let messages = buildApiMessages(baseMessages);
 
-    if (modelLabel && state.current && !convModelLabel(state.current)) {
-      try {
-        state.current = await window.Bridge.chat.setMeta(state.current.id, {
-          model: modelLabel,
-          engineId: server.engineId || null
-        });
-        renderConvList();
-      } catch (_) { /* non-fatal */ }
-    }
+    await syncConversationModel(target);
 
     let tools = [];
     try {
@@ -2005,6 +2286,33 @@ const ChatView = (() => {
       if (sysIdx >= 0) messages[sysIdx] = { role: 'system', content: prompt };
       else messages.unshift({ role: 'system', content: prompt });
     }
+
+    const contextLimit = currentContextMax();
+    const maxOutTokens = Number((server.params && server.params.maxTokens)
+      || (state.config && state.config.params && state.config.params.maxTokens)
+      || 0) || 0;
+    const reserveCap = Math.max(256, Math.floor((contextLimit || 8192) * 0.125));
+    const reserveTokens = maxOutTokens > 0 ? Math.min(maxOutTokens, reserveCap) : reserveCap;
+    const fitted = fitChatMessages(messages, { contextLength: contextLimit, tools, reserveTokens });
+    const box = $('chat-messages');
+    // Always send the trimmed history. The token estimate is conservative; if the
+    // real engine still rejects the prompt, the error handler explains the limit.
+    messages = fitted.messages;
+    if (fitted.omitted > 0) {
+      toast(`Trimmed ${fitted.omitted} earlier message${fitted.omitted === 1 ? '' : 's'} to fit the ${Number(contextLimit).toLocaleString()} token context.`, 'warn', 5000);
+    }
+
+    const live = renderMessage({ role: 'assistant', content: '', ts: Date.now(), model: modelLabel }, true);
+    box.appendChild(live);
+    box.scrollTop = box.scrollHeight;
+    const bubble = live.querySelector('.msg-bubble');
+    bubble.innerHTML = '<span class="typing-dots"><span></span><span></span><span></span></span>';
+    const liveTools = BMUtil.el('div', { class: 'msg-tools' });
+    live.appendChild(liveTools);
+    const liveValidation = structuredSchema
+      ? BMUtil.el('div', { class: 'structured-validation small', text: '… validating JSON' })
+      : null;
+    if (liveValidation) live.appendChild(liveValidation);
 
     const maxSteps = Math.max(1, Math.min(50, Number(state.config && state.config.mcp && state.config.mcp.maxAgentSteps) || 15));
     state.agentToolHost = liveTools;
@@ -2075,11 +2383,16 @@ const ChatView = (() => {
         );
         return { ...fake, stopped: false, toolCalls: [] };
       }
+      const roundFit = fitChatMessages(roundMessages, {
+        contextLength: contextLimit,
+        tools: roundTools,
+        reserveTokens
+      });
       return StreamClient.chat({
         baseUrl: server.baseUrl,
-        model: modelLabel || 'default',
+        model: requestModel || 'default',
         apiKey: server.params && server.params.apiKey ? server.params.apiKey : undefined,
-        messages: roundMessages,
+        messages: roundFit.messages,
         params,
         thinking: thinkingMode,
         engineFamily: server.family || null,
@@ -2212,8 +2525,9 @@ const ChatView = (() => {
           live.remove();
         }
       } else {
-        bubble.innerHTML = `<span style="color:var(--err)">✕ ${BMUtil.esc(e.message)}</span>`;
-        toast(e.message, 'err');
+        const friendly = formatChatError(e && e.message ? e.message : String(e), { contextLength });
+        bubble.innerHTML = `<span style="color:var(--err)">✕ ${BMUtil.esc(friendly)}</span>`;
+        toast(friendly, 'err', 8000);
       }
     } finally {
       contentBatcher.dispose();
@@ -2382,5 +2696,8 @@ const ChatView = (() => {
 })();
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { ChatView, AgentUI, VoiceUI, StructuredOutput, buildChatApiMessages };
+  module.exports = {
+    ChatView, AgentUI, VoiceUI, StructuredOutput, buildChatApiMessages,
+    buildChatTargets, chooseChatTargetId, chatContextLimit, fitChatMessages, formatChatError
+  };
 }

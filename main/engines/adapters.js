@@ -772,16 +772,30 @@ class LmStudioAdapter {
     if (!res.ok) throw new EngineError(`LM Studio API error ${res.status} at ${baseUrl}`, 'api');
     const data = await res.json();
     const list = Array.isArray(data) ? data : (data.models || data.data || []);
+    const positive = v => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
     return list
       .filter(m => (m.type || 'llm') !== 'embeddings')
-      .map(m => ({
-        id: m.id || m.model || m.name,
-        displayName: m.id || m.model || m.name,
-        state: m.state || null,
-        quant: m.quantization || null,
-        architecture: m.arch || null,
-        parameterSize: null
-      }));
+      .map(m => {
+        const loadedContextLength = positive(m.loaded_context_length);
+        const maxContextLength = positive(m.max_context_length);
+        const isLoaded = m.state === 'loaded';
+        return {
+          id: m.id || m.model || m.name,
+          displayName: m.id || m.model || m.name,
+          state: m.state || null,
+          quant: m.quantization || null,
+          architecture: m.arch || null,
+          parameterSize: null,
+          loadedContextLength,
+          maxContextLength,
+          // A loaded model's real limit is the loaded context. Never substitute the
+          // model maximum there: LM Studio may load it with a smaller default.
+          contextLength: loadedContextLength || (isLoaded ? null : maxContextLength) || null
+        };
+      });
   }
 }
 
