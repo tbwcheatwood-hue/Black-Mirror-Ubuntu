@@ -69,6 +69,26 @@ describe('Conversations', () => {
     assert.equal(cs.remove('nonexistent'), false);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  test('a failed atomic conversation write removes its temp file and keeps old data', () => {
+    const dir = tmpdir('atomic');
+    const cs = new Conversations(dir, console);
+    const c = cs.create({ title: 'Atomic' });
+    const m = cs.appendMessage(c.id, { role: 'user', content: 'hello' });
+    const convDir = path.join(dir, 'conversations');
+    const file = path.join(convDir, `conv-${c.id}.json`);
+    const before = fs.readFileSync(file, 'utf8');
+    const realRename = fs.renameSync;
+    fs.renameSync = () => { throw new Error('rename failed'); };
+    try {
+      assert.throws(() => cs.updateMessage(c.id, m.id, { content: 'changed' }), /rename failed/);
+    } finally {
+      fs.renameSync = realRename;
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.deepEqual(fs.readdirSync(convDir).filter(f => f.endsWith('.tmp')), []);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
 
 describe('Config', () => {
@@ -108,6 +128,29 @@ describe('Monitor (host-appropriate paths)', () => {
       assert.equal(s.gpu.utilizationPercent, null);
     }
     m.stop();
+  });
+
+  test('start waits for a slow sample before scheduling the next poll', async () => {
+    const m = new Monitor(console, { intervalMs: 5 });
+    let calls = 0;
+    const pending = [];
+    m.sample = () => {
+      calls++;
+      return new Promise(resolve => pending.push(resolve));
+    };
+    const seen = [];
+    m.onSample = s => seen.push(s);
+    m.start();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(calls, 1, 'a slow probe must not overlap the next interval');
+    pending.shift()({ ts: 1 });
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(calls, 2, 'next poll starts only after the previous sample finishes');
+    m.stop();
+    const beforeStop = calls;
+    if (pending.length) pending.shift()({ ts: 2 });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(calls, beforeStop, 'stop cancels future polling');
   });
 
   test('managed process metrics when a tracked pid exists', async () => {

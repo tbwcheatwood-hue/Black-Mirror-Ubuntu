@@ -112,17 +112,17 @@ function readSysGpus(opts) {
     let vramBytes = null;
     let shared = false;
     const vramTotal = safeRead(read, path.join(dev, 'mem_info_vram_total'));
-    if (vramTotal && /^\d+$/.test(vramTotal.trim())) vramBytes = parseInt(vramTotal.trim(), 10);
+    vramBytes = parseSysUint(vramTotal);
     const vramUsedRaw = safeRead(read, path.join(dev, 'mem_info_vram_used'));
     let vramUsedBytes = null;
-    if (vramUsedRaw && /^\d+$/.test(vramUsedRaw.trim())) vramUsedBytes = parseInt(vramUsedRaw.trim(), 10);
+    vramUsedBytes = parseSysUint(vramUsedRaw);
     const vramFreeBytes = vramBytes != null && vramUsedBytes != null ? Math.max(0, vramBytes - vramUsedBytes) : null;
     const gtt = safeRead(read, path.join(dev, 'mem_info_gtt_total'));
     let sharedBytes = null;
-    if (gtt && /^\d+$/.test(gtt.trim())) sharedBytes = parseInt(gtt.trim(), 10);
+    sharedBytes = parseSysUint(gtt);
     const gttUsedRaw = safeRead(read, path.join(dev, 'mem_info_gtt_used'));
     let sharedUsedBytes = null;
-    if (gttUsedRaw && /^\d+$/.test(gttUsedRaw.trim())) sharedUsedBytes = parseInt(gttUsedRaw.trim(), 10);
+    sharedUsedBytes = parseSysUint(gttUsedRaw);
     if (vendor === 'intel' && vramBytes == null) shared = true;
     const temperatureC = readHwmonTemp(readdir, read, dev);
     let driver = null;
@@ -159,24 +159,37 @@ function safeRead(read, p) {
   try { return read(p, 'utf8'); } catch (_) { return null; }
 }
 
+function parseSysUint(raw) {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return null;
+  const n = Number(raw.trim());
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
 function parseNvidiaSmi(text) {
   const gpus = [];
+  const isNA = value => /^\[?n\/a\]?$/i.test(String(value == null ? '' : value).trim());
   // csv: name, memory.total, driver_version, compute_cap  OR multi-query
-  for (const line of String(text || '').split('\n')) {
+  for (const line of String(text || '').split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (!trimmed || /^name,/i.test(trimmed)) continue;
+    if (!trimmed || /^name\s*,/i.test(trimmed)) continue;
     const parts = trimmed.split(',').map(s => s.trim());
     if (parts.length < 2) continue;
-    const vram = parseInt(String(parts[1]).replace(/[^\d]/g, ''), 10);
-    const cc = parts[3] ? parts[3] : null;
+    const name = parts[0] && !isNA(parts[0]) ? parts[0] : null;
+    const vramDigits = String(parts[1] == null ? '' : parts[1]).replace(/[^\d]/g, '');
+    const vram = vramDigits ? parseInt(vramDigits, 10) : NaN;
+    const vramMB = Number.isFinite(vram) && vram >= 0 ? vram : null;
+    const driver = parts[2] && !isNA(parts[2]) ? parts[2] : null;
+    const ccRaw = parts[3] && !isNA(parts[3]) ? parts[3].trim() : '';
+    const cc = /^\d+\.\d+$/.test(ccRaw) ? ccRaw : null;
+    if (!name && vramMB == null && !driver && !cc) continue;
     gpus.push({
       vendor: 'nvidia',
-      name: parts[0] || null,
-      vramMB: Number.isFinite(vram) ? vram : null,
-      vramBytes: Number.isFinite(vram) ? vram * 1024 * 1024 : null,
-      driver: parts[2] || null,
+      name,
+      vramMB,
+      vramBytes: vramMB == null ? null : vramMB * 1024 * 1024,
+      driver,
       computeCapability: cc,
-      computeMajor: cc && cc.includes('.') ? parseInt(cc.split('.')[0], 10) : null,
+      computeMajor: cc ? parseInt(cc.split('.')[0], 10) : null,
       source: 'nvidia-smi',
       telemetry: 'nvidia-smi'
     });
@@ -204,21 +217,23 @@ function _num(value) {
  */
 function parseNvidiaTelemetry(text) {
   const gpus = [];
+  const isNA = value => /^\[?n\/a\]?$/i.test(String(value == null ? '' : value).trim());
   for (const line of String(text || '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || /^index\s*,/i.test(trimmed)) continue;
     const parts = trimmed.split(',').map(s => s.trim());
     if (parts.length < 5) continue;
     const index = _num(parts[0]);
-    const name = parts[1] || null;
+    const name = parts[1] && !isNA(parts[1]) ? parts[1] : null;
     const totalMB = _num(parts[2]);
     const usedMB = _num(parts[3]);
     const freeMB = parts.length >= 6 ? _num(parts[4]) : (totalMB != null && usedMB != null ? Math.max(0, totalMB - usedMB) : null);
     const tempC = parts.length >= 6 ? _num(parts[5]) : _num(parts[4]);
     const util = parts.length >= 7 ? _num(parts[6]) : null;
-    const toBytes = mb => (mb == null ? null : Math.round(mb * 1024 * 1024));
+    if (!name && totalMB == null && usedMB == null && freeMB == null && tempC == null && util == null) continue;
+    const toBytes = mb => (mb == null || mb < 0 ? null : Math.round(mb * 1024 * 1024));
     gpus.push({
-      index: index == null ? gpus.length : Math.round(index),
+      index: index == null || index < 0 ? gpus.length : Math.round(index),
       name,
       vramTotalBytes: toBytes(totalMB),
       vramUsedBytes: toBytes(usedMB),
@@ -240,7 +255,7 @@ function parseNvidiaTelemetry(text) {
  */
 function autoBalanceGpuSplit(gpus, opts = {}) {
   const list = Array.isArray(gpus) ? gpus : [];
-  const reserveBytes = Number(opts.reserveBytes) || 0;
+  const reserveBytes = Math.max(0, Number(opts.reserveBytes) || 0);
   const norm = list.map((g, i) => {
     const free = _num(g.vramFreeBytes ?? g.memoryFreeBytes ?? g.freeBytes);
     const total = _num(g.vramTotalBytes ?? g.vramBytes ?? g.memoryTotalBytes ?? g.totalBytes);
@@ -307,7 +322,7 @@ function probeNvidia(smi, run) {
     elapsed += Date.now() - startedAt;
     return r;
   };
-  const ok = r => !!r && r.status === 0 && r.stdout.trim();
+  const ok = r => !!r && r.status === 0 && typeof r.stdout === 'string' && r.stdout.trim();
   const FULL = ['--query-gpu=name,memory.total,driver_version,compute_cap', '--format=csv,noheader'];
   const PLAIN = ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader'];
   let query = nvidiaCache.capRejected ? null : timed(FULL);
@@ -322,7 +337,12 @@ function probeNvidia(smi, run) {
   }
   // The header is only read for the CUDA version, so skip it when no device answered.
   const header = ok(query) ? timed([]) : { stdout: '', stderr: '' };
-  const result = { query, ok: ok(query), header: header.stdout + header.stderr, capMissing };
+  const result = {
+    query,
+    ok: ok(query),
+    header: String((header && header.stdout) || '') + String((header && header.stderr) || ''),
+    capMissing
+  };
   if (elapsed > NVIDIA_SLOW_MS) {
     Object.assign(nvidiaCache, { at: Date.now(), slow: true, elapsedMs: elapsed, result });
   }
@@ -342,7 +362,16 @@ function probeHardware(opts = {}) {
   const read = opts.readFileSync || ((p, enc) => fs.readFileSync(p, enc || 'utf8'));
   const exists = opts.existsSync || fs.existsSync;
   const readdir = opts.readdirSync || fs.readdirSync;
-  const run = opts.run || defaultRun;
+  const run = opts.run
+    ? (cmd, args, timeout) => {
+      try {
+        const r = opts.run(cmd, args, timeout);
+        return r || {};
+      } catch (e) {
+        return { status: null, stdout: '', stderr: '', error: e.message };
+      }
+    }
+    : defaultRun;
   const io = { readFileSync: read, existsSync: exists, readdirSync: readdir, readlinkSync: opts.readlinkSync, sysRoot: opts.sysRoot, run };
 
   const cpuTxt = opts.cpuinfo != null ? opts.cpuinfo : safeRead(read, '/proc/cpuinfo');
@@ -354,7 +383,7 @@ function probeHardware(opts = {}) {
     const lscpu = findExecutable('lscpu');
     if (lscpu) {
       const r = run(lscpu, ['-p=CPU,Core,Socket'], 3000);
-      if (r.status === 0) {
+      if (r.status === 0 && typeof r.stdout === 'string') {
         const cores = new Set();
         let threads = 0;
         for (const line of r.stdout.split('\n')) {

@@ -117,6 +117,45 @@ describe('GGUF summarize', () => {
     assert.equal(summarize(file, fs.statSync(file)).quant, 'type_123');
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  test('summarize normalizes UINT64 metadata so the library can persist it as JSON', () => {
+    const dir = tmpdir();
+    const file = path.join(dir, 'u64.gguf');
+    fs.writeFileSync(file, buildGguf({ kv: {
+      'general.file_type': ['u64', 15],
+      'llama.block_count': ['u64', 32],
+      'llama.context_length': ['u64', 131072]
+    } }));
+    const s = summarize(file, fs.statSync(file));
+    assert.equal(s.fileType, 15);
+    assert.equal(s.quant, 'Q4_K_M');
+    assert.equal(s.nLayers, 32);
+    assert.equal(s.ctxTrain, 131072);
+    assert.doesNotThrow(() => JSON.stringify(s));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('grows the read buffer for large metadata and enforces maxBytes', () => {
+    const dir = tmpdir();
+    const file = path.join(dir, 'large.gguf');
+    fs.writeFileSync(file, buildGguf({ kv: { 'general.custom_blob': ['string', 'x'.repeat(100000)] } }));
+    const r = parseGguf(file);
+    assert.equal(r.metadata['general.custom_blob'].length, 100000);
+    assert.throws(
+      () => parseGguf(file, { maxBytes: 1024 }),
+      e => e instanceof GgufParseError && e.code === 'truncated'
+    );
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('rejects excessively nested metadata arrays', () => {
+    const { GgufReader, T } = require('../main/models/gguf');
+    const reader = new GgufReader(Buffer.alloc(64));
+    assert.throws(
+      () => reader.value(T.ARRAY, 33),
+      e => e instanceof GgufParseError && e.code === 'malformed'
+    );
+  });
 });
 
 describe('Memory estimation', () => {
@@ -143,21 +182,37 @@ describe('Memory estimation', () => {
 
   test('KV cache math is exact', () => {
     const est = estimateMemory(model, { contextLength: 4096, kvCacheType: 'f16' });
-    // (128+128)*2 = 512 B/token/layer; 32 layers * 4096 tokens = 67.1 MB
-    assert.equal(est.kvPerTokenBytes, 512);
-    assert.equal(est.kvBytes, 32 * 4096 * 512);
+    // 8 KV heads × (128 K + 128 V) dims × 2 bytes = 4096 B/token/layer
+    // 32 layers × 4096 tokens × 4096 B = 512 MiB
+    assert.equal(est.kvPerTokenBytes, 4096);
+    assert.equal(est.kvBytes, 32 * 4096 * 4096);
     assert.equal(est.weightsBytes, 8 * 1024 ** 3);
-    assert.equal(est.totalBytes, 8 * 1024 ** 3 + 32 * 4096 * 512 + est.overheadBytes);
+    assert.equal(est.totalBytes, 8 * 1024 ** 3 + 32 * 4096 * 4096 + est.overheadBytes);
   });
 
   test('q8_0 cache uses the real 8.5-bit block size (not a rough 50% guess)', () => {
     const f16 = estimateMemory(model, { contextLength: 4096, kvCacheType: 'f16' });
     const est = estimateMemory(model, { contextLength: 4096, kvCacheType: 'q8_0' });
-    // (128 + 128) dims × 8.5 bits / 8 = 272 bytes per token per layer
-    assert.equal(est.kvPerTokenBytes, 272);
-    assert.equal(est.kvBytes, 32 * 4096 * 272);
+    // 8 KV heads × 256 dims × 8.5 bits / 8 = 2176 bytes per token per layer
+    assert.equal(est.kvPerTokenBytes, 2176);
+    assert.equal(est.kvBytes, 32 * 4096 * 2176);
     assert.equal(est.kvBytesF16, f16.kvBytes);
     assert.ok(est.kvSavingsPct < 50 && est.kvSavingsPct > 46, 'q8_0 saves about 46.9% vs f16');
+  });
+
+  test('KV math uses the same KV head multiplier with and without explicit head dimensions', () => {
+    const explicit = estimateMemory(model, { contextLength: 1 });
+    const derived = estimateMemory({ ...model, keyLength: undefined, valueLength: undefined }, { contextLength: 1 });
+    assert.equal(explicit.kvPerTokenBytes, 4096);
+    assert.equal(derived.kvPerTokenBytes, 4096);
+    const mqa = estimateMemory({ ...model, nHeadKv: 1 }, { contextLength: 1 });
+    assert.equal(mqa.kvPerTokenBytes, 512);
+  });
+
+  test('parallel slots scale only the KV cache, not weights or overhead', () => {
+    const est = estimateMemory({ ...model, sizeBytes: 1_000_000_000 }, { contextLength: 4096 });
+    const verdict = assess({ ...model, sizeBytes: 1_000_000_000 }, est, { freeBytes: 24e9, totalBytes: 44e9 }, 4096, 2);
+    assert.equal(verdict.need, est.weightsBytes + est.kvBytes * 2 + est.computeBufBytes);
   });
 
   test('param count estimate from bpw', () => {

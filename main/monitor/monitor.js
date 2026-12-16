@@ -135,7 +135,7 @@ class Monitor {
       memory: {
         totalBytes: totalMem,
         freeBytes: freeMem,
-        usedPct: Number((100 * (1 - freeMem / totalMem)).toFixed(1)),
+        usedPct: totalMem > 0 ? Number((100 * (1 - freeMem / totalMem)).toFixed(1)) : null,
         committedTotalBytes: committedTotal,
         committedFreeBytes: committedFree,
         committedUsedBytes: committedTotal && committedFree ? Math.max(0, committedTotal - committedFree) : null,
@@ -286,17 +286,26 @@ class Monitor {
 
   start() {
     if (this._timer) return;
-    this._timer = setInterval(async () => {
+    this._stopped = false;
+    const tick = async () => {
+      if (this._stopped) return;
       try {
         const s = await this.sample();
-        this.onSample(s);
+        if (!this._stopped) this.onSample(s);
       } catch (_) { /* never crash the loop */ }
-    }, this.intervalMs);
+      if (this._stopped) return;
+      // Schedule after the sample finishes so a slow probe can never overlap
+      // the next polling interval.
+      this._timer = setTimeout(tick, this.intervalMs);
+      if (this._timer.unref) this._timer.unref();
+    };
+    this._timer = setTimeout(tick, this.intervalMs);
     if (this._timer.unref) this._timer.unref();
   }
 
   stop() {
-    if (this._timer) { clearInterval(this._timer); this._timer = null; }
+    this._stopped = true;
+    if (this._timer) { clearTimeout(this._timer); this._timer = null; }
     if (this.win) this.win.stop();
   }
 }
@@ -465,12 +474,31 @@ function readPidRss(pid) {
 
 function readTopProcesses() {
   try {
-    const { execSync } = require('child_process');
-    const out = execSync('ps -eo pid,comm,pcpu,rss --sort=-rss --no-headers 2>/dev/null | head -10 || true', { timeout: 3000 }).toString();
-    return out.split('\n').filter(Boolean).map(line => {
-      const [pid, comm, pcpu, rss] = line.trim().split(/\s+/);
-      return { pid: parseInt(pid, 10), name: comm, wsBytes: (parseInt(rss, 10) || 0) * 1024, cpuPercent: parseFloat(pcpu) };
+    const { spawnSync } = require('child_process');
+    const r = spawnSync('ps', ['-eo', 'pid,comm,pcpu,rss', '--sort=-rss', '--no-headers'], {
+      timeout: 3000,
+      encoding: 'utf8',
+      windowsHide: true
     });
+    if (!r || r.status !== 0 || typeof r.stdout !== 'string') return [];
+    return r.stdout
+      .split('\n')
+      .filter(line => line.trim())
+      .slice(0, 10)
+      .map(line => {
+        const [pid, comm, pcpu, rss] = line.trim().split(/\s+/);
+        const pidNum = parseInt(pid, 10);
+        const rssKb = parseInt(rss, 10);
+        const cpu = parseFloat(pcpu);
+        if (!Number.isFinite(pidNum)) return null;
+        return {
+          pid: pidNum,
+          name: comm || '',
+          wsBytes: Number.isFinite(rssKb) && rssKb > 0 ? rssKb * 1024 : 0,
+          cpuPercent: Number.isFinite(cpu) ? cpu : 0
+        };
+      })
+      .filter(Boolean);
   } catch (_) { return []; }
 }
 

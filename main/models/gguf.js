@@ -179,8 +179,11 @@ class GgufReader {
   bool() { return this.u8() !== 0; }
 
   string() {
-    const len = Number(this.u64());
-    if (len > 16 * 1024 * 1024) throw new GgufParseError(`string too long (${len} bytes)`, 'malformed');
+    const lenBig = this.u64();
+    if (lenBig > BigInt(16 * 1024 * 1024)) {
+      throw new GgufParseError(`string too long (${lenBig} bytes)`, 'malformed');
+    }
+    const len = Number(lenBig);
     this._need(len);
     const s = Buffer.from(this.buf.subarray(this.pos, this.pos + len)).toString('utf8');
     this.pos += len;
@@ -188,7 +191,8 @@ class GgufReader {
     return s;
   }
 
-  value(type) {
+  value(type, depth = 0) {
+    if (depth > 32) throw new GgufParseError('nested array too deep', 'malformed');
     if (++this.values > 2_000_000) throw new GgufParseError('value count sanity limit exceeded', 'malformed');
     switch (type) {
       case T.UINT8: return this.u8();
@@ -202,13 +206,16 @@ class GgufReader {
       case T.STRING: return this.string();
       case T.ARRAY: {
         const elemType = this.u32();
-        const count = Number(this.u64());
-        if (count > 10_000_000) throw new GgufParseError(`array too long (${count})`, 'malformed');
+        const countBig = this.u64();
+        if (countBig > BigInt(10_000_000)) {
+          throw new GgufParseError(`array too long (${countBig})`, 'malformed');
+        }
+        const count = Number(countBig);
         const arr = new Array(Math.min(count, 64)); // materialize at most 64 entries
         const limit = Math.min(count, 64);
         // Still must walk past every element to keep offsets correct.
         for (let i = 0; i < count; i++) {
-          const v = this.value(elemType);
+          const v = this.value(elemType, depth + 1);
           if (i < limit) arr[i] = v;
         }
         arr.__count = count;
@@ -228,9 +235,16 @@ class GgufReader {
     if (magic !== GGUF_MAGIC) throw new GgufParseError('not a GGUF file (bad magic)', 'bad-magic');
     const version = this.u32();
     if (version < 1 || version > 3) throw new GgufParseError(`unsupported GGUF version ${version}`, 'version');
-    const tensorCount = Number(this.u64());
-    const kvCount = Number(this.u64());
-    if (kvCount > 100_000) throw new GgufParseError(`implausible kv count ${kvCount}`, 'malformed');
+    const tensorCountBig = this.u64();
+    const kvCountBig = this.u64();
+    if (tensorCountBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new GgufParseError(`implausible tensor count ${tensorCountBig}`, 'malformed');
+    }
+    if (kvCountBig > BigInt(100_000)) {
+      throw new GgufParseError(`implausible kv count ${kvCountBig}`, 'malformed');
+    }
+    const tensorCount = Number(tensorCountBig);
+    const kvCount = Number(kvCountBig);
 
     const metadata = {};
     for (let i = 0; i < kvCount; i++) {
@@ -244,42 +258,70 @@ class GgufReader {
 }
 
 /** Parse a GGUF file from disk (reads header bytes only, in chunks). */
+function readAt(fd, buffer, length) {
+  let total = 0;
+  while (total < length) {
+    const n = fs.readSync(fd, buffer, total, length - total, total);
+    if (n <= 0) break;
+    total += n;
+  }
+  return total;
+}
+
+/** Parse a GGUF file from disk (reads header bytes only, in growing chunks). */
 function parseGguf(filePath, opts = {}) {
   const fd = fs.openSync(filePath, 'r');
   try {
-    // Header is 24 bytes; metadata can be large (vocab!). Read generously.
     const initial = 24;
-    const buf = Buffer.allocUnsafe(initial);
-    const got = fs.readSync(fd, buf, 0, initial, 0);
+    const head = Buffer.allocUnsafe(initial);
+    const got = readAt(fd, head, initial);
     if (got < 8) throw new GgufParseError('file too small to be GGUF', 'truncated');
-    let reader = new GgufReader(buf.subarray(0, got));
-    let magic = reader.view.getUint32(0, true);
-    if (magic !== GGUF_MAGIC) throw new GgufParseError('not a GGUF file (bad magic)', 'bad-magic');
-    // Read the full header region: version+counts then KV stream. Grow as needed.
+    const headView = new DataView(head.buffer, head.byteOffset, got);
+    if (headView.getUint32(0, true) !== GGUF_MAGIC) {
+      throw new GgufParseError('not a GGUF file (bad magic)', 'bad-magic');
+    }
     const fsize = fs.fstatSync(fd).size;
-    let size = Math.min(Math.max(fsize, initial), opts.maxBytes || 96 * 1024 * 1024);
+    const requestedMax = Number(opts.maxBytes);
+    const maxBytes = Number.isFinite(requestedMax) && requestedMax > 0
+      ? Math.max(initial, Math.floor(requestedMax))
+      : 96 * 1024 * 1024;
+    // Start small (64 KiB) so opening a multi-GB model never allocates the
+    // maximum metadata buffer up front; grow only while metadata is truncated.
+    let size = Math.min(fsize, 64 * 1024, maxBytes);
+    if (size < initial) size = Math.min(Math.max(fsize, initial), maxBytes);
     let full = Buffer.allocUnsafe(size);
-    let have = fs.readSync(fd, full, 0, size, 0);
-    let result;
+    let have = readAt(fd, full, size);
     for (;;) {
       const r = new GgufReader(full.subarray(0, have));
       try {
-        result = r.parse();
-        break;
+        return r.parse();
       } catch (e) {
-        if (e.code === 'truncated' && have < fsize && have < (opts.maxBytes || 96 * 1024 * 1024)) {
-          size = Math.min(have * 2, fsize, opts.maxBytes || 96 * 1024 * 1024);
+        if (e.code === 'truncated' && have < fsize && size < maxBytes) {
+          const next = Math.min(Math.max(size * 2, size + 1), fsize, maxBytes);
+          if (next <= size) throw e;
+          size = next;
           full = Buffer.allocUnsafe(size);
-          have = fs.readSync(fd, full, 0, size, 0);
+          have = readAt(fd, full, size);
           continue;
         }
         throw e;
       }
     }
-    return result;
   } finally {
     fs.closeSync(fd);
   }
+}
+
+function summaryNumber(value) {
+  if (typeof value === 'bigint') {
+    return value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : null;
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const n = Number(value.trim());
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
 }
 
 /** Build a friendly, UI-ready summary from raw GGUF metadata. */
@@ -287,23 +329,30 @@ function summarize(filePath, stat) {
   const { version, metadata: md } = parseGguf(filePath);
   const arch = md['general.architecture'] || 'unknown';
   const A = k => md[`${arch}.${k}`];
-  const fileType = md['general.file_type'];
-  const quant = typeof fileType === 'number'
-    ? (FILE_TYPE_MAP[fileType] || `type_${fileType}`)
-    : (typeof fileType === 'string' ? fileType.replace(/^MOSTLY_/, '').toUpperCase() : null);
+  const rawFileType = md['general.file_type'];
+  const fileTypeNumber = summaryNumber(rawFileType);
+  const fileType = fileTypeNumber != null
+    ? fileTypeNumber
+    : (typeof rawFileType === 'string' ? rawFileType : null);
+  const quant = fileTypeNumber != null
+    ? (FILE_TYPE_MAP[fileTypeNumber] || `type_${fileTypeNumber}`)
+    : (typeof rawFileType === 'string' ? rawFileType.replace(/^MOSTLY_/, '').toUpperCase() : null);
 
-  const nLayers = A('block_count');
-  const nEmbd = A('embedding_length');
-  const nHead = A('attention.head_count');
-  const nHeadKv = A('attention.head_count_kv') ?? nHead;
-  const ctxTrain = A('context_length');
-  const nFf = A('feed_forward_length');
-  const expertCount = A('expert_count') ?? 0;
-  const expertUsed = A('expert_used_count') ?? 0;
-  const keyLength = A('attention.key_length');
-  const valueLength = A('attention.value_length');
+  const nLayers = summaryNumber(A('block_count'));
+  const nEmbd = summaryNumber(A('embedding_length'));
+  const nHead = summaryNumber(A('attention.head_count'));
+  const nHeadKv = summaryNumber(A('attention.head_count_kv')) ?? nHead;
+  const ctxTrain = summaryNumber(A('context_length'));
+  const nFf = summaryNumber(A('feed_forward_length'));
+  const expertCount = summaryNumber(A('expert_count')) ?? 0;
+  const expertUsed = summaryNumber(A('expert_used_count')) ?? 0;
+  const keyLength = summaryNumber(A('attention.key_length'));
+  const valueLength = summaryNumber(A('attention.value_length'));
 
-  const name = md['general.name'] || require('path').basename(filePath, '.gguf');
+  const rawName = md['general.name'];
+  const name = typeof rawName === 'string' && rawName
+    ? rawName
+    : (rawName != null ? String(rawName) : require('path').basename(filePath, '.gguf'));
   const sizeBytes = stat ? stat.size : require('fs').statSync(filePath).size;
   const extra = extractMetadata(md);
 
@@ -311,7 +360,7 @@ function summarize(filePath, stat) {
     path: filePath,
     fileName: require('path').basename(filePath),
     ggufVersion: version,
-    architecture: arch,
+    architecture: typeof arch === 'string' ? arch : String(arch),
     name,
     quant,
     fileType,

@@ -10,7 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
-const { parseCpuInfo, parseMemInfo, parseNvidiaSmi, probeHardware } = require('../main/monitor/linuxprobe');
+const { parseCpuInfo, parseMemInfo, parseNvidiaSmi, parseNvidiaTelemetry, autoBalanceGpuSplit, readSysGpus, probeHardware } = require('../main/monitor/linuxprobe');
 const { killOwnedTree } = require('../main/server/proctree');
 const { snapshotProcess, verifyOwnership, isAlive } = require('../main/server/ownership');
 const { assessCompatibility, STATUS } = require('../main/compatlab/assessor');
@@ -64,6 +64,82 @@ describe('Linux hardware probe', () => {
     assert.equal(gpus[0].computeCapability, '3.7');
     assert.equal(gpus[0].computeMajor, 3);
     assert.equal(gpus[0].name, 'Tesla K80');
+  });
+
+  test('ignores malformed nvidia-smi rows and validates compute capability', () => {
+    const gpus = parseNvidiaSmi([
+      'name, memory.total, driver_version, compute_cap',
+      '[N/A], [N/A], [N/A], [N/A]',
+      'GPU A, 8192 MiB, 550.1, [N/A]',
+      'garbage line',
+      ''
+    ].join('\n'));
+    assert.equal(gpus.length, 1);
+    assert.equal(gpus[0].name, 'GPU A');
+    assert.equal(gpus[0].vramMB, 8192);
+    assert.equal(gpus[0].computeCapability, null);
+    assert.equal(gpus[0].computeMajor, null);
+  });
+
+  test('skips malformed nvidia-smi telemetry rows without inventing devices', () => {
+    const gpus = parseNvidiaTelemetry([
+      'index, name, memory.total, memory.used, memory.free, temperature.gpu, utilization.gpu',
+      'broken',
+      ', , , , , , ',
+      '0, GPU A, 100 MiB, 10 MiB, 90 MiB, 40, 5',
+      '1, [N/A], [N/A], [N/A], [N/A], [N/A], [N/A]'
+    ].join('\n'));
+    assert.equal(gpus.length, 1);
+    assert.equal(gpus[0].name, 'GPU A');
+    assert.equal(gpus[0].vramFreeBytes, 90 * 1024 * 1024);
+    assert.equal(gpus[0].temperatureC, 40);
+  });
+
+  test('readSysGpus rejects non-finite sysfs memory values', () => {
+    const root = '/sys/class/drm';
+    const files = new Map([
+      [`${root}/card0/device/vendor`, '0x10de\n'],
+      [`${root}/card0/device/device`, '0x1234\n'],
+      [`${root}/card0/device/mem_info_vram_total`, '9'.repeat(80) + '\n']
+    ]);
+    const gpus = readSysGpus({
+      sysRoot: root,
+      existsSync: p => p === `${root}/card0/device` || files.has(p),
+      readFileSync: p => files.get(p),
+      readdirSync: () => ['card0'],
+      readlinkSync: () => { throw new Error('no driver link'); }
+    });
+    assert.equal(gpus.length, 1);
+    assert.equal(gpus[0].vramBytes, null);
+    assert.equal(gpus[0].vramTotalBytes, null);
+  });
+
+  test('autoBalanceGpuSplit clamps a negative reserve and ignores invalid VRAM', () => {
+    const res = autoBalanceGpuSplit([
+      { index: 0, vramFreeBytes: 8e9 },
+      { index: 1, vramFreeBytes: 4e9 }
+    ], { reserveBytes: -1e9 });
+    assert.deepEqual(res.ratios, [2, 1]);
+    const bad = autoBalanceGpuSplit([
+      { index: 0, vramFreeBytes: 'not-a-number' },
+      { index: 1, vramFreeBytes: NaN }
+    ]);
+    assert.equal(bad.basis, 'none');
+  });
+
+  test('probeHardware survives a throwing tool runner', () => {
+    const hw = probeHardware({
+      cpuinfo: CPUINFO,
+      meminfo: 'MemTotal: 8192 kB\nMemAvailable: 4096 kB\n',
+      noLscpu: false,
+      existsSync: () => false,
+      readdirSync: () => [],
+      readFileSync: () => { throw new Error('no sysfs'); },
+      run: () => { throw new Error('tool exploded'); }
+    });
+    assert.equal(hw.platform, 'linux');
+    assert.equal(hw.cpu.model, 'Test CPU');
+    assert.ok(Array.isArray(hw.notes));
   });
 
   test('retries nvidia-smi without compute_cap when the driver rejects that field', () => {

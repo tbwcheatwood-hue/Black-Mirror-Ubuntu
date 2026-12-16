@@ -13,6 +13,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { JsonStore } = require('../core/store');
 
 const INDEX_DEFAULTS = { order: [], nextId: 1 };
@@ -63,9 +64,16 @@ class Conversations {
 
   _writeConvFile(conv) {
     const file = this._file(conv.id);
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(conv, null, 2));
-    fs.renameSync(tmp, file);
+    const dir = path.dirname(file);
+    const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify(conv, null, 2), 'utf8');
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch (_) { /* ignore cleanup failure */ }
+      throw e;
+    }
   }
 
   _newMessageId() {
@@ -203,9 +211,13 @@ class Conversations {
         if (!node.id) { node.id = key; changed = true; }
         if (!Array.isArray(node.children)) { node.children = []; changed = true; }
         if (node.parentId === undefined) node.parentId = null;
-        node.children = node.children.filter(id => id && tree.nodes[id]);
+        const validChildren = node.children.filter(id => id && tree.nodes[id]);
+        if (validChildren.length !== node.children.length) changed = true;
+        node.children = validChildren;
       }
-      tree.roots = tree.roots.filter(id => tree.nodes[id]);
+      const validRoots = tree.roots.filter(id => tree.nodes[id]);
+      if (validRoots.length !== tree.roots.length) changed = true;
+      tree.roots = validRoots;
 
       // Reconcile external/legacy writes to messages: any message id not yet in
       // the tree is imported as a node (chain them in order).

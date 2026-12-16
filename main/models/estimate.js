@@ -37,15 +37,23 @@ function bitsPerWeight(quant) {
   return null;
 }
 
-/** Bytes per token per layer for the KV cache (K and V combined). */
+/** Bytes per token per layer for the KV cache (K and V combined across all KV heads). */
 function kvBytesPerTokenPerLayer(model, kvCacheType) {
-  const nEmbd = model.nEmbd || 0;
-  const nHead = model.nHead || 0;
-  const nHeadKv = model.nHeadKv || nHead || 0;
-  const kDim = model.keyLength ?? (nHead ? Math.round(nEmbd * nHeadKv / nHead) : nEmbd);
-  const vDim = model.valueLength ?? kDim;
+  const nEmbd = Number(model.nEmbd) || 0;
+  const nHead = Number(model.nHead) || 0;
+  const nHeadKv = Number(model.nHeadKv) || nHead || 0;
+  // GGUF attention.key_length / value_length are per-head dimensions. The KV
+  // cache stores one K and one V vector for every KV head, so multiply by the
+  // KV head count. The fallback derives the same per-head dimension from nEmbd.
+  const perHeadK = Number.isFinite(Number(model.keyLength)) && Number(model.keyLength) > 0
+    ? Number(model.keyLength)
+    : (nHead > 0 ? Math.round(nEmbd / nHead) : nEmbd);
+  const perHeadV = Number.isFinite(Number(model.valueLength)) && Number(model.valueLength) > 0
+    ? Number(model.valueLength)
+    : perHeadK;
+  const heads = nHeadKv > 0 ? nHeadKv : 1;
   const bytes = KV_BYTES[kvCacheType] ?? KV_BYTES.f16;
-  return (kDim + vDim) * bytes;
+  return heads * (perHeadK + perHeadV) * bytes;
 }
 
 /**
@@ -54,9 +62,12 @@ function kvBytesPerTokenPerLayer(model, kvCacheType) {
  * @returns {{weightsBytes, kvBytes, overheadBytes, totalBytes, totalBytesMax, paramCountEstimate}}
  */
 function estimateMemory(model, opts = {}) {
-  const ctx = opts.contextLength || model.ctxTrain || 4096;
-  const weights = model.sizeBytes || 0;
-  const layers = model.nLayers || 0;
+  const rawCtx = Number(opts.contextLength ?? model.ctxTrain ?? 4096);
+  const ctx = Number.isFinite(rawCtx) && rawCtx > 0 ? Math.floor(rawCtx) : 4096;
+  const rawWeights = Number(model.sizeBytes);
+  const weights = Number.isFinite(rawWeights) && rawWeights > 0 ? rawWeights : 0;
+  const rawLayers = Number(model.nLayers);
+  const layers = Number.isFinite(rawLayers) && rawLayers > 0 ? rawLayers : 0;
   const kvCacheType = KV_BYTES[opts.kvCacheType] ? opts.kvCacheType : 'f16';
   const kvPerTokenPerLayer = kvBytesPerTokenPerLayer(model, kvCacheType);
   const kvTotalPerToken = layers * kvPerTokenPerLayer;
@@ -67,13 +78,14 @@ function estimateMemory(model, opts = {}) {
   const kvSavingsBytes = Math.max(0, kvBytesF16 - kv);
   const kvSavingsPct = kvBytesF16 > 0 ? Number(((kvSavingsBytes / kvBytesF16) * 100).toFixed(1)) : 0;
   // Compute buffers: llama.cpp graph reserves scale with context and arch;
-  // a pragmatic constant of 0.75–2 GB covers most modern models.
-  const isMoE = model.isMoE;
+  // a pragmatic constant of 0.5–2 GB covers most modern models.
+  const isMoE = !!model.isMoE;
   const overhead = Math.max(512 * 1024 * 1024, Math.min(2 * 1024 * 1024 * 1024, ctx * layers * 320));
   const paramCountEstimate = weights && bitsPerWeight(model.quant)
     ? Math.round(weights / (bitsPerWeight(model.quant) / 8))
     : null;
-  const mmproj = opts.mmprojBytes || 0;
+  const rawMmproj = Number(opts.mmprojBytes);
+  const mmproj = Number.isFinite(rawMmproj) && rawMmproj > 0 ? rawMmproj : 0;
   return {
     weightsBytes: weights + mmproj,
     kvBytes: kv,
@@ -136,7 +148,10 @@ function maxContextForMemory(model, availableBytes, opts = {}) {
 function assess(model, memory, avail, contextLength, parallelSlots = 1, opts = {}) {
   const notes = [];
   let level = 'ok';
-  const need = memory.totalBytes * Math.max(1, parallelSlots * 0.92 + 0.08); // KV shared but not fully
+  // Parallel slots scale the KV cache allocation, not the model weights or
+  // graph overhead. Use the same estimate model as maxContextForMemory().
+  const slots = Math.max(1, Number(parallelSlots) || 1);
+  const need = memory.weightsBytes + memory.kvBytes * slots + memory.computeBufBytes;
   const free = avail.freeBytes ?? avail.totalBytes ?? 0;
   const ratio = avail.totalBytes ? need / avail.totalBytes : null;
   const kvCacheType = (opts && opts.kvCacheType) || memory.kvCacheType || 'f16';

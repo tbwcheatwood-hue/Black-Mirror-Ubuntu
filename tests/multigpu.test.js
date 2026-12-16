@@ -29,13 +29,13 @@ describe('Multi-GPU KV-cache estimation', () => {
     const f16 = estimateMemory(MODEL, { contextLength: 4096, kvCacheType: 'f16' });
     const q8 = estimateMemory(MODEL, { contextLength: 4096, kvCacheType: 'q8_0' });
     const q4 = estimateMemory(MODEL, { contextLength: 4096, kvCacheType: 'q4_0' });
-    assert.equal(f16.kvPerTokenBytes, 512);
-    assert.equal(q8.kvPerTokenBytes, 272); // 256 dims × 8.5 bits / 8
-    assert.equal(q4.kvPerTokenBytes, 144); // 256 dims × 4.5 bits / 8
+    assert.equal(f16.kvPerTokenBytes, 4096);
+    assert.equal(q8.kvPerTokenBytes, 2176); // 8 KV heads × 256 dims × 8.5 bits / 8
+    assert.equal(q4.kvPerTokenBytes, 1152); // 8 KV heads × 256 dims × 4.5 bits / 8
     assert.equal(q8.kvBytesF16, f16.kvBytes);
     assert.equal(q8.kvSavingsPct, 46.9);
     assert.equal(q4.kvSavingsPct, 71.9);
-    assert.equal(q4.kvBytes, 32 * 4096 * 144);
+    assert.equal(q4.kvBytes, 32 * 4096 * 1152);
     assert.ok(q8.kvBytes > q4.kvBytes);
   });
 
@@ -43,7 +43,7 @@ describe('Multi-GPU KV-cache estimation', () => {
     const weights = 1_000_000_000;
     const model = { ...MODEL, sizeBytes: weights };
     const overhead = 512 * 1024 * 1024;
-    const kvPerTokenF16 = 32 * 512; // layers × (K+V dims) × 2 bytes
+    const kvPerTokenF16 = 32 * 4096; // layers × KV heads × (K+V dims) × 2 bytes
     const budget = weights + overhead + kvPerTokenF16 * 8192;
     assert.equal(maxContextForMemory(model, budget, { kvCacheType: 'f16' }), 8192);
     const q8Ceiling = maxContextForMemory(model, budget, { kvCacheType: 'q8_0' });
@@ -61,7 +61,7 @@ describe('Multi-GPU KV-cache estimation', () => {
   test('assessment warns when requested context is above the computed ceiling', () => {
     const weights = 1_000_000_000;
     const model = { ...MODEL, sizeBytes: weights };
-    const budget = weights + 512 * 1024 * 1024 + 32 * 512 * 4096;
+    const budget = weights + 512 * 1024 * 1024 + 32 * 4096 * 4096;
     const est = estimateMemory(model, { contextLength: 12000, kvCacheType: 'f16' });
     const verdict = assess(model, est, { freeBytes: budget, totalBytes: 44e9 }, 12000, 1, { kvCacheType: 'f16' });
     assert.equal(verdict.maxContextTokens, 4096);
