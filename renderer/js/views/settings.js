@@ -2,7 +2,7 @@
 /* Settings view + shared UI helpers (toast, modal). */
 const SettingsView = (() => {
   const $ = id => document.getElementById(id);
-  const state = { config: null, schema: [] };
+  const state = { config: null, schema: [], mcpServers: [] };
 
   async function init() {
     state.config = await window.Bridge.getConfig();
@@ -10,6 +10,7 @@ const SettingsView = (() => {
     renderNetwork();
     renderParams();
     renderChat();
+    renderMcp();
     renderDiag();
   }
 
@@ -74,6 +75,135 @@ const SettingsView = (() => {
       await window.Bridge.setConfig('chat.showThinking', showThinking.checked);
       toast('Saved', 'ok');
     } }));
+  }
+
+  function splitArgs(text) {
+    const out = [];
+    let cur = '';
+    let quote = null;
+    for (const ch of String(text || '')) {
+      if (quote) {
+        if (ch === quote) quote = null;
+        else cur += ch;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (/\s/.test(ch)) {
+        if (cur) { out.push(cur); cur = ''; }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function renderMcp() {
+    const box = $('settings-mcp');
+    if (!box) return;
+    box.innerHTML = '';
+    const cfgMcp = (state.config && state.config.mcp) || {};
+    const servers = Array.isArray(cfgMcp.servers) ? cfgMcp.servers.map(s => ({ ...s })) : [];
+    const rows = BMUtil.el('div');
+
+    function addRow(server = {}) {
+      const enabled = BMUtil.el('input', { type: 'checkbox', title: 'Enabled' });
+      enabled.checked = server.enabled !== false;
+      const id = BMUtil.el('input', { type: 'text', placeholder: 'id', value: server.id || server.label || '' });
+      const transport = BMUtil.el('select', {}, [
+        BMUtil.el('option', { value: 'stdio', text: 'stdio' }),
+        BMUtil.el('option', { value: 'http', text: 'http' })
+      ]);
+      transport.value = server.transport === 'http' || (!server.transport && server.url) ? 'http' : 'stdio';
+      const command = BMUtil.el('input', { type: 'text', placeholder: 'command (stdio)', value: server.command || '' });
+      const args = BMUtil.el('input', { type: 'text', placeholder: 'args (space-separated)', value: Array.isArray(server.args) ? server.args.join(' ') : (server.args || '') });
+      const url = BMUtil.el('input', { type: 'text', placeholder: 'http://127.0.0.1:3001/mcp', value: server.url || '' });
+      const remove = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '✕', title: 'Remove server', onclick: () => row.remove() });
+      const row = BMUtil.el('div', { class: 'mcp-server-row' }, [enabled, id, transport, command, args, url, remove]);
+      row._server = server;
+      rows.appendChild(row);
+    }
+    for (const s of servers) addRow(s);
+
+    const addBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '＋ Add server', onclick: () => addRow({}) });
+    const saveBtn = BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save MCP servers', onclick: async () => {
+      const next = [];
+      rows.querySelectorAll('.mcp-server-row').forEach(row => {
+        const inputs = row.querySelectorAll('input, select');
+        const isEnabled = inputs[0].checked;
+        const sid = inputs[1].value.trim();
+        const tr = inputs[2].value;
+        const cmd = inputs[3].value.trim();
+        const argStr = inputs[4].value.trim();
+        const link = inputs[5].value.trim();
+        if (!sid && !cmd && !link) return;
+        const server = {
+          ...(row._server || {}),
+          id: sid || ('server-' + (next.length + 1)),
+          label: sid || cmd || link || ('server-' + (next.length + 1)),
+          enabled: isEnabled,
+          transport: tr
+        };
+        if (tr === 'stdio') { server.command = cmd; server.args = splitArgs(argStr); }
+        else server.url = link;
+        next.push(server);
+      });
+      try {
+        let st = null;
+        if (window.Bridge.mcp && window.Bridge.mcp.setServers) st = await window.Bridge.mcp.setServers(next);
+        else await window.Bridge.setConfig('mcp.servers', next);
+        state.config.mcp = {
+          ...(cfgMcp || {}),
+          servers: next,
+          approvals: (st && st.approvals) || cfgMcp.approvals || {}
+        };
+        state.mcpServers = next;
+        toast('MCP servers saved' + (st ? ' and refreshed' : ''), 'ok');
+        renderMcp();
+      } catch (e) { toast(e.message, 'err'); }
+    } });
+    const refreshBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '⟳ Refresh tools', onclick: async () => {
+      try {
+        if (window.Bridge.mcp && window.Bridge.mcp.refresh) await window.Bridge.mcp.refresh();
+        renderMcp();
+        toast('MCP tools refreshed', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    } });
+
+    box.appendChild(rows);
+    box.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:8px 0' }, [addBtn, saveBtn, refreshBtn]));
+    const statusBox = BMUtil.el('div', { class: 'mcp-status-list' });
+    box.appendChild(statusBox);
+
+    if (window.Bridge.mcp && window.Bridge.mcp.list) {
+      window.Bridge.mcp.list().then(st => {
+        statusBox.innerHTML = '';
+        const list = (st && st.servers) || [];
+        if (!list.length) {
+          statusBox.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No MCP servers configured.' }));
+          return;
+        }
+        for (const srv of list) {
+          const badgeClass = srv.status === 'connected' ? 'badge-on' : (srv.status === 'error' ? 'badge-err' : 'badge-off');
+          statusBox.appendChild(BMUtil.el('div', { class: 'mcp-tool-line' }, [
+            BMUtil.el('span', { class: 'badge ' + badgeClass, text: srv.status }),
+            BMUtil.el('span', { text: '  ' + srv.label + ' · ' + (srv.toolCount || 0) + ' tool(s)' }),
+            srv.error ? BMUtil.el('span', { class: 'dim small', text: ' — ' + srv.error }) : null
+          ]));
+        }
+        const tools = (st && st.tools) || [];
+        if (tools.length) {
+          for (const t of tools) {
+            statusBox.appendChild(BMUtil.el('div', { class: 'mcp-tool-line mono small', text: '  ' + t.name + (t.description ? ' — ' + t.description : '') }));
+          }
+        } else {
+          statusBox.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No tools discovered yet. Check the server status, then refresh.' }));
+        }
+      }).catch(e => {
+        statusBox.innerHTML = '';
+        statusBox.appendChild(BMUtil.el('div', { class: 'dim small', text: 'MCP status unavailable: ' + e.message }));
+      });
+    }
+    box.appendChild(BMUtil.el('p', { class: 'hint', style: 'margin-top:6px', text: 'Advanced fields (env, headers, cwd, timeouts) can be edited in config.json under mcp.servers. Tool calls always ask for approval in chat unless allowed always.' }));
   }
 
   function renderDiag() {

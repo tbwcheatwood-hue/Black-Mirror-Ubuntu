@@ -380,3 +380,41 @@ pre:hover .code-copy, .code-block:hover .code-copy { opacity: 1; }
 .data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .data-table th { text-align: left; color: var(--text-3); font-weight: 500; padding: 4px 8px; border-bottom: 1px solid var(--line-soft); }
 .data-table td { padding: 4px 8px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+
+/* ---------- chat upgrades: branching, thinking, budget, MCP ---------- */
+.variant-nav { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text-2); margin: 0 2px; }
+.variant-nav button { background: rgba(255,255,255,0.05); border: 1px solid var(--line-soft); color: var(--text-1); border-radius: 5px; cursor: pointer; padding: 0 5px; line-height: 18px; }
+.variant-nav button:hover { color: var(--text-0); border-color: var(--violet-0); }
+.variant-nav .variant-pos { min-width: 26px; text-align: center; font-family: var(--mono); }
+.thinking-block { width: 100%; font-size: 12px; color: var(--text-2); border: 1px solid var(--line-soft); border-radius: 8px; padding: 6px 10px; background: rgba(255,255,255,0.025); }
+.thinking-block summary { cursor: pointer; color: var(--violet-0); letter-spacing: 0.03em; }
+.thinking-body { white-space: pre-wrap; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text-1); padding-top: 8px; max-height: 280px; overflow: auto; }
+.context-budget { display: flex; flex-direction: column; gap: 4px; padding-top: 2px; }
+.context-budget-head { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--text-2); }
+.context-budget-track { height: 4px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; }
+.context-budget-fill { height: 100%; width: 0%; background: var(--violet-0); transition: width .18s ease, background .18s ease; }
+.context-budget-fill.level-ok { background: var(--ok); }
+.context-budget-fill.level-warn { background: var(--warn); }
+.context-budget-fill.level-over { background: var(--err); }
+.context-budget-fill.level-unknown { background: var(--text-2); }
+.context-budget.level-over .context-budget-head { color: var(--err); }
+.context-budget.level-warn .context-budget-head { color: var(--warn); }
+.chat-col.drag-over { outline: 2px dashed var(--violet-0); outline-offset: -4px; border-radius: 12px; background: rgba(139,92,246,0.04); }
+.tool-approval { padding: 10px 12px; margin: 4px 0; display: flex; flex-direction: column; gap: 8px; max-width: 88%; }
+.tool-approval-title { font-size: 12px; color: var(--violet-0); letter-spacing: 0.04em; }
+.tool-approval-name { font-family: var(--mono); font-size: 12.5px; color: var(--text-0); }
+.tool-approval-args { font-family: var(--mono); font-size: 11.5px; color: var(--text-1); white-space: pre-wrap; max-height: 120px; overflow: auto; background: rgba(0,0,0,0.25); border-radius: 6px; padding: 6px 8px; }
+.tool-approval-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.tool-trace { width: 100%; font-size: 12px; color: var(--text-2); border: 1px solid var(--line-soft); border-radius: 8px; padding: 5px 10px; background: rgba(255,255,255,0.02); }
+.tool-trace summary { cursor: pointer; color: var(--text-1); }
+.tool-call { border-top: 1px solid var(--line-soft); padding: 6px 0; }
+.tool-call:first-child { border-top: none; }
+.tool-call-name { font-family: var(--mono); color: var(--violet-0); }
+.tool-call-result { white-space: pre-wrap; font-family: var(--mono); font-size: 11.5px; color: var(--text-1); max-height: 120px; overflow: auto; margin-top: 4px; }
+.mcp-status-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; font-size: 12px; }
+.mcp-server-row { display: grid; grid-template-columns: auto 1fr .7fr 1.4fr 1.6fr 1.4fr auto; gap: 6px; align-items: center; margin-bottom: 6px; }
+@media (max-width: 1100px) { .mcp-server-row { grid-template-columns: auto 1fr 1fr; } }
+.mcp-server-row input, .mcp-server-row select { min-width: 0; width: 100%; padding: 5px 7px; font-size: 12px; }
+.mcp-tool-line { padding: 2px 0; color: var(--text-1); }
+.msg-tools { display: flex; flex-direction: column; gap: 6px; }
+.msg-attachments .att-chip small { color: var(--text-2); margin-left: 4px; }

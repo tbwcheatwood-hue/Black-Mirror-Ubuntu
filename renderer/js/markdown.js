@@ -1,6 +1,85 @@
 'use strict';
-/* Markdown rendering with syntax highlighting + copy buttons. */
+/* Markdown rendering with syntax highlighting + copy buttons + thinking parsing. */
+
+/**
+ * Split raw assistant text into normal content and reasoning blocks.
+ * Supports <think>…</think>, <thinking>…</thinking> and
+ * <|thought|>…<|/thought|> (plus </|thought|> / </think> styles), including
+ * unclosed blocks (treated as reasoning to the end of the message).
+ * An explicit reasoning field (e.g. reasoning_content from the engine) is
+ * merged into the reasoning text without touching normal content.
+ *
+ * Pure function (no DOM) so it is unit-testable from Node.
+ */
+function parseThinking(text, extraReasoning) {
+  const input = String(text || '');
+  const segments = [];
+  let content = '';
+  let reasoning = '';
+  let pos = 0;
+  let blocks = 0;
+
+  function push(type, value) {
+    if (!value) return;
+    if (type === 'thinking' && reasoning && !reasoning.endsWith('\n')) reasoning += '\n';
+    segments.push({ type, text: value });
+    if (type === 'thinking') reasoning += value;
+    else content += value;
+  }
+
+  while (pos < input.length) {
+    const openRe = /<\s*(think|thinking)\s*>|<\|\s*(thought|thinking)\s*\|>/ig;
+    openRe.lastIndex = pos;
+    const m = openRe.exec(input);
+    if (!m) {
+      push('content', input.slice(pos));
+      break;
+    }
+    if (m.index > pos) push('content', input.slice(pos, m.index));
+    const openTag = m[0];
+    const label = (m[1] || m[2] || 'think').toLowerCase();
+    let closeRe;
+    if (m[1]) {
+      closeRe = new RegExp(`<\\/\\s*${label}\\s*>`, 'ig');
+    } else {
+      closeRe = new RegExp(`<\\|\\s*\\/?\\s*${label}\\s*\\|>|<\\/\\s*\\|?\\s*${label}\\s*\\|?\\s*>`, 'ig');
+    }
+    closeRe.lastIndex = openRe.lastIndex;
+    const c = closeRe.exec(input);
+    blocks++;
+    if (!c) {
+      push('thinking', input.slice(openRe.lastIndex));
+      pos = input.length;
+      break;
+    }
+    push('thinking', input.slice(openRe.lastIndex, c.index));
+    pos = closeRe.lastIndex;
+    // Guard against a zero-length match loop on malformed markup.
+    if (pos <= m.index) pos = m.index + openTag.length;
+  }
+
+  if (extraReasoning != null && String(extraReasoning).trim()) {
+    const extra = String(extraReasoning);
+    if (reasoning.trim()) {
+      if (!/\n\s*$/.test(reasoning)) reasoning += '\n';
+      reasoning += extra;
+    } else {
+      reasoning = extra;
+    }
+  }
+
+  return {
+    content,
+    reasoning: reasoning || null,
+    segments,
+    hasThinking: !!reasoning || blocks > 0,
+    blocks
+  };
+}
+
 const BMMarkdown = {
+  parseThinking,
+
   render(text) {
     const raw = marked.parse(text || '', { breaks: true, gfm: true });
     const tpl = document.createElement('template');
@@ -48,3 +127,7 @@ const BMMarkdown = {
     return tpl.content;
   }
 };
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { BMMarkdown, parseThinking };
+}

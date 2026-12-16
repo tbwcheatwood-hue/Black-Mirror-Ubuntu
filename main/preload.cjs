@@ -102,12 +102,24 @@ contextBridge.exposeInMainWorld('blackMirror', {
     list: () => invoke('chat:list'),
     get: (id) => invoke('chat:get', id),
     create: (opts) => invoke('chat:create', opts),
-    append: (id, msg) => invoke('chat:append', id, msg),
+    append: (id, msg, opts) => invoke('chat:append', id, msg, opts),
     updateMessage: (id, msgId, patch) => invoke('chat:updateMessage', id, msgId, patch),
+    editMessage: (id, msgId, patch, opts) => invoke('chat:editMessage', id, msgId, patch, opts),
+    selectVariant: (id, msgId, action) => invoke('chat:selectVariant', id, msgId, action),
     truncateFrom: (id, msgId, opts) => invoke('chat:truncateFrom', id, msgId, opts),
     setMeta: (id, patch) => invoke('chat:setMeta', id, patch),
     remove: (id) => invoke('chat:remove', id),
     search: (q) => invoke('chat:search', q)
+  },
+
+  // MCP tools
+  mcp: {
+    list: () => invoke('mcp:list'),
+    refresh: () => invoke('mcp:refresh'),
+    tools: () => invoke('mcp:tools'),
+    callTool: (name, args) => invoke('mcp:callTool', name, args),
+    setServers: (servers) => invoke('mcp:setServers', servers),
+    setApproval: (name, allowed) => invoke('mcp:setApproval', name, allowed)
   },
 
   // benchmark
@@ -120,7 +132,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
 
   // push events from main
   on: (channel, handler) => {
-    const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'bench-progress', 'recovery-report', 'lab-progress'];
+    const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'bench-progress', 'recovery-report', 'lab-progress', 'mcp-event'];
     if (!allowed.includes(channel)) throw new Error(`channel not allowed: ${channel}`);
     const wrapped = (_e, payload) => handler(payload);
     ipcRenderer.on(channel, wrapped);

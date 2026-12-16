@@ -19,6 +19,7 @@ class MockBridge {
       params: { contextLength: 8192, threads: 6, gpuLayers: 8, batchSize: 512, parallelSlots: 1, temperature: 0.8, topP: 0.95, topK: 40, repeatPenalty: 1.1, maxTokens: 2048, kvCacheType: 'f16', useMmap: true, flashAttention: false, thinkingMode: 'on' },
       chat: { stream: true, showThinking: true },
       monitor: { intervalMs: 2000 },
+      mcp: { servers: [], approvals: {} },
       logging: { level: 'info' }
     };
     this._models = [
@@ -144,17 +145,57 @@ class MockBridge {
       this._persistConvs();
       return Promise.resolve(c);
     },
-    append: (id, msg) => {
+    append: (id, msg, opts = {}) => {
       const c = this._convs.find(x => x.id === id);
       if (!c) return Promise.reject(new Error('no conv'));
-      const m = { id: 'm' + Math.random().toString(36).slice(2), role: msg.role, content: msg.content, reasoning: msg.reasoning || null, usage: msg.usage || null, tps: msg.tps || null, ts: Date.now() };
-      c.messages.push(m);
+      const m = { id: 'm' + Math.random().toString(36).slice(2), role: msg.role, content: msg.content, reasoning: msg.reasoning || null, attachments: msg.attachments || null, toolCalls: msg.toolCalls || null, thinkingMs: msg.thinkingMs != null ? msg.thinkingMs : null, usage: msg.usage || null, tps: msg.tps || null, stopped: !!msg.stopped, ts: Date.now(), variantIndex: 1, variantCount: 1 };
+      if (opts && opts.variantOf) {
+        const idx = c.messages.findIndex(x => x.id === opts.variantOf);
+        if (idx >= 0) {
+          const target = c.messages[idx];
+          const siblings = c.messages.filter(x => (x.parentId || null) === (target.parentId || null));
+          m.parentId = target.parentId || null;
+          m.variantIndex = siblings.length + 1;
+          m.variantCount = siblings.length + 1;
+          c.messages = c.messages.slice(0, idx).concat([m]);
+        } else {
+          c.messages.push(m);
+        }
+      } else {
+        m.parentId = c.messages.length ? c.messages[c.messages.length - 1].id : null;
+        c.messages.push(m);
+      }
       c.updatedAt = Date.now();
       if (!c.titleSet && m.role === 'user') { c.title = m.content.slice(0, 60); c.titleSet = true; }
       this._persistConvs();
       return Promise.resolve(m);
     },
-    updateMessage: () => Promise.resolve(true),
+    updateMessage: (id, msgId, patch) => {
+      const c = this._convs.find(x => x.id === id);
+      if (!c) return Promise.reject(new Error('no conv'));
+      const m = c.messages.find(x => x.id === msgId);
+      if (!m) return Promise.reject(new Error('no message'));
+      Object.assign(m, patch || {});
+      this._persistConvs();
+      return Promise.resolve(m);
+    },
+    editMessage: (id, msgId, patch, opts = {}) => {
+      const c = this._convs.find(x => x.id === id);
+      if (!c) return Promise.reject(new Error('no conv'));
+      const idx = c.messages.findIndex(x => x.id === msgId);
+      if (idx < 0) return Promise.reject(new Error('no message'));
+      if (opts && opts.branch === false) return this.chat.updateMessage(id, msgId, patch);
+      const orig = c.messages[idx];
+      const m = { ...orig, ...patch, id: 'm' + Math.random().toString(36).slice(2), ts: Date.now(), variantIndex: 2, variantCount: 2 };
+      c.messages = c.messages.slice(0, idx).concat([m]);
+      c.updatedAt = Date.now();
+      this._persistConvs();
+      return Promise.resolve({ message: m, conversation: c });
+    },
+    selectVariant: (id) => {
+      const c = this._convs.find(x => x.id === id);
+      return c ? Promise.resolve(c) : Promise.reject(new Error('no conv'));
+    },
     truncateFrom: () => Promise.resolve(true),
     setMeta: (id, patch) => {
       const c = this._convs.find(x => x.id === id);
@@ -170,6 +211,20 @@ class MockBridge {
     results: () => Promise.resolve([]),
     run: () => Promise.reject(new Error('Benchmarks need a real engine — not available in preview')),
     remove: () => Promise.resolve(true)
+  };
+
+  mcp = {
+    list: () => Promise.resolve({ initialized: true, servers: [], tools: [], openAITools: [], approvals: { ...(this._config.mcp.approvals || {}) } }),
+    refresh: () => this.mcp.list(),
+    tools: () => Promise.resolve([]),
+    callTool: () => Promise.reject(new Error('MCP tools are not available in preview mode')),
+    setServers: (servers) => { this._config.mcp.servers = Array.isArray(servers) ? servers : []; return this.mcp.list(); },
+    setApproval: (name, allowed) => {
+      const a = this._config.mcp.approvals || {};
+      if (allowed) a[name] = true; else delete a[name];
+      this._config.mcp.approvals = a;
+      return Promise.resolve(a);
+    }
   };
 
   // ---- v1.2.0 mock surface (compatlab-mock) ----
@@ -378,12 +433,22 @@ class HttpBridge {
     list: () => this._rpc('chat:list'),
     get: (id) => this._rpc('chat:get', [id]),
     create: (opts) => this._rpc('chat:create', [opts]),
-    append: (id, msg) => this._rpc('chat:append', [id, msg]),
+    append: (id, msg, opts) => this._rpc('chat:append', [id, msg, opts]),
     updateMessage: (id, msgId, patch) => this._rpc('chat:updateMessage', [id, msgId, patch]),
+    editMessage: (id, msgId, patch, opts) => this._rpc('chat:editMessage', [id, msgId, patch, opts]),
+    selectVariant: (id, msgId, action) => this._rpc('chat:selectVariant', [id, msgId, action]),
     truncateFrom: (id, msgId, opts) => this._rpc('chat:truncateFrom', [id, msgId, opts]),
     setMeta: (id, patch) => this._rpc('chat:setMeta', [id, patch]),
     remove: (id) => this._rpc('chat:remove', [id]),
     search: (q) => this._rpc('chat:search', [q])
+  };
+  mcp = {
+    list: () => this._rpc('mcp:list'),
+    refresh: () => this._rpc('mcp:refresh'),
+    tools: () => this._rpc('mcp:tools'),
+    callTool: (name, args) => this._rpc('mcp:callTool', [name, args]),
+    setServers: (servers) => this._rpc('mcp:setServers', [servers]),
+    setApproval: (name, allowed) => this._rpc('mcp:setApproval', [name, allowed])
   };
   bench = {
     results: () => this._rpc('bench:results'),

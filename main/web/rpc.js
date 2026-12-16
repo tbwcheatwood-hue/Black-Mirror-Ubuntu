@@ -23,6 +23,7 @@ const { recommendAll, GOALS } = require('../profiles');
 const { Diagnostics } = require('../diagnostics');
 const { JsonStore } = require('../core/store');
 const { PARAM_SCHEMA } = require('../engines/adapters');
+const { McpManager } = require('../mcp');
 
 let core = null;
 const events = [];
@@ -44,6 +45,7 @@ function getCore() {
   logger.info('web', `Black Mirror web runtime; data dir ${dd}`);
   const config = new Config(dd);
   const conversations = new Conversations(dd, logger);
+  const mcp = new McpManager(config, logger, { onEvent: e => push('mcp-event', e) });
   const library = new ModelLibrary(dd, logger);
   const registry = new EngineRegistry(dd, logger);
   const installer = new EngineInstaller(registry, logger, {
@@ -80,8 +82,9 @@ function getCore() {
   try { recovery = controller.recoverAtStartup(); } catch (e) { logger.warn('web', e.message); }
   push('recovery-report', recovery);
   monitor.start();
+  mcp.ensureReady().catch(e => logger.warn('mcp', e.message));
   library.refresh().then(r => push('library-updated', r)).catch(e => logger.warn('web', e.message));
-  core = { dd, logger, config, conversations, library, registry, installer, controller, monitor, lab, diagnostics, bench, benchStore, get lastMonitorSample() { return lastMonitorSample; }, setSample(s) { lastMonitorSample = s; } };
+  core = { dd, logger, config, conversations, mcp, library, registry, installer, controller, monitor, lab, diagnostics, bench, benchStore, get lastMonitorSample() { return lastMonitorSample; }, setSample(s) { lastMonitorSample = s; } };
   return core;
 }
 
@@ -203,12 +206,20 @@ async function dispatch(c, method, args) {
     case 'chat:list': return c.conversations.list();
     case 'chat:get': return c.conversations.get(args[0]);
     case 'chat:create': return c.conversations.create(args[0] || {});
-    case 'chat:append': return c.conversations.appendMessage(args[0], args[1]);
+    case 'chat:append': return c.conversations.appendMessage(args[0], args[1], args[2] || {});
     case 'chat:updateMessage': return c.conversations.updateMessage(args[0], args[1], args[2]);
+    case 'chat:editMessage': return c.conversations.editMessage(args[0], args[1], args[2], args[3] || {});
+    case 'chat:selectVariant': return c.conversations.selectVariant(args[0], args[1], args[2]);
     case 'chat:truncateFrom': return c.conversations.truncateFrom(args[0], args[1], args[2]);
     case 'chat:setMeta': return c.conversations.setMeta(args[0], args[1]);
     case 'chat:remove': return c.conversations.remove(args[0]);
     case 'chat:search': return c.conversations.search(args[0]);
+    case 'mcp:list': return c.mcp.list();
+    case 'mcp:refresh': return c.mcp.refresh();
+    case 'mcp:tools': return c.mcp.openAITools();
+    case 'mcp:callTool': return c.mcp.callTool(args[0], args[1]);
+    case 'mcp:setServers': return c.mcp.setServers(args[0]);
+    case 'mcp:setApproval': return c.mcp.setApproval(args[0], args[1]);
     case 'bench:results': return c.bench.results();
     case 'bench:run': return c.bench.run(args[0], (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5));
     case 'bench:remove': return c.bench.remove(args[0]);

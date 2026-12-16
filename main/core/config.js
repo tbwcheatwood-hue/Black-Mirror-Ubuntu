@@ -28,6 +28,10 @@ const DEFAULTS = {
   },
   benchmark: { promptTokens: 512, genTokens: 128, reps: 2 },
   monitor: { intervalMs: 2000 },
+  mcp: {
+    servers: [],            // stdio/HTTP MCP servers (see main/mcp/manager.js)
+    approvals: {}           // "Always Allow" tool approvals by OpenAI tool name
+  },
   logging: { level: 'info' }
 };
 
@@ -45,6 +49,19 @@ class Config {
       p.thinkingMode = p.thinkingMode ? 'on' : 'auto';
       this.store.save();
     }
+    // Ensure the MCP section exists for configs created before MCP support.
+    let changed = false;
+    if (!this.store.data.mcp || typeof this.store.data.mcp !== 'object') {
+      this.store.data.mcp = { servers: [], approvals: {} };
+      changed = true;
+    } else {
+      if (!Array.isArray(this.store.data.mcp.servers)) { this.store.data.mcp.servers = []; changed = true; }
+      if (!this.store.data.mcp.approvals || typeof this.store.data.mcp.approvals !== 'object' || Array.isArray(this.store.data.mcp.approvals)) {
+        this.store.data.mcp.approvals = {};
+        changed = true;
+      }
+    }
+    if (changed) this.store.save();
   }
 
   get data() { return this.store.data; }
