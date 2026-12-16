@@ -45,7 +45,9 @@ function getCore() {
   logger.info('web', `Black Mirror web runtime; data dir ${dd}`);
   const config = new Config(dd);
   const conversations = new Conversations(dd, logger);
-  const library = new ModelLibrary(dd, logger);
+  const library = new ModelLibrary(dd, logger, {
+    onDownload: p => push('library-download-progress', p)
+  });
   const registry = new EngineRegistry(dd, logger);
   const installer = new EngineInstaller(registry, logger, {
     onProgress: p => push('engine-install-progress', p)
@@ -53,6 +55,7 @@ function getCore() {
   const controller = new ServerController(registry, logger, {
     dataDir: dd,
     oomGuardrails: config.get('guardrails', {}),
+    library,
     onEvent: e => {
       push('server-event', e);
       if (e.event === 'server-log') push('server-log', e);
@@ -135,6 +138,15 @@ async function dispatch(c, method, args) {
       }, args[1], args[2], { kvCacheType });
       return { estimate: est, verdict };
     }
+    case 'library:hfSearch': return c.library.searchHuggingFace(args[0] || {});
+    case 'library:hfRepoFiles': return c.library.listHuggingFaceFiles(args[0], args[1] || {});
+    case 'library:hfEstimate': return c.library.estimateHFFile(args[0], args[1] || {});
+    case 'library:hfDownloadStart': return c.library.startHuggingFaceDownload(args[0] || {});
+    case 'library:hfDownloadPause': return c.library.pauseDownload(args[0]);
+    case 'library:hfDownloadCancel': return c.library.cancelDownload(args[0]);
+    case 'library:hfDownloadResume': return c.library.resumeDownload(args[0]);
+    case 'library:hfDownloads': return c.library.listDownloads();
+    case 'library:linkMmproj': return c.library.linkMmproj(args[0], args[1]);
     case 'engines:status': return c.registry.status();
     case 'engines:hardware': return c.registry.hardwareInfo();
     case 'engines:capabilities': {

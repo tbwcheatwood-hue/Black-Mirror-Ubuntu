@@ -13,6 +13,7 @@ class MockBridge {
     this._servers = [];
     this._remotes = [];
     this._gatewayRunning = true;
+    this._downloads = new Map();
     this._config = {
       firstRunDone: true,
       defaultEngineId: 'llamacpp-vulkan',
@@ -66,6 +67,7 @@ class MockBridge {
     getProfile: () => Promise.resolve(null),
     saveProfile: () => Promise.resolve({ savedAt: Date.now() }),
     deleteProfile: () => Promise.resolve(true),
+    linkMmproj: (p, mm) => Promise.resolve(mm || null),
     assess: (p, contextLength, slots, opts = {}) => {
       const m = this._models.find(x => x.path === p) || this._models[0];
       const total = 44e9, free = 21.4e9;
@@ -82,7 +84,36 @@ class MockBridge {
         estimate: { weightsBytes: m.sizeBytes, kvBytes: kv, kvBytesF16, kvCacheType, kvSavingsPct: kvBytesF16 > 0 ? Math.round((1 - kv / kvBytesF16) * 1000) / 10 : 0, overheadBytes: 1.2e9, totalBytes: need, kvPerTokenBytes: 512 },
         verdict: { level: ratio > 0.85 ? 'warning' : ratio > 0.7 ? 'caution' : 'ok', need, free, maxContextTokens: ceiling, maxContextCeiling: ceiling, maxContextLimitedBy: ceiling >= (m.ctxTrain || 40960) ? 'training context' : 'available memory', requestedContextTokens: ctx, requestedContextExceedsCeiling: ctx > ceiling, kvCacheType, notes: m.isMoE ? ['MoE model: all expert weights stay resident.'] : [] }
       });
-    }
+    },
+    hfSearch: (opts = {}) => Promise.resolve([
+      { repoId: 'bartowski/Qwen2.5-VL-7B-Instruct-GGUF', author: 'bartowski', downloads: 12345, likes: 321, lastModified: '2026-11-01T00:00:00Z', pipelineTag: 'image-text-to-text', tags: ['gguf', 'vision'], gated: false, quants: ['Q4_K_M', 'Q8_0'], parameterSizes: ['7B'], ggufCount: 2, mmprojCount: 1, files: [], url: 'https://huggingface.co/bartowski/Qwen2.5-VL-7B-Instruct-GGUF' },
+      { repoId: 'bartowski/Llama-3.1-8B-Instruct-GGUF', author: 'bartowski', downloads: 54321, likes: 678, lastModified: '2026-10-01T00:00:00Z', pipelineTag: 'text-generation', tags: ['gguf'], gated: false, quants: ['Q4_K_M', 'Q5_K_M'], parameterSizes: ['8B'], ggufCount: 2, mmprojCount: 0, files: [], url: 'https://huggingface.co/bartowski/Llama-3.1-8B-Instruct-GGUF' }
+    ].filter(r => (!opts.quant || r.quants.includes(opts.quant)) && (!opts.parameterSize || r.parameterSizes.includes(opts.parameterSize)))),
+    hfRepoFiles: (repoId = '', opts = {}) => {
+      const files = [
+        { repoId, path: 'Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf', fileName: 'Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf', sizeBytes: 4.7e9, quant: 'Q4_K_M', parameterSize: '7B', isMmproj: false, sha256: 'a'.repeat(64), fit: { level: 'ok', label: 'Fits', availableBytes: 8e9, estimatedBytes: 5.9e9, percent: 74, source: 'VRAM' } },
+        { repoId, path: 'mmproj-Qwen2.5-VL-f16.gguf', fileName: 'mmproj-Qwen2.5-VL-f16.gguf', sizeBytes: 0.8e9, quant: 'F16', parameterSize: null, isMmproj: true, sha256: 'b'.repeat(64) }
+      ];
+      return Promise.resolve(files.map(f => f.isMmproj ? f : { ...f, pairedMmprojPath: 'mmproj-Qwen2.5-VL-f16.gguf', pairedMmprojFileName: 'mmproj-Qwen2.5-VL-f16.gguf', pairedMmprojSizeBytes: 0.8e9 }));
+    },
+    hfEstimate: (file, opts = {}) => {
+      const est = (file && file.sizeBytes ? file.sizeBytes * 1.2 : 1e9);
+      const avail = Number(opts.availableBytes) || 8e9;
+      const ratio = est / avail;
+      return Promise.resolve({ estimatedParamsB: 7, estimate: { totalBytes: est, weightsBytes: file.sizeBytes || est, kvBytes: est * 0.1, overheadBytes: 1e9 }, fit: { level: ratio > 1 ? 'danger' : ratio > 0.9 ? 'warning' : ratio > 0.75 ? 'caution' : 'ok', label: ratio > 1 ? 'Too large' : ratio > 0.9 ? 'Very tight' : ratio > 0.75 ? 'Tight fit' : 'Fits', availableBytes: avail, estimatedBytes: Math.round(est), ratio, percent: Math.round(ratio * 100) } });
+    },
+    hfDownloadStart: (opts = {}) => {
+      const id = 'mock-dl-' + (this._downloads.size + 1);
+      const rec = { id, repoId: opts.repoId || null, path: opts.path || opts.fileName || 'model.gguf', fileName: opts.fileName || 'model.gguf', status: 'downloading', downloadedBytes: 0, totalBytes: opts.sizeBytes || 1e9, percent: 0, destPath: (opts.destinationDir || '/models') + '/' + (opts.fileName || 'model.gguf'), verified: false, active: true };
+      this._downloads.set(id, rec);
+      this._emit('library-download-progress', rec);
+      setTimeout(() => { rec.status = 'completed'; rec.downloadedBytes = rec.totalBytes; rec.percent = 100; rec.active = false; rec.verified = !!(opts.expectedSha256 || opts.sha256); this._emit('library-download-progress', rec); }, 500);
+      return Promise.resolve(rec);
+    },
+    hfDownloadPause: (id) => { const r = this._downloads.get(id); if (r) { r.status = 'paused'; r.active = false; this._emit('library-download-progress', r); } return Promise.resolve(r || null); },
+    hfDownloadCancel: (id) => { const r = this._downloads.get(id); if (r) { r.status = 'canceled'; r.active = false; r.downloadedBytes = 0; r.percent = 0; this._emit('library-download-progress', r); } return Promise.resolve(r || null); },
+    hfDownloadResume: (id) => { const r = this._downloads.get(id); if (r) { r.status = 'completed'; r.downloadedBytes = r.totalBytes; r.percent = 100; r.active = false; this._emit('library-download-progress', r); } return Promise.resolve(r || null); },
+    hfDownloads: () => Promise.resolve([...this._downloads.values()])
   };
 
   engines = {
@@ -381,7 +412,16 @@ class HttpBridge {
     getProfile: (p) => this._rpc('library:getProfile', [p]),
     saveProfile: (p, prof) => this._rpc('library:saveProfile', [p, prof]),
     deleteProfile: (p) => this._rpc('library:deleteProfile', [p]),
-    assess: (p, contextLength, slots, opts) => this._rpc('library:assess', [p, contextLength, slots, opts])
+    assess: (p, contextLength, slots, opts) => this._rpc('library:assess', [p, contextLength, slots, opts]),
+    linkMmproj: (modelPath, mmprojPath) => this._rpc('library:linkMmproj', [modelPath, mmprojPath]),
+    hfSearch: (opts) => this._rpc('library:hfSearch', [opts]),
+    hfRepoFiles: (repoId, opts) => this._rpc('library:hfRepoFiles', [repoId, opts]),
+    hfEstimate: (file, opts) => this._rpc('library:hfEstimate', [file, opts]),
+    hfDownloadStart: (opts) => this._rpc('library:hfDownloadStart', [opts]),
+    hfDownloadPause: (id) => this._rpc('library:hfDownloadPause', [id]),
+    hfDownloadCancel: (id) => this._rpc('library:hfDownloadCancel', [id]),
+    hfDownloadResume: (id) => this._rpc('library:hfDownloadResume', [id]),
+    hfDownloads: () => this._rpc('library:hfDownloads')
   };
   engines = {
     status: () => this._rpc('engines:status'),

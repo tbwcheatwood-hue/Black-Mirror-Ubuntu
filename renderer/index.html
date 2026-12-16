@@ -99,6 +99,51 @@
           <label class="check"><input type="checkbox" id="lib-fav" /> Favorites only</label>
           <div id="lib-summary" class="mono dim"></div>
         </div>
+        <details id="hf-panel" class="panel glass hf-panel">
+          <summary><strong>Hugging Face GGUF Hub</strong> <span class="dim small">Search, check memory fit, download with resume + SHA256</span></summary>
+          <div class="library-toolbar hf-toolbar">
+            <input id="hf-query" type="search" placeholder="Search Hugging Face GGUF models…" />
+            <select id="hf-param" aria-label="Parameter size filter">
+              <option value="">Any parameter size</option>
+              <option value="0.5B">0.5B</option>
+              <option value="1B">1B</option>
+              <option value="1.5B">1.5B</option>
+              <option value="3B">3B</option>
+              <option value="4B">4B</option>
+              <option value="7B">7B</option>
+              <option value="8B">8B</option>
+              <option value="13B">13B</option>
+              <option value="14B">14B</option>
+              <option value="30B">30B</option>
+              <option value="32B">32B</option>
+              <option value="70B">70B</option>
+            </select>
+            <select id="hf-quant" aria-label="Quantization filter">
+              <option value="">Any quant</option>
+              <option value="Q8_0">Q8_0</option>
+              <option value="Q6_K">Q6_K</option>
+              <option value="Q5_K_M">Q5_K_M</option>
+              <option value="Q4_K_M">Q4_K_M</option>
+              <option value="Q4_K_S">Q4_K_S</option>
+              <option value="Q4_0">Q4_0</option>
+              <option value="Q3_K_M">Q3_K_M</option>
+              <option value="IQ3_XS">IQ3_XS</option>
+              <option value="IQ2_XS">IQ2_XS</option>
+              <option value="Q2_K">Q2_K</option>
+              <option value="F16">F16</option>
+              <option value="BF16">BF16</option>
+            </select>
+            <button id="btn-hf-search" class="btn btn-primary">Search HF</button>
+          </div>
+          <div class="hf-dest-row">
+            <span class="small dim">Download to:</span>
+            <select id="hf-dest"></select>
+            <button id="btn-hf-choose-dest" class="btn btn-ghost btn-sm">Choose folder…</button>
+            <span id="hf-fit-context" class="small dim mono"></span>
+          </div>
+          <div id="hf-results" class="hf-results"><div class="dim small">Search the Hub for GGUF models. Filter by parameter size or quantization, then open a repository to see memory-fit badges and download files.</div></div>
+          <div id="hf-downloads" class="hf-downloads"></div>
+        </details>
         <div id="library-grid" class="library-grid"></div>
         <div id="scan-dirs" class="scan-dirs"></div>
       </section>
