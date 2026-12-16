@@ -12,10 +12,12 @@ class MockBridge {
     this._convs = JSON.parse(localStorage.getItem('bm-mock-convs') || 'null') || [];
     this._servers = [];
     this._remotes = [];
+    this._gatewayRunning = true;
     this._config = {
       firstRunDone: true,
       defaultEngineId: 'llamacpp-vulkan',
       network: { bind: '127.0.0.1', defaultPort: 8081 },
+      gateway: { enabled: true, bind: '127.0.0.1', port: 11435, apiKey: null, autoLoad: true, requestTimeoutMs: 180000, idleTtlSeconds: 600, swapOnLoad: true },
       params: { contextLength: 8192, threads: 6, gpuLayers: 8, batchSize: 512, parallelSlots: 1, temperature: 0.8, topP: 0.95, topK: 40, repeatPenalty: 1.1, maxTokens: 2048, kvCacheType: 'f16', useMmap: true, flashAttention: false, thinkingMode: 'on' },
       chat: { stream: true, showThinking: true },
       monitor: { intervalMs: 2000 },
@@ -133,6 +135,26 @@ class MockBridge {
       '[out] prompt eval time     =   1210.84 ms /   512 tokens (  422.86 tokens per second)',
       '[out] eval time            =  19874.23 ms /   389 tokens (   19.57 tokens per second)'
     ])
+  };
+
+  gateway = {
+    status: () => Promise.resolve({
+      running: this._gatewayRunning, enabled: this._config.gateway.enabled !== false,
+      bind: this._config.gateway.bind, port: this._config.gateway.port,
+      baseUrl: `http://${this._config.gateway.bind === '0.0.0.0' ? '127.0.0.1' : this._config.gateway.bind}:${this._config.gateway.port}/v1`,
+      authEnabled: !!this._config.gateway.apiKey, apiKeyConfigured: !!this._config.gateway.apiKey,
+      autoLoad: this._config.gateway.autoLoad !== false, swapOnLoad: this._config.gateway.swapOnLoad !== false,
+      idleTtlSeconds: this._config.gateway.idleTtlSeconds, requestTimeoutMs: this._config.gateway.requestTimeoutMs,
+      activeRequests: 0, activeServers: this._servers.filter(s => s.status === 'running').map(s => ({ id: s.id, model: s.model, engineId: s.engineId, mode: s.mode, port: s.port })),
+      error: null, startedAt: Date.now()
+    }),
+    start: () => { this._gatewayRunning = true; return this.gateway.status(); },
+    stop: () => { this._gatewayRunning = false; return this.gateway.status(); },
+    restart: () => { this._gatewayRunning = true; return this.gateway.status(); },
+    applyConfig: () => this.gateway.status(),
+    generateKey: () => { const k = 'bm-preview-' + Math.random().toString(36).slice(2, 10); this._config.gateway.apiKey = k; return Promise.resolve(k); },
+    rotateKey: () => this.gateway.generateKey(),
+    clearKey: () => { this._config.gateway.apiKey = null; return Promise.resolve(null); }
   };
 
   chat = {
@@ -357,6 +379,16 @@ class HttpBridge {
     addRemote: (opts) => this._rpc('servers:addRemote', [opts]),
     removeRemote: (id) => this._rpc('servers:removeRemote', [id]),
     testRemote: (idOrUrl) => this._rpc('servers:testRemote', [idOrUrl])
+  };
+  gateway = {
+    status: () => this._rpc('gateway:status'),
+    start: () => this._rpc('gateway:start'),
+    stop: () => this._rpc('gateway:stop'),
+    restart: () => this._rpc('gateway:restart'),
+    applyConfig: () => this._rpc('gateway:applyConfig'),
+    generateKey: () => this._rpc('gateway:generateKey'),
+    rotateKey: () => this._rpc('gateway:rotateKey'),
+    clearKey: () => this._rpc('gateway:clearKey')
   };
   monitorSample() { return this._rpc('monitor:sample'); }
   lab = {

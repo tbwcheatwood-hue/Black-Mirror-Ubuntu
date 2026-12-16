@@ -15,6 +15,7 @@ const { ModelLibrary } = require('../models/library');
 const { EngineRegistry } = require('../engines/registry');
 const { EngineInstaller } = require('../engines/installer');
 const { ServerController } = require('../server/controller');
+const { OpenAIGateway } = require('../server/openai-gateway');
 const { Monitor } = require('../monitor/monitor');
 const { BenchRunner } = require('../benchmark/bench');
 const { CompatibilityLab } = require('../compatlab/lab');
@@ -81,7 +82,12 @@ function getCore() {
   push('recovery-report', recovery);
   monitor.start();
   library.refresh().then(r => push('library-updated', r)).catch(e => logger.warn('web', e.message));
-  core = { dd, logger, config, conversations, library, registry, installer, controller, monitor, lab, diagnostics, bench, benchStore, get lastMonitorSample() { return lastMonitorSample; }, setSample(s) { lastMonitorSample = s; } };
+  const gateway = new OpenAIGateway({
+    controller, registry, library, config, logger,
+    onEvent: e => push('gateway-event', e)
+  });
+  core = { dd, logger, config, conversations, library, registry, installer, controller, monitor, lab, diagnostics, bench, benchStore, gateway, get lastMonitorSample() { return lastMonitorSample; }, setSample(s) { lastMonitorSample = s; } };
+  gateway.applyConfig().catch(e => logger.warn('web', `gateway start failed: ${e.message}`));
   return core;
 }
 
@@ -170,6 +176,14 @@ async function dispatch(c, method, args) {
       const bind = (st.settings && st.settings.bind) || d.defaultBind || '127.0.0.1';
       return a.listModels(`http://${bind === '0.0.0.0' ? '127.0.0.1' : bind}:${port}`, fetch);
     }
+    case 'gateway:status': return c.gateway.status();
+    case 'gateway:start': return c.gateway.start();
+    case 'gateway:stop': return c.gateway.stop();
+    case 'gateway:restart': return c.gateway.restart();
+    case 'gateway:applyConfig': return c.gateway.applyConfig();
+    case 'gateway:generateKey': return c.gateway.generateApiKey();
+    case 'gateway:rotateKey': return c.gateway.rotateApiKey();
+    case 'gateway:clearKey': return c.gateway.clearApiKey();
     case 'monitor:sample': return c.lastMonitorSample || c.monitor.sample();
     case 'lab:assess': {
       const opts = args[0] || {};

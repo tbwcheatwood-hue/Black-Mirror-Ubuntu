@@ -8,6 +8,7 @@ const SettingsView = (() => {
     state.config = await window.Bridge.getConfig();
     state.schema = await window.Bridge.engines.paramSchema();
     renderNetwork();
+    await renderGateway();
     renderParams();
     renderChat();
     renderDiag();
@@ -36,6 +37,182 @@ const SettingsView = (() => {
       BMUtil.el('span', { class: 'hint', text: 'llama.cpp builds default to 8081/8082/8083 per engine; Ollama uses 11434 and Lemonade 8000. Ports in use are detected before launch.' })
     ]));
     box.appendChild(save);
+  }
+
+  async function renderGateway() {
+    const layout = document.querySelector('.settings-layout');
+    if (!layout) return;
+    let panel = $('settings-gateway-panel');
+    if (!panel) {
+      panel = BMUtil.el('div', { class: 'panel glass', id: 'settings-gateway-panel' });
+      layout.insertBefore(panel, layout.children[1] || null);
+    }
+    panel.innerHTML = '';
+    panel.appendChild(BMUtil.el('h3', { text: 'Unified OpenAI gateway' }));
+
+    const cfg = {
+      enabled: true, bind: '127.0.0.1', port: 11435, apiKey: null, autoLoad: true,
+      requestTimeoutMs: 180000, idleTtlSeconds: 600, swapOnLoad: true, ...(state.config.gateway || {})
+    };
+
+    let status = null;
+    if (window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function') {
+      try { status = await window.Bridge.gateway.status(); } catch (_) { /* preview/error */ }
+    }
+    const statusBox = BMUtil.el('div', {});
+    const paintStatus = (st) => {
+      status = st || status;
+      statusBox.innerHTML = '';
+      const running = !!(status && status.running);
+      statusBox.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+        BMUtil.el('span', { class: `badge ${running ? 'badge-on' : (status && status.error ? 'badge-err' : '')}`, text: running ? 'running' : 'stopped' }),
+        BMUtil.el('span', { class: 'mono small', text: (status && status.baseUrl) || `http://${cfg.bind === '0.0.0.0' ? '127.0.0.1' : cfg.bind}:${cfg.port}/v1` }),
+        BMUtil.el('span', { class: 'badge', text: status && status.authEnabled ? 'Bearer auth on' : 'no auth' })
+      ]));
+      if (status && status.error) statusBox.appendChild(BMUtil.el('div', { class: 'model-err small', text: status.error }));
+      if (running) {
+        statusBox.appendChild(BMUtil.el('div', { class: 'hint', text: `Active requests: ${status.activeRequests || 0} · loaded servers: ${(status.activeServers || []).length}` }));
+      }
+    };
+    paintStatus(status);
+    panel.appendChild(statusBox);
+
+    panel.appendChild(BMUtil.el('p', { class: 'hint', text: 'One port for every client. Routes /v1/models, /v1/chat/completions (streaming or not), /v1/completions and /v1/embeddings by the requested model ID. Unloaded library models can be loaded automatically; idle managed models are stopped to free VRAM.' }));
+
+    const enabled = BMUtil.el('input', { type: 'checkbox' }); enabled.checked = cfg.enabled !== false;
+    const portInput = BMUtil.el('input', { type: 'number', min: 1, max: 65535, value: cfg.port || 11435 });
+    const bindSel = BMUtil.el('select');
+    for (const [value, label] of [
+      ['127.0.0.1', '127.0.0.1 — this machine only (recommended)'],
+      ['0.0.0.0', '0.0.0.0 — LAN / Tailscale reachable'],
+      ['__custom', 'Specific interface IP…']
+    ]) bindSel.appendChild(BMUtil.el('option', { value, text: label }));
+    const listedBind = ['127.0.0.1', '0.0.0.0'].includes(cfg.bind || '');
+    bindSel.value = listedBind ? (cfg.bind || '127.0.0.1') : '__custom';
+    const customBind = BMUtil.el('input', { type: 'text', placeholder: 'e.g. 100.64.0.10 or 192.168.1.20', value: listedBind ? '' : (cfg.bind || '') });
+    customBind.style.display = listedBind ? 'none' : '';
+    bindSel.addEventListener('change', () => {
+      customBind.style.display = bindSel.value === '__custom' ? '' : 'none';
+      if (bindSel.value !== '__custom') customBind.value = bindSel.value;
+    });
+
+    const autoLoad = BMUtil.el('input', { type: 'checkbox' }); autoLoad.checked = cfg.autoLoad !== false;
+    const swapOnLoad = BMUtil.el('input', { type: 'checkbox' }); swapOnLoad.checked = cfg.swapOnLoad !== false;
+    const idleInput = BMUtil.el('input', { type: 'number', min: 0, step: 1, value: cfg.idleTtlSeconds !== undefined ? cfg.idleTtlSeconds : 600 });
+    const timeoutInput = BMUtil.el('input', { type: 'number', min: 1, step: 5, value: Math.max(1, Math.round((cfg.requestTimeoutMs || 180000) / 1000)) });
+
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('label', { class: 'check' }, [enabled, BMUtil.el('span', { text: 'Start the unified gateway with the app' })]),
+      BMUtil.el('span', { class: 'hint', text: 'Disable to keep the port closed; running model servers remain unchanged.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Gateway port' }), portInput,
+      BMUtil.el('span', { class: 'hint', text: 'Default 11435. Clients use http://HOST:PORT/v1 as their OpenAI base URL.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Bind address' }), bindSel,
+      BMUtil.el('span', { class: 'hint', text: 'Use 127.0.0.1 for local-only access, 0.0.0.0 for LAN, or a specific interface/Tailscale IP.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [customBind, BMUtil.el('span', { class: 'hint', text: 'Required only when “Specific interface IP” is selected.' })]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('label', { class: 'check' }, [autoLoad, BMUtil.el('span', { text: 'Auto-load unloaded library models on request' })]),
+      BMUtil.el('span', { class: 'hint', text: `Requests wait up to the load timeout for the model to become ready.` })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('label', { class: 'check' }, [swapOnLoad, BMUtil.el('span', { text: 'Unload idle auto-loaded models before loading another' })]),
+      BMUtil.el('span', { class: 'hint', text: 'Frees VRAM for the newly requested model; servers with active requests are never stopped.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Load timeout (s)' }), timeoutInput,
+      BMUtil.el('span', { text: 'Idle unload (s, 0 = never)' }), idleInput
+    ]));
+
+    let apiKey = cfg.apiKey || '';
+    const keyInput = BMUtil.el('input', { type: 'text', class: 'mono', placeholder: 'Not set — authentication is off' });
+    keyInput.value = apiKey;
+    keyInput.readOnly = true;
+    const keyBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: apiKey ? '⟳ Rotate key' : 'Generate API key' });
+    const copyBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Copy key' });
+    const clearBtn = BMUtil.el('button', { class: 'btn btn-danger btn-sm', text: 'Disable auth' });
+    clearBtn.disabled = !apiKey;
+    const syncKeyUi = () => {
+      keyInput.value = apiKey;
+      keyBtn.textContent = apiKey ? '⟳ Rotate key' : 'Generate API key';
+      clearBtn.disabled = !apiKey;
+      state.config.gateway = { ...(state.config.gateway || {}), apiKey: apiKey || null };
+    };
+    const refreshStatus = async () => {
+      if (!window.Bridge.gateway || !window.Bridge.gateway.status) return;
+      try { paintStatus(await window.Bridge.gateway.status()); } catch (_) { /* keep old */ }
+    };
+    keyBtn.addEventListener('click', async () => {
+      try {
+        const k = await window.Bridge.gateway[apiKey ? 'rotateKey' : 'generateKey']();
+        apiKey = k || '';
+        syncKeyUi();
+        await refreshStatus();
+        toast(apiKey ? 'API key generated — copy it before rotating again' : 'No key returned', apiKey ? 'ok' : 'err', 5000);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    copyBtn.addEventListener('click', async () => {
+      if (!apiKey) { toast('No API key set', 'warn'); return; }
+      try { await navigator.clipboard.writeText(apiKey); toast('API key copied', 'ok'); }
+      catch (_) { toast('Clipboard unavailable — select and copy the key field', 'warn'); }
+    });
+    clearBtn.addEventListener('click', async () => {
+      try {
+        await window.Bridge.gateway.clearKey();
+        apiKey = '';
+        syncKeyUi();
+        await refreshStatus();
+        toast('Authentication disabled — gateway accepts unauthenticated requests from the bound interface', 'warn', 5000);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Bearer API key' }), keyInput,
+      BMUtil.el('span', { class: 'hint', text: 'Sent as Authorization: Bearer <key>. Leave unset to disable authentication. LAN/tailnet use should always set a key.' })
+    ]));
+    panel.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px' }, [keyBtn, copyBtn, clearBtn]));
+
+    const saveBtn = BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save & apply gateway settings' });
+    const startBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '▶ Start' });
+    const stopBtn = BMUtil.el('button', { class: 'btn btn-danger btn-sm', text: '■ Stop' });
+    saveBtn.addEventListener('click', async () => {
+      const rawBind = bindSel.value === '__custom' ? customBind.value.trim() : bindSel.value;
+      const port = Number(portInput.value);
+      if (!rawBind) { toast('Enter a bind address first', 'warn'); return; }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) { toast('Gateway port must be between 1 and 65535', 'warn'); return; }
+      const idleTtlSeconds = Math.max(0, Number(idleInput.value) || 0);
+      const requestTimeoutMs = Math.max(1, Math.round(Number(timeoutInput.value) || 180)) * 1000;
+      try {
+        await window.Bridge.setConfig('gateway.enabled', enabled.checked);
+        await window.Bridge.setConfig('gateway.bind', rawBind);
+        await window.Bridge.setConfig('gateway.port', port);
+        await window.Bridge.setConfig('gateway.autoLoad', autoLoad.checked);
+        await window.Bridge.setConfig('gateway.swapOnLoad', swapOnLoad.checked);
+        await window.Bridge.setConfig('gateway.requestTimeoutMs', requestTimeoutMs);
+        await window.Bridge.setConfig('gateway.idleTtlSeconds', idleTtlSeconds);
+        state.config.gateway = { ...(state.config.gateway || {}), enabled: enabled.checked, bind: rawBind, port, autoLoad: autoLoad.checked, swapOnLoad: swapOnLoad.checked, requestTimeoutMs, idleTtlSeconds };
+        let st = null;
+        if (window.Bridge.gateway && typeof window.Bridge.gateway.applyConfig === 'function') st = await window.Bridge.gateway.applyConfig();
+        else if (window.Bridge.gateway && window.Bridge.gateway.status) st = await window.Bridge.gateway.status();
+        paintStatus(st);
+        toast(enabled.checked ? 'Gateway settings saved and applied' : 'Gateway settings saved — gateway disabled', 'ok');
+        if (rawBind !== '127.0.0.1' && !apiKey) {
+          toast('Warning: the gateway is reachable beyond this machine and has no API key.', 'warn', 6000);
+        }
+      } catch (e) { toast(e.message, 'err', 6000); await refreshStatus(); }
+    });
+    startBtn.addEventListener('click', async () => {
+      try { const st = await window.Bridge.gateway.start(); paintStatus(st); toast('Gateway started', 'ok'); }
+      catch (e) { toast(e.message, 'err', 6000); await refreshStatus(); }
+    });
+    stopBtn.addEventListener('click', async () => {
+      try { const st = await window.Bridge.gateway.stop(); paintStatus(st); toast('Gateway stopped', 'ok'); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+    panel.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-top:8px' }, [saveBtn, startBtn, stopBtn]));
+    panel.appendChild(BMUtil.el('p', { class: 'hint', style: 'margin-top:8px', text: 'Authentication, auto-load, idle TTL and swap behaviour apply immediately. Changing the port or bind restarts the gateway.' }));
   }
 
   function renderParams() {

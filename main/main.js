@@ -19,6 +19,7 @@ const { ModelLibrary } = require('./models/library');
 const { EngineRegistry } = require('./engines/registry');
 const { EngineInstaller } = require('./engines/installer');
 const { ServerController } = require('./server/controller');
+const { OpenAIGateway } = require('./server/openai-gateway');
 const { Monitor } = require('./monitor/monitor');
 const { BenchRunner } = require('./benchmark/bench');
 const { CompatibilityLab } = require('./compatlab/lab');
@@ -36,7 +37,7 @@ if (!gotLock) {
 }
 
 let win = null;
-let logger, bus, config, conversations, library, registry, installer, controller, monitor, benchStore, bench, lab, diagnostics;
+let logger, bus, config, conversations, library, registry, installer, controller, monitor, benchStore, bench, lab, diagnostics, gateway;
 let lastMonitorSample = null;
 
 function dataDir() {
@@ -101,6 +102,10 @@ function initCore() {
   let lastBenchPidValue = null;
   function lastBenchPid() { return lastBenchPidValue; }
   bus.on('bench:pid', p => { lastBenchPidValue = p; });
+  gateway = new OpenAIGateway({
+    controller, registry, library, config, logger,
+    onEvent: e => send('gateway-event', e)
+  });
 }
 
 function send(channel, payload) {
@@ -310,6 +315,16 @@ function registerIpc() {
     }
   });
 
+  // ---- unified OpenAI gateway ----
+  handle('gateway:status', () => gateway.status());
+  handle('gateway:start', () => gateway.start());
+  handle('gateway:stop', () => gateway.stop());
+  handle('gateway:restart', () => gateway.restart());
+  handle('gateway:applyConfig', () => gateway.applyConfig());
+  handle('gateway:generateKey', () => gateway.generateApiKey());
+  handle('gateway:rotateKey', () => gateway.rotateApiKey());
+  handle('gateway:clearKey', () => gateway.clearApiKey());
+
   // ---- monitoring ----
   handle('monitor:sample', () => lastMonitorSample || monitor.sample());
 }
@@ -335,6 +350,7 @@ function registerAppLifecycle() {
       send('library-updated', r);
     }).catch(e => logger.warn('app', `library refresh failed: ${e.message}`));
     monitor.start();
+    gateway.applyConfig().catch(e => logger.warn('app', `gateway start failed: ${e.message}`));
   });
 
   // Clean shutdown: stop every process WE started, save everything, exit.
@@ -345,6 +361,7 @@ function registerAppLifecycle() {
     event.preventDefault();
     try {
       logger.info('app', 'shutdown: stopping managed servers');
+      if (gateway) await gateway.stop();
       await controller.stopAll('app-shutdown');
       monitor.stop();
       logger.close();

@@ -20,6 +20,19 @@ const DEFAULTS = {
     bind: '127.0.0.1',       // localhost only by default; 0.0.0.0 enables LAN
     defaultPort: 8081
   },
+  // Single-port OpenAI-compatible gateway. It routes requests by model ID to
+  // a running backend, can auto-load library models on demand and unload idle
+  // managed models. An empty apiKey means authentication is off.
+  gateway: {
+    enabled: true,
+    bind: '127.0.0.1',
+    port: 11435,
+    apiKey: null,
+    autoLoad: true,
+    requestTimeoutMs: 180000,
+    idleTtlSeconds: 600,
+    swapOnLoad: true
+  },
   params: defaultParams(),
   chat: {
     stream: true,
@@ -44,6 +57,20 @@ class Config {
     if (p && typeof p.thinkingMode === 'boolean') {
       p.thinkingMode = p.thinkingMode ? 'on' : 'auto';
       this.store.save();
+    }
+    // Add gateway defaults to older config files without overwriting user values.
+    if (!this.store.data.gateway || typeof this.store.data.gateway !== 'object') {
+      this.store.data.gateway = structuredClone(DEFAULTS.gateway);
+      this.store.save();
+    } else {
+      let changed = false;
+      for (const [k, v] of Object.entries(DEFAULTS.gateway)) {
+        if (this.store.data.gateway[k] === undefined) {
+          this.store.data.gateway[k] = structuredClone(v);
+          changed = true;
+        }
+      }
+      if (changed) this.store.save();
     }
   }
 
@@ -85,6 +112,8 @@ class Config {
   }
 
   network() { return { ...DEFAULTS.network, ...(this.store.data.network || {}) }; }
+
+  gateway() { return { ...DEFAULTS.gateway, ...(this.store.data.gateway || {}) }; }
 
   markFirstRunDone() {
     this.store.data.firstRunDone = true;

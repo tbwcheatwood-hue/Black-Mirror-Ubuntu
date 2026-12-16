@@ -70,6 +70,18 @@ contextBridge.exposeInMainWorld('blackMirror', {
     testRemote: (idOrUrl) => invoke('servers:testRemote', idOrUrl)
   },
 
+  // unified OpenAI-compatible gateway
+  gateway: {
+    status: () => invoke('gateway:status'),
+    start: () => invoke('gateway:start'),
+    stop: () => invoke('gateway:stop'),
+    restart: () => invoke('gateway:restart'),
+    applyConfig: () => invoke('gateway:applyConfig'),
+    generateKey: () => invoke('gateway:generateKey'),
+    rotateKey: () => invoke('gateway:rotateKey'),
+    clearKey: () => invoke('gateway:clearKey')
+  },
+
   // monitoring
   monitorSample: () => invoke('monitor:sample'),
 
@@ -120,7 +132,7 @@ contextBridge.exposeInMainWorld('blackMirror', {
 
   // push events from main
   on: (channel, handler) => {
-    const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'bench-progress', 'recovery-report', 'lab-progress'];
+    const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'bench-progress', 'recovery-report', 'lab-progress', 'gateway-event'];
     if (!allowed.includes(channel)) throw new Error(`channel not allowed: ${channel}`);
     const wrapped = (_e, payload) => handler(payload);
     ipcRenderer.on(channel, wrapped);

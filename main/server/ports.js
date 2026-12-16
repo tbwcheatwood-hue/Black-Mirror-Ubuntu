@@ -37,6 +37,23 @@ async function findFreePort(preferred, host = '127.0.0.1', span = 20) {
   return null;
 }
 
-const isPrivileged = port => port < 1024;
+/**
+ * Find a free port while also skipping ports reserved by the caller (for
+ * example the gateway port and already running managed servers).
+ */
+async function findFreePortExcluding(preferred, host = '127.0.0.1', reservedPorts = [], span = 40) {
+  const reserved = new Set((reservedPorts || []).map(Number).filter(n => Number.isFinite(n) && n > 0));
+  const start = Math.max(1, Number(preferred) || 1);
+  const end = Math.min(65535, start + Math.max(1, Number(span) || 1));
+  for (let p = start; p <= end; p++) {
+    if (reserved.has(p)) continue;
+    const st = await checkPort(p, host);
+    if (st.free) return p;
+  }
+  return null;
+}
 
-module.exports = { checkPort, findFreePort, isPrivileged };
+const isPrivileged = port => port < 1024;
+const isLoopbackHost = host => ['127.0.0.1', 'localhost', '::1'].includes(String(host || '').trim().toLowerCase());
+
+module.exports = { checkPort, findFreePort, findFreePortExcluding, isPrivileged, isLoopbackHost };
