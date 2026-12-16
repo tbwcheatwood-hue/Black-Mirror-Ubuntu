@@ -8,11 +8,19 @@ const { marked } = require('marked');
 
 const { renderMarkdownHtml, sanitizeMarkdownUrl, wrapCodeBlock } = require('../renderer/js/markdown');
 const {
+  APP_CSP,
   isAllowedExternalUrl,
   isAppEntryUrl,
   isTrustedIpcEvent,
+  validateIpcArgs,
   attachNavigationGuards
 } = require('../main/core/security');
+const {
+  createRpcResponder,
+  validateRpcRequest,
+  sanitizeRpcError,
+  isAllowedRpcOrigin
+} = require('../main/web/rpc');
 
 const ROOT = path.join(__dirname, '..');
 const APP_ENTRY = path.join(ROOT, 'renderer', 'index.html');
@@ -57,10 +65,21 @@ describe('Markdown sanitization (regression)', () => {
     assert.equal(sanitizeMarkdownUrl('https://example.com/x'), 'https://example.com/x');
     assert.equal(sanitizeMarkdownUrl('http://example.com/'), 'http://example.com/');
     assert.equal(sanitizeMarkdownUrl('javascript:alert(1)'), null);
+    assert.equal(sanitizeMarkdownUrl('JaVaScRiPt:alert(1)'), null);
     assert.equal(sanitizeMarkdownUrl('data:text/html,hi'), null);
     assert.equal(sanitizeMarkdownUrl('file:///etc/passwd'), null);
     assert.equal(sanitizeMarkdownUrl('java\nscript:alert(1)'), null);
     assert.equal(sanitizeMarkdownUrl('//example.com/x'), null);
+  });
+
+  test('streamed Markdown cannot inject inline handlers or unsafe URLs', () => {
+    const html = renderMarkdownHtml(
+      '![x](https://example.com/a.png" onerror="alert(1)) [y](javascript:alert(1)) <img src=x onerror=alert(1)>',
+      marked
+    );
+    assert.doesNotMatch(html, /<[^>]*\son[a-z]+\s*=/i);
+    assert.doesNotMatch(html, /javascript:/i);
+    assert.doesNotMatch(html, /<img[^>]*onerror/i);
   });
 
   test('code blocks are wrapped without inserting a parent into itself', () => {
@@ -206,5 +225,75 @@ describe('Electron navigation and IPC guards (regression)', () => {
     assert.match(src, /attachNavigationGuards\(win\.webContents,\s*shell,\s*APP_ENTRY_FILE\)/);
     assert.match(src, /if \(!isTrustedIpcEvent\(event,\s*APP_ENTRY_FILE\)\)/);
     assert.doesNotMatch(src, /shell\.openExternal\(url\)/);
+  });
+
+  test('BrowserWindow and CSP enforce isolation, sandbox and navigation guards', () => {
+    const src = fs.readFileSync(path.join(ROOT, 'main', 'main.js'), 'utf8');
+    assert.match(src, /contextIsolation:\s*true/);
+    assert.match(src, /nodeIntegration:\s*false/);
+    assert.match(src, /sandbox:\s*true/);
+    assert.match(src, /webviewTag:\s*false/);
+    assert.match(src, /allowRunningInsecureContent:\s*false/);
+    assert.match(src, /validateIpcArgs\(channel,\s*args\)/);
+    assert.match(src, /Content-Security-Policy/);
+    assert.match(src, /APP_CSP/);
+    assert.match(src, /openExternalSafely\(shell,\s*target\)/);
+    assert.ok(APP_CSP.includes("object-src 'none'"));
+    const html = fs.readFileSync(path.join(ROOT, 'renderer', 'index.html'), 'utf8');
+    assert.match(html, /Content-Security-Policy/);
+    assert.match(html, /object-src 'none'/);
+    assert.match(html, /base-uri 'none'/);
+    assert.match(html, /form-action 'none'/);
+    const preload = fs.readFileSync(path.join(ROOT, 'main', 'preload.cjs'), 'utf8');
+    assert.match(preload, /Invalid PID/);
+    assert.match(preload, /Event handler must be a function/);
+  });
+});
+
+describe('IPC and RPC input hardening (regression)', () => {
+  test('rejects prototype-polluting paths, unsafe values and malformed channel args', () => {
+    assert.equal(validateIpcArgs('config:get', []).ok, true);
+    assert.equal(validateIpcArgs('config:get', ['extra']).ok, false);
+    assert.equal(validateIpcArgs('config:set', ['mcp.bridgeUrl', 'http://127.0.0.1:8790/mcp']).ok, true);
+    assert.equal(validateIpcArgs('config:set', ['__proto__.polluted', true]).ok, false);
+    assert.equal(validateIpcArgs('config:set', ['constructor.prototype.x', true]).ok, false);
+    assert.equal(validateIpcArgs('config:set', ['bad path', true]).ok, false);
+    const cyclic = {};
+    cyclic.self = cyclic;
+    assert.equal(validateIpcArgs('config:set', ['chat.agentMode', cyclic]).ok, false);
+    assert.equal(validateIpcArgs('config:set', ['chat.agentMode', () => {}]).ok, false);
+    assert.equal(validateIpcArgs('mcp:connect', ['javascript:alert(1)', '']).ok, false);
+    assert.equal(validateIpcArgs('mcp:connect', ['http://127.0.0.1:8790/mcp', 'tok']).ok, true);
+    assert.equal(validateIpcArgs('mcp:callTool', ['read_file', { path: '/tmp/x' }]).ok, true);
+    assert.equal(validateIpcArgs('mcp:callTool', ['', {}]).ok, false);
+    assert.equal(validateIpcArgs('daemon:service', ['evil', {}]).ok, false);
+    assert.equal(validateIpcArgs('daemon:service', ['start', { port: 70000 }]).ok, false);
+    assert.equal(validateIpcArgs('servers:start', [{ engineId: '../evil', params: {} }]).ok, false);
+    assert.equal(validateIpcArgs('servers:start', [{ engineId: 'llamacpp-cpu', modelPath: '/tmp/model.gguf', params: {} }]).ok, true);
+  });
+
+  test('validates RPC bodies and strips stack traces from error responses', async () => {
+    assert.equal(validateRpcRequest({ method: 'config:get', args: [] }).ok, true);
+    assert.equal(validateRpcRequest(null).code, 'bad-request');
+    assert.equal(validateRpcRequest({ method: 'bad method', args: [] }).ok, false);
+    assert.equal(validateRpcRequest({ method: 'config:get', args: {} }).ok, false);
+    assert.equal(validateRpcRequest({ method: 'config:set', args: ['__proto__.x', true] }).code, 'invalid-args');
+    const polluted = JSON.parse('{"__proto__":{"polluted":true}}');
+    assert.equal(validateRpcRequest({ method: 'config:get', args: [polluted] }).ok, false);
+    assert.equal(sanitizeRpcError(new Error('boom\n    at secret /home/user/x')), 'boom');
+    assert.ok(sanitizeRpcError(new Error('x'.repeat(2000))).length <= 500);
+    const responder = createRpcResponder({ backend: {}, events: [] });
+    assert.deepEqual(await responder(null), { ok: false, error: 'RPC body must be a JSON object', code: 'bad-request' });
+    assert.equal((await responder({ method: 'does-not-exist', args: [] })).ok, false);
+  });
+
+  test('allows only loopback HTTP(S) origins for the local RPC server', () => {
+    assert.equal(isAllowedRpcOrigin(undefined), true);
+    assert.equal(isAllowedRpcOrigin(''), true);
+    assert.equal(isAllowedRpcOrigin('http://127.0.0.1:8788'), true);
+    assert.equal(isAllowedRpcOrigin('http://localhost:3000'), true);
+    assert.equal(isAllowedRpcOrigin('https://evil.example'), false);
+    assert.equal(isAllowedRpcOrigin('file:///tmp/x'), false);
+    assert.equal(isAllowedRpcOrigin('null'), false);
   });
 });

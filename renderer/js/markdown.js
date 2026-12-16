@@ -174,8 +174,10 @@ function sanitizeRenderedTree(root) {
         el.removeAttribute(attr.name);
         continue;
       }
-      if ((name === 'href' || name === 'src') && !sanitizeMarkdownUrl(attr.value)) {
-        el.removeAttribute(attr.name);
+      if (name === 'href' || name === 'src') {
+        const safeUrl = sanitizeMarkdownUrl(attr.value);
+        if (!safeUrl) el.removeAttribute(attr.name);
+        else el.setAttribute(attr.name, safeUrl);
       }
     }
     if (tag === 'A') {
@@ -205,10 +207,12 @@ function wrapCodeBlock(pre, doc) {
   btn.className = 'code-copy';
   btn.textContent = 'copy';
   btn.addEventListener('click', () => {
-    navigator.clipboard.writeText(code ? code.textContent : pre.textContent).then(() => {
+    const text = code ? code.textContent : pre.textContent;
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return;
+    Promise.resolve(navigator.clipboard.writeText(text)).then(() => {
       btn.textContent = 'copied';
       setTimeout(() => { btn.textContent = 'copy'; }, 1200);
-    });
+    }).catch(() => { btn.textContent = 'copy'; });
   });
   if (lang) {
     const tag = d.createElement('span');

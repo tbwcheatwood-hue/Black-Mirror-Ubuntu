@@ -16,7 +16,7 @@ const { createBackend } = require('./core/backend');
 const { dispatch } = require('./core/rpc-dispatch');
 const { DaemonClient } = require('./daemon-client');
 const { CompatibilityLab } = require('./compatlab/lab');
-const { attachNavigationGuards, isTrustedIpcEvent } = require('./core/security');
+const { attachNavigationGuards, isTrustedIpcEvent, validateIpcArgs, openExternalSafely, APP_CSP } = require('./core/security');
 const { McpBridgeClient } = require('./mcp/client');
 const { oauthConnect } = require('./mcp/oauth');
 const { translateTools } = require('./mcp/schema');
@@ -84,6 +84,22 @@ function labFactory({ controller, registry, logger: labLogger, dd, onEvent }) {
   });
 }
 
+function installCspHeaders(session) {
+  if (!session || !session.webRequest || typeof session.webRequest.onHeadersReceived !== 'function') return;
+  session.webRequest.onHeadersReceived((details, callback) => {
+    const headers = { ...(details.responseHeaders || {}) };
+    let isAppFile = false;
+    try { isAppFile = /^file:\/\//i.test(String(details.url || '')); } catch (_) { isAppFile = false; }
+    if (isAppFile) {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'content-security-policy') delete headers[key];
+      }
+      headers['Content-Security-Policy'] = [APP_CSP];
+    }
+    callback({ responseHeaders: headers });
+  });
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1440,
@@ -98,10 +114,18 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      webviewTag: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      allowRunningInsecureContent: false,
+      webSecurity: true,
+      navigateOnDragDrop: false,
+      safeDialogs: true,
       spellcheck: false
     }
   });
+  installCspHeaders(win.webContents.session);
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.webContents.once('did-finish-load', () => flushPendingEvents());
   win.once('ready-to-show', () => win.show());
@@ -115,6 +139,11 @@ function registerIpc() {
     if (!isTrustedIpcEvent(event, APP_ENTRY_FILE)) {
       logger.warn('ipc', `${channel} rejected: untrusted sender`);
       return { ok: false, error: 'Untrusted IPC sender', code: 'untrusted-sender' };
+    }
+    const check = validateIpcArgs(channel, args);
+    if (!check.ok) {
+      logger.warn('ipc', `${channel} rejected: invalid arguments`);
+      return { ok: false, error: check.error || 'Invalid IPC arguments', code: 'invalid-args' };
     }
     try {
       return { ok: true, data: await fn(...args) };
@@ -241,7 +270,9 @@ function registerIpc() {
         : bridgeMcp.getStatus().url;
       const auth = await oauthConnect({
         bridgeUrl,
-        openExternal: async target => { await shell.openExternal(target); },
+        openExternal: async target => {
+          if (!openExternalSafely(shell, target)) throw new Error('Refusing to open an unsafe OAuth URL');
+        },
         logger
       });
       if (cfg && typeof cfg.set === 'function') {
@@ -288,6 +319,10 @@ function registerIpc() {
   ipcMain.on('bench:track-pid', (event, pid) => {
     if (!isTrustedIpcEvent(event, APP_ENTRY_FILE)) {
       logger.warn('ipc', 'bench:track-pid rejected: untrusted sender');
+      return;
+    }
+    if (!(pid === null || (Number.isInteger(pid) && pid > 0 && pid <= 2147483647))) {
+      logger.warn('ipc', 'bench:track-pid rejected: invalid pid');
       return;
     }
     if (daemonClient) daemonClient.call('bench:trackPid', [pid]).catch(() => {});
