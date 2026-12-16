@@ -11,6 +11,7 @@
  * to the engine exactly as configured. Adapters must never silently reduce
  * or alter them.
  */
+const crypto = require('crypto');
 const { findExecutable, findInstalledBinary } = require('../core/util');
 
 /** Speculative-decoding flags can truncate tool-call JSON, so Agent Mode drops them. */
@@ -34,6 +35,72 @@ function stripSpeculativeFlags(args) {
     if (next !== undefined && !String(next).startsWith('-')) i++;
   }
   return out;
+}
+
+/**
+ * llama.cpp v1.0 removed several legacy flags. Old saved launch profiles and
+ * custom-binary defaults may still contain them; strip them before spawning
+ * so llama-server does not reject the command line as an unknown argument.
+ * `--allow-unauthenticated-tools` is never emitted: non-loopback tool servers
+ * get an auto-generated API key instead.
+ */
+const LEGACY_REMOVED_FLAGS = new Map([
+  ['--defrag-thold', true],
+  ['-dt', true],
+  ['--direct-io', true],
+  ['-dio', true],
+  ['--no-direct-io', false],
+  ['-ndio', false],
+  ['--mlock', false],
+  ['--mmap', false],
+  ['--no-mmap', false]
+]);
+const UNSAFE_SERVER_FLAGS = new Set(['--allow-unauthenticated-tools']);
+
+function flagName(token) {
+  const s = String(token);
+  const i = s.indexOf('=');
+  return i >= 0 ? s.slice(0, i) : s;
+}
+
+/** Remove removed legacy flags (and their values) from an argv list. */
+function stripLegacyFlags(args) {
+  const list = Array.isArray(args) ? args.map(String) : [];
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const token = list[i];
+    const name = flagName(token);
+    if (UNSAFE_SERVER_FLAGS.has(name)) continue;
+    if (LEGACY_REMOVED_FLAGS.has(name)) {
+      const takesValue = LEGACY_REMOVED_FLAGS.get(name);
+      if (!token.includes('=') && takesValue) {
+        const next = list[i + 1];
+        if (next !== undefined && !String(next).startsWith('-')) i++;
+      }
+      continue;
+    }
+    out.push(token);
+  }
+  return out;
+}
+
+/** Loopback bind hosts may run unauthenticated; anything else is network-exposed. */
+function isLoopbackBind(host) {
+  const h = String(host == null ? '' : host).trim().toLowerCase();
+  if (!h) return true;
+  if (h === 'localhost' || h === '::1' || h === '[::1]' ||
+      h === '0:0:0:0:0:0:0:1' || h === '[0:0:0:0:0:0:0:1]' ||
+      h.endsWith('.sock')) return true;
+  if (h.startsWith('127.')) {
+    const parts = h.split('.');
+    return parts.length === 4 && parts.every(part => /^\d+$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
+  }
+  return false;
+}
+
+/** Generate a per-launch bearer key for non-loopback tool servers. */
+function generateApiKey() {
+  return 'bm-' + crypto.randomBytes(24).toString('hex');
 }
 
 /** Split a CLI flag string, honouring simple single/double quotes. */
@@ -78,12 +145,15 @@ const PARAM_SCHEMA = [
   { id: 'topK', label: 'Top K', type: 'int', min: 0, max: 200, step: 1, default: 40 },
   { id: 'repeatPenalty', label: 'Repeat penalty', type: 'float', min: 1, max: 2, step: 0.01, default: 1.1 },
   { id: 'maxTokens', label: 'Max output tokens', type: 'int', min: 16, max: 131072, step: 16, default: 2048 },
-  { id: 'kvCacheType', label: 'KV cache type', type: 'enum', options: ['f16', 'q8_0', 'q4_0'], default: 'f16' },
+  { id: 'kvCacheType', label: 'KV cache type', type: 'enum', options: ['f16', 'f8_e4m3', 'q8_0', 'q4_0'], default: 'f16' },
   { id: 'useMmap', label: 'Memory-map model file', type: 'bool', default: true },
   { id: 'flashAttention', label: 'Flash attention', type: 'bool', default: false },
   { id: 'thinkingMode', label: 'Thinking mode', type: 'enum', options: ['auto', 'on', 'off'], default: 'auto' },
   { id: 'toolCalling', label: 'Tool calling (--jinja)', type: 'bool', default: true },
   { id: 'cpuMoeLayers', label: 'CPU expert offload (MoE layers, 0=off)', type: 'int', min: 0, max: 999, step: 1, default: 0 },
+  { id: 'cpuMoe', label: 'Keep all MoE experts on CPU (-cmoe)', type: 'bool', default: false },
+  { id: 'moeCacheMib', label: 'MoE GPU expert cache (MiB, 0=off, --moe-cache-mib)', type: 'int', min: 0, max: 1048576, step: 64, default: 0 },
+  { id: 'moeCacheCpuShare', label: 'MoE cache miss CPU share (0–1, --moe-cache-cpu-share)', type: 'float', min: 0, max: 1, step: 0.05, default: 0 },
   { id: 'mainGpu', label: 'Main GPU index (--main-gpu, -1 = engine default)', type: 'int', min: -1, max: 16, step: 1, default: -1 },
   { id: 'tensorSplit', label: 'Tensor split (comma ratios, e.g. 3,1)', type: 'string', default: '' },
   { id: 'splitMode', label: 'Multi-GPU split mode', type: 'enum', options: ['none', 'layer', 'row'], default: 'none' },
@@ -190,7 +260,7 @@ class LlamaCppAdapter {
     // Default flags registered with a custom binary apply before explicit
     // profile flags, so a user's launch/profile parameters can override them.
     if (this.installed && this.installed.customDefaultFlags) {
-      const defaults = splitArgs(this.installed.customDefaultFlags);
+      const defaults = stripLegacyFlags(splitArgs(this.installed.customDefaultFlags));
       args.push(...(toolCalling ? stripSpeculativeFlags(defaults) : defaults));
     }
     const jinja = toolCalling ? this._flag('jinja', '--jinja') : null;
@@ -207,17 +277,26 @@ class LlamaCppAdapter {
     }
     const kType = p.kvCacheTypeK || p.kvCacheType;
     const vType = p.kvCacheTypeV || p.kvCacheType;
-    if (kType && kType !== 'f16') {
-      const k = this._flag('kvCacheK', '--cache-type-k', kType);
+    const kQuant = !!(kType && kType !== 'f16');
+    const vQuant = !!(vType && vType !== 'f16');
+    // llama.cpp v1.0 FP8 KV cache: always use the short -ctk/-ctv flags.
+    if (kQuant) {
+      const k = this._flag('kvCacheK', '-ctk', kType);
       if (k) args.push(...k);
     }
-    if (vType && vType !== 'f16') {
-      const v = this._flag('kvCacheV', '--cache-type-v', vType);
+    if (vQuant) {
+      const v = this._flag('kvCacheV', '-ctv', vType);
       if (v) args.push(...v);
     }
-    if (p.useMmap === false) args.push('--no-mmap');
-    if (p.flashAttention) {
-      const fa = this._flag('flashAttention', '--flash-attn');
+    if (p.useMmap === false) {
+      // --no-mmap was removed in favor of --load-mode none.
+      const loadMode = this._flag('loadMode', '--load-mode', 'none');
+      if (loadMode) args.push(...loadMode);
+    }
+    if (p.flashAttention || kQuant || vQuant) {
+      // Quantized and FP8 KV caches require flash attention; use auto when
+      // the user did not explicitly enable it (or on).
+      const fa = this._flag('flashAttention', '-fa', p.flashAttention ? 'on' : 'auto');
       if (fa) args.push(...fa);
     }
     // Thinking mode (llama.cpp b12359+):
@@ -244,6 +323,25 @@ class LlamaCppAdapter {
       const moe = this._flag('cpuMoeLayers', '--n-cpu-moe', p.cpuMoeLayers);
       if (moe) args.push(...moe);
     }
+    if (p.cpuMoe === true) {
+      const moeAll = this._flag('cpuMoe', '-cmoe');
+      if (moeAll) args.push(...moeAll);
+    }
+    if (p.moeCacheMib !== undefined && p.moeCacheMib !== null && p.moeCacheMib !== '') {
+      const mib = Number(p.moeCacheMib);
+      if (Number.isFinite(mib) && mib > 0) {
+        const cache = this._flag('moeCacheMib', '--moe-cache-mib', Math.round(mib));
+        if (cache) args.push(...cache);
+      }
+    }
+    if (p.moeCacheCpuShare !== undefined && p.moeCacheCpuShare !== null && p.moeCacheCpuShare !== '') {
+      const share = Number(p.moeCacheCpuShare);
+      if (Number.isFinite(share) && share > 0) {
+        const clamped = Math.min(1, Math.max(0, share));
+        const cpuShare = this._flag('moeCacheCpuShare', '--moe-cache-cpu-share', clamped);
+        if (cpuShare) args.push(...cpuShare);
+      }
+    }
     if (p.mainGpu !== undefined && p.mainGpu !== null && p.mainGpu !== '' && Number(p.mainGpu) >= 0) {
       const mg = this._flag('mainGpu', '--main-gpu', p.mainGpu);
       if (mg) args.push(...mg);
@@ -267,8 +365,22 @@ class LlamaCppAdapter {
     if (p.extraArgs) {
       // Use the same quote-aware splitter as custom defaults so paths with
       // spaces survive (and no shell ever sees these arguments).
-      const extra = splitArgs(p.extraArgs);
+      const extra = stripLegacyFlags(splitArgs(p.extraArgs));
       for (const a of (toolCalling ? stripSpeculativeFlags(extra) : extra)) args.push(a);
+    }
+    // llama.cpp v1.0+ refuses built-in server tools/MCP on a non-loopback host
+    // without authentication. Auto-generate and pass an API key (never
+    // --allow-unauthenticated-tools) so the server starts securely. The key is
+    // written back to params so controller/server listings can expose it to
+    // local clients.
+    const nonLoopback = !isLoopbackBind(network && network.bind);
+    const toolsEnabled = p.toolCalling !== false
+      || p.mcpEnabled === true
+      || (Array.isArray(p.mcpServers) && p.mcpServers.length > 0);
+    if (nonLoopback && toolsEnabled) {
+      const key = (typeof p.apiKey === 'string' && p.apiKey.trim()) ? p.apiKey.trim() : generateApiKey();
+      try { p.apiKey = key; } catch (_) { /* non-extensible params still get the CLI flag */ }
+      args.push('--api-key', key);
     }
     return args;
   }
@@ -550,4 +662,8 @@ function createAdapter(descriptor, installed, capabilities) {
   return new Cls(descriptor, installed, capabilities);
 }
 
-module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES, parseGpuDeviceIndices, gpuSelectionEnv, splitArgs };
+module.exports = {
+  PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter,
+  createAdapter, FAMILY_CLASSES, parseGpuDeviceIndices, gpuSelectionEnv, splitArgs,
+  stripLegacyFlags, isLoopbackBind, generateApiKey, LEGACY_REMOVED_FLAGS
+};
