@@ -173,13 +173,19 @@ contextBridge.exposeInMainWorld('blackMirror', {
     runSweep: (cfg) => invoke('bench:runSweep', cfg),
     csv: (ids) => invoke('bench:csv', ids),
     remove: (id) => invoke('bench:remove', id),
-    trackPid: (pid) => ipcRenderer.send('bench:track-pid', pid)
+    trackPid: (pid) => {
+      if (!(pid === null || (Number.isInteger(pid) && pid > 0 && pid <= 2147483647))) {
+        throw new TypeError('Invalid PID');
+      }
+      ipcRenderer.send('bench:track-pid', pid);
+    }
   },
 
   // push events from main
   on: (channel, handler) => {
     const allowed = ['server-event', 'server-state', 'server-log', 'monitor-sample', 'engine-install-progress', 'library-updated', 'library-download-progress', 'bench-progress', 'recovery-report', 'lab-progress', 'gateway-event', 'mcp-event'];
     if (!allowed.includes(channel)) throw new Error(`channel not allowed: ${channel}`);
+    if (typeof handler !== 'function') throw new TypeError('Event handler must be a function');
     const wrapped = (_e, payload) => handler(payload);
     ipcRenderer.on(channel, wrapped);
     return () => ipcRenderer.removeListener(channel, wrapped);

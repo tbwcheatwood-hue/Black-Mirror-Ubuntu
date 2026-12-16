@@ -13,12 +13,12 @@ const path = require('path');
 const crypto = require('crypto');
 
 const { createBackend, dataDirFromEnv } = require('./core/backend');
-const { createRpcResponder } = require('./web/rpc');
+const { createRpcResponder, isAllowedRpcOrigin, MAX_RPC_BODY_BYTES } = require('./web/rpc');
 const { Config } = require('./core/config');
 const { DaemonService } = require('./daemon-service');
 const { PKG_VERSION } = require('./core/backend');
 
-const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_BODY_BYTES = MAX_RPC_BODY_BYTES;
 const RPC_PATH = '/api/bm';
 
 function parseArgs(argv) {
@@ -109,11 +109,15 @@ function removeDiscovery(dataDir, info) {
 }
 
 function sendJson(res, status, obj) {
+  if (res.headersSent) return;
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
-    'cache-control': 'no-store'
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer'
   });
   res.end(body);
 }
@@ -154,6 +158,28 @@ async function startDaemon(opts = {}) {
     try { url = new URL(req.url || '/', 'http://127.0.0.1'); }
     catch (_) { sendJson(res, 400, { ok: false, error: 'Bad URL', code: 'bad-url' }); return; }
 
+    const origin = req.headers && req.headers.origin;
+    if (origin && !isAllowedRpcOrigin(origin)) {
+      sendJson(res, 403, { ok: false, error: 'Origin not allowed', code: 'forbidden-origin' });
+      req.resume();
+      return;
+    }
+    if (origin) {
+      res.setHeader('access-control-allow-origin', origin);
+      res.setHeader('vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS' && url.pathname === RPC_PATH) {
+      res.writeHead(204, {
+        'access-control-allow-methods': 'POST, OPTIONS',
+        'access-control-allow-headers': 'authorization, content-type',
+        'access-control-max-age': '600',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff'
+      });
+      res.end();
+      return;
+    }
+
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/daemon/health')) {
       const actualPort = server.address() ? server.address().port : port;
       const health = {
@@ -178,6 +204,12 @@ async function startDaemon(opts = {}) {
       if (!tokensMatch(bearerToken(req), rpcToken)) {
         res.setHeader('www-authenticate', 'Bearer');
         sendJson(res, 401, { ok: false, error: 'Unauthorized: missing or invalid daemon token', code: 'unauthorized' });
+        req.resume();
+        return;
+      }
+      const declared = Number(req.headers && req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+        sendJson(res, 413, { ok: false, error: `Request body exceeds ${Math.round(MAX_BODY_BYTES / 1024 / 1024)} MB`, code: 'too-large' });
         req.resume();
         return;
       }

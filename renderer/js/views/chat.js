@@ -901,7 +901,10 @@ const ChatView = (() => {
   function populateModelSelect(server) {
     const sel = $('chat-model-select');
     const label = serverModelLabel(server) || 'loaded model';
-    sel.innerHTML = `<option>${BMUtil.esc(label)}</option>`;
+    sel.innerHTML = '';
+    const option = document.createElement('option');
+    option.textContent = label;
+    sel.appendChild(option);
     sel.disabled = true;
   }
 
@@ -1340,7 +1343,7 @@ const ChatView = (() => {
     const used = m.usage && m.usage.prompt_tokens != null
       ? m.usage.prompt_tokens + (m.usage.completion_tokens || 0)
       : null;
-    el.innerHTML = [
+    el.textContent = [
       hasAnyOut ? `session ${measuredOut} tok` : null,
       m.usage
         ? `last: ${fmtTok(m.usage.prompt_tokens)}↑ ${fmtTok(m.usage.completion_tokens)}↓`
