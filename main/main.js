@@ -242,6 +242,14 @@ function registerIpc() {
   handle('servers:testRemote', idOrUrl => rpc('servers:testRemote', [idOrUrl]));
   handle('servers:engineModels', (engineId, override) => rpc('servers:engineModels', [engineId, override]));
 
+  // ---- distributed RPC cluster ----
+  rpcHandle('cluster:listNodes', 'cluster:listNodes');
+  handle('cluster:addNode', node => rpc('cluster:addNode', [node || {}]));
+  handle('cluster:updateNode', (id, patch) => rpc('cluster:updateNode', [id, patch || {}]));
+  handle('cluster:removeNode', id => rpc('cluster:removeNode', [id]));
+  handle('cluster:setEnabled', (id, enabled) => rpc('cluster:setEnabled', [id, enabled]));
+  handle('cluster:testNode', (target, opts) => rpc('cluster:testNode', [target, opts || {}]));
+
   // ---- conversations ----
   rpcHandle('chat:list', 'chat:list');
   handle('chat:get', id => rpc('chat:get', [id]));

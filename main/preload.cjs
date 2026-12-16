@@ -84,6 +84,16 @@ contextBridge.exposeInMainWorld('blackMirror', {
     testRemote: (idOrUrl) => invoke('servers:testRemote', idOrUrl)
   },
 
+  // distributed llama.cpp RPC workers
+  cluster: {
+    listNodes: () => invoke('cluster:listNodes'),
+    addNode: (node) => invoke('cluster:addNode', node),
+    updateNode: (id, patch) => invoke('cluster:updateNode', id, patch),
+    removeNode: (id) => invoke('cluster:removeNode', id),
+    setEnabled: (id, enabled) => invoke('cluster:setEnabled', id, enabled),
+    testNode: (target, opts) => invoke('cluster:testNode', target, opts)
+  },
+
   // unified OpenAI-compatible gateway
   gateway: {
     status: () => invoke('gateway:status'),

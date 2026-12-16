@@ -14,6 +14,10 @@ class MockBridge {
     this._convs = Array.isArray(stored) ? stored : [];
     this._servers = [];
     this._remotes = [];
+    this._rpcNodes = [
+      { id: 'rpc-1', label: 'Desktop RTX 4090', host: '192.168.1.42', port: 50052, reportedVramMb: 24564, enabled: true, addedAt: Date.now() - 86400000, status: 'reachable', lastCheck: { ok: true, latencyMs: 4, error: null, checkedAt: Date.now() - 120000 } },
+      { id: 'rpc-2', label: 'Laptop (tailnet)', host: '100.101.102.103', port: 50052, reportedVramMb: 12288, enabled: false, addedAt: Date.now() - 43200000, status: 'unknown', lastCheck: null }
+    ];
     this._gatewayRunning = true;
     this._downloads = new Map();
     this._config = {
@@ -197,6 +201,42 @@ class MockBridge {
       '[out] prompt eval time     =   1210.84 ms /   512 tokens (  422.86 tokens per second)',
       '[out] eval time            =  19874.23 ms /   389 tokens (   19.57 tokens per second)'
     ])
+  };
+
+  cluster = {
+    _summary: (nodes) => ({
+      nodes: nodes.map(n => ({ ...n, endpoint: `${n.host.includes(':') ? `[${n.host}]` : n.host}:${n.port}` })),
+      totalVramBytes: nodes.filter(n => n.enabled !== false).reduce((sum, n) => sum + (Number(n.reportedVramMb) || 0) * 1024 * 1024, 0),
+      enabledEndpoints: nodes.filter(n => n.enabled !== false).map(n => `${n.host}:${n.port}`).join(',')
+    }),
+    listNodes: () => Promise.resolve(this.cluster._summary(this._rpcNodes)),
+    addNode: (node) => {
+      const rec = { id: 'rpc-' + (this._rpcNodes.length + 1), label: node.label || `${node.host}:${node.port}`, host: node.host, port: Number(node.port), reportedVramMb: Number(node.reportedVramMb) || 0, enabled: node.enabled !== false, addedAt: Date.now(), status: 'unknown', lastCheck: null };
+      this._rpcNodes.push(rec);
+      return Promise.resolve({ ...rec, endpoint: `${rec.host}:${rec.port}` });
+    },
+    updateNode: (id, patch) => {
+      const rec = this._rpcNodes.find(n => n.id === id);
+      if (!rec) return Promise.reject(new Error('RPC worker not found'));
+      Object.assign(rec, patch || {});
+      return Promise.resolve({ ...rec });
+    },
+    removeNode: (id) => {
+      const before = this._rpcNodes.length;
+      this._rpcNodes = this._rpcNodes.filter(n => n.id !== id);
+      return Promise.resolve(this._rpcNodes.length !== before);
+    },
+    setEnabled: (id, enabled) => this.cluster.updateNode(id, { enabled: !!enabled }),
+    testNode: (target) => {
+      const rec = typeof target === 'string' ? this._rpcNodes.find(n => n.id === target) : null;
+      const result = { ok: true, latencyMs: 4, checkedAt: Date.now(), host: rec ? rec.host : (target && target.host), port: rec ? rec.port : (target && target.port), error: null, node: rec || null };
+      if (rec) {
+        rec.status = 'reachable';
+        rec.lastCheck = { ok: true, latencyMs: 4, error: null, checkedAt: result.checkedAt };
+        result.node = { ...rec };
+      }
+      return Promise.resolve(result);
+    }
   };
 
   gateway = {

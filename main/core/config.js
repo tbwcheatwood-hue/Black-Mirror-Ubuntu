@@ -62,6 +62,11 @@ const DEFAULTS = {
     host: '127.0.0.1',      // loopback only by default
     port: 8788              // headless daemon RPC/API port
   },
+  cluster: {
+    enabled: true,          // allow enabling a llama.cpp --rpc worker pool
+    defaultRpcPort: 50052,  // standard llama.cpp rpc-server port
+    pingTimeoutMs: 1500     // TCP reachability check timeout
+  },
   logging: { level: 'info' }
 };
 
@@ -138,6 +143,17 @@ class Config {
         changed = true;
       }
     }
+    // Ensure the RPC cluster section exists for older configs.
+    if (!this.store.data.cluster || typeof this.store.data.cluster !== 'object' || Array.isArray(this.store.data.cluster)) {
+      this.store.data.cluster = structuredClone(DEFAULTS.cluster);
+      changed = true;
+    } else {
+      const merged = { ...DEFAULTS.cluster, ...this.store.data.cluster };
+      if (JSON.stringify(merged) !== JSON.stringify(this.store.data.cluster)) {
+        this.store.data.cluster = merged;
+        changed = true;
+      }
+    }
     if (changed) this.store.save();
   }
 
@@ -183,6 +199,7 @@ class Config {
   gateway() { return { ...DEFAULTS.gateway, ...(this.store.data.gateway || {}) }; }
   mcp() { return { ...DEFAULTS.mcp, ...(this.store.data.mcp || {}) }; }
   daemon() { return { ...DEFAULTS.daemon, ...(this.store.data.daemon || {}) }; }
+  cluster() { return { ...DEFAULTS.cluster, ...(this.store.data.cluster || {}) }; }
 
   markFirstRunDone() {
     this.store.data.firstRunDone = true;

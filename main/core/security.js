@@ -40,7 +40,7 @@ const NO_ARG_IPC_CHANNELS = new Set([
   'shell:dataDir',
   'library:refresh', 'library:listScanDirs', 'library:categories', 'library:hfDownloads',
   'engines:status', 'engines:hardware', 'engines:paramSchema',
-  'servers:list', 'servers:external',
+  'servers:list', 'servers:external', 'cluster:listNodes',
   'gateway:status', 'gateway:start', 'gateway:stop', 'gateway:restart',
   'gateway:applyConfig', 'gateway:generateKey', 'gateway:rotateKey', 'gateway:clearKey',
   'monitor:sample', 'gpu:inventory',
@@ -182,6 +182,36 @@ function isOptionalPlainObject(value) {
   return value === undefined || value === null || isPlainObject(value);
 }
 
+function isClusterHost(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 253 &&
+    /^[A-Za-z0-9.:_\-\[\]]+$/.test(value);
+}
+
+function validateClusterNodeFields(node, partial = false) {
+  if (!isPlainObject(node)) return 'Invalid RPC node';
+  if (!partial || node.host !== undefined) {
+    if (!isClusterHost(node.host)) return 'Invalid RPC host';
+  }
+  if (!partial || node.port !== undefined) {
+    const port = Number(node.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return 'Invalid RPC port';
+  }
+  if (node.label !== undefined) {
+    if (typeof node.label !== 'string' || node.label.length > 120 || /[\u0000-\u001f\u007f]/.test(node.label)) return 'Invalid RPC label';
+  }
+  if (node.reportedVramMb !== undefined && node.vramMb !== undefined) {
+    // Both aliases are optional; reject non-numeric values for either.
+    const a = Number(node.reportedVramMb);
+    const b = Number(node.vramMb);
+    if (!Number.isFinite(a) || a < 0 || a > 1024 * 1024 || !Number.isFinite(b) || b < 0 || b > 1024 * 1024) return 'Invalid RPC VRAM';
+  } else if (node.reportedVramMb !== undefined || node.vramMb !== undefined) {
+    const v = Number(node.reportedVramMb !== undefined ? node.reportedVramMb : node.vramMb);
+    if (!Number.isFinite(v) || v < 0 || v > 1024 * 1024) return 'Invalid RPC VRAM';
+  }
+  if (node.enabled !== undefined && typeof node.enabled !== 'boolean') return 'Invalid RPC enabled flag';
+  return null;
+}
+
 /**
  * Validate renderer IPC arguments before they reach handlers. Rejects
  * prototype-polluting keys, non-JSON values, cycles, oversized payloads and
@@ -279,6 +309,7 @@ function validateIpcArgs(channel, args) {
     case 'servers:stop':
     case 'servers:restart':
     case 'servers:removeRemote':
+    case 'cluster:removeNode':
     case 'engines:clearCustomBinary':
     case 'engines:capabilities':
     case 'engines:checkUpdate':
@@ -290,6 +321,31 @@ function validateIpcArgs(channel, args) {
     case 'servers:testRemote':
       if (args.length !== 1 || !isNonEmptyString(args[0], 2048)) return { ok: false, error: 'Invalid remote URL or id' };
       break;
+    case 'cluster:addNode': {
+      if (args.length !== 1) return { ok: false, error: 'Invalid RPC node arguments' };
+      const err = validateClusterNodeFields(args[0], false);
+      if (err) return { ok: false, error: err };
+      break;
+    }
+    case 'cluster:updateNode': {
+      if (args.length !== 2 || !isNonEmptyString(args[0], 128)) return { ok: false, error: 'Invalid RPC node update arguments' };
+      const err = validateClusterNodeFields(args[1], true);
+      if (err) return { ok: false, error: err };
+      break;
+    }
+    case 'cluster:setEnabled':
+      if (args.length !== 2 || !isNonEmptyString(args[0], 128) || typeof args[1] !== 'boolean') {
+        return { ok: false, error: 'Invalid RPC toggle arguments' };
+      }
+      break;
+    case 'cluster:testNode': {
+      if (args.length < 1 || args.length > 2) return { ok: false, error: 'Invalid RPC test arguments' };
+      const isStringTarget = isNonEmptyString(args[0], 512);
+      const isObjectTarget = isPlainObject(args[0]) && !validateClusterNodeFields(args[0], false);
+      if (!isStringTarget && !isObjectTarget) return { ok: false, error: 'Invalid RPC node target' };
+      if (args[1] !== undefined && args[1] !== null && !isPlainObject(args[1])) return { ok: false, error: 'Invalid RPC test options' };
+      break;
+    }
     case 'chat:append':
       if (args.length < 2 || args.length > 3 || !isNonEmptyString(args[0], 256)) {
         return { ok: false, error: 'Invalid chat append arguments' };
