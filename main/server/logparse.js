@@ -56,15 +56,16 @@ function detectOOM(line) {
  *  null
  */
 function parseLine(line) {
-  let m = line.match(PROMPT_RE);
+  const text = String(line == null ? '' : line);
+  let m = text.match(PROMPT_RE);
   if (m) return { kind: 'prompt_eval', ms: parseFloat(m[1]), tokens: parseInt(m[2], 10), tps: parseFloat(m[3]) };
-  m = line.match(EVAL_RE);
+  m = text.match(EVAL_RE);
   if (m) return { kind: 'eval', ms: parseFloat(m[1]), tokens: parseInt(m[2], 10), tps: parseFloat(m[3]) };
-  m = line.match(LOAD_RE);
+  m = text.match(LOAD_RE);
   if (m) return { kind: 'load', ms: parseFloat(m[1]) };
-  const oom = detectOOM(line);
+  const oom = detectOOM(text);
   if (oom) return oom;
-  if (MODEL_LOADED_RE.test(line) && !/eval/i.test(line)) return { kind: 'ready' };
+  if (MODEL_LOADED_RE.test(text) && !/eval/i.test(text)) return { kind: 'ready' };
   return null;
 }
 
@@ -74,7 +75,7 @@ function aggregate(lines) {
     promptTps: null, genTps: null, lastPromptMs: null, lastGenMs: null,
     loadMs: null, readySeen: false, oom: null
   };
-  for (const line of lines) {
+  for (const line of (Array.isArray(lines) ? lines : [])) {
     const p = parseLine(line);
     if (!p) continue;
     if (p.kind === 'prompt_eval') { stats.promptTps = p.tps; stats.lastPromptMs = p.ms; }

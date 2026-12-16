@@ -200,9 +200,85 @@ describe('Process launch races and orphan cleanup (regression)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('a managed engine is killed when its parent receives SIGTERM', async () => {
+    if (process.platform === 'win32') return;
+    const dir = tmpDir('sigterm-orphan');
+    const port = await nextFreePort();
+    const script = `
+      const { ServerController } = require(${JSON.stringify(path.join(ROOT, 'main', 'server', 'controller.js'))});
+      const { Logger } = require(${JSON.stringify(path.join(ROOT, 'main', 'core', 'log.js'))});
+      const MOCK_ENGINE = ${JSON.stringify(MOCK_ENGINE)};
+      const registry = {
+        descriptor: () => ({ id: 'x', family: 'llama.cpp', api: 'openai', readyProbe: { type: 'http', path: '/health' } }),
+        adapter: () => ({
+          executablePath: () => process.execPath,
+          buildServerArgs: (m, p, n) => [MOCK_ENGINE, '--port', String(n.port), '--bind', n.bind, '--speed', '80']
+        })
+      };
+      const ctl = new ServerController(registry, new Logger(${JSON.stringify(path.join(dir, 'logs'))}), {
+        dataDir: ${JSON.stringify(dir)}, readyTimeoutMs: 10000
+      });
+      ctl.start({ engineId: 'x', modelPath: '/m/sigterm.gguf', port: ${port}, bind: '127.0.0.1', params: {} })
+        .then(s => { console.log('CHILD_PID=' + s.pid); setInterval(() => {}, 1000); })
+        .catch(e => { console.error(e.stack); process.exit(1); });
+    `;
+    let enginePid = null;
+    let child = null;
+    try {
+      const childExit = new Promise(resolve => {
+        child = spawn(process.execPath, ['-e', script], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', d => {
+          stdout += d;
+          if (enginePid === null) {
+            const m = /CHILD_PID=(\d+)/.exec(stdout);
+            if (m) {
+              enginePid = Number(m[1]);
+              try { child.kill('SIGTERM'); } catch (_) { /* gone */ }
+            }
+          }
+        });
+        child.stderr.on('data', d => { stderr += d; });
+        const timer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch (_) { /* gone */ }
+          resolve({ timedOut: true, stdout, stderr });
+        }, 15000);
+        child.on('exit', (code, signal) => {
+          clearTimeout(timer);
+          resolve({ code, signal, stdout, stderr, timedOut: false });
+        });
+      });
+      const result = await childExit;
+      assert.equal(result.timedOut, false, 'parent test script exited after SIGTERM');
+      assert.ok(enginePid, `child pid was reported: ${result.stdout} ${result.stderr}`);
+      let alive = true;
+      for (let i = 0; i < 50 && alive; i++) {
+        try { process.kill(enginePid, 0); } catch (_) { alive = false; break; }
+        await new Promise(r => setTimeout(r, 50));
+      }
+      assert.equal(alive, false, 'engine process was terminated by the signal cleanup hook');
+    } finally {
+      if (child && child.exitCode === null && child.signalCode === null) { try { child.kill('SIGKILL'); } catch (_) { /* gone */ } }
+      if (enginePid) { try { process.kill(enginePid, 'SIGKILL'); } catch (_) { /* gone */ } }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Ownership verification exactness (regression)', () => {
+  test('snapshotProcess records the real /proc start time field, not vsize', () => {
+    if (process.platform !== 'linux') return;
+    const snap = ownership.snapshotProcess(process.pid);
+    const stat = fs.readFileSync(`/proc/${process.pid}/stat`, 'utf8');
+    const close = stat.lastIndexOf(')');
+    const fields = stat.slice(close + 2).split(' ');
+    assert.ok(snap && snap.startTime);
+    assert.equal(String(snap.startTime), fields[19], 'field 22 (starttime) matches snapshot');
+    assert.notEqual(String(snap.startTime), fields[20], 'vsize is not mistaken for start time');
+  });
+
   const rec = {
     pid: 4242,
     exePath: '/opt/black-mirror/engines/llama-server',

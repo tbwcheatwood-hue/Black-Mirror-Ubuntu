@@ -63,6 +63,12 @@ describe('Port utilities', () => {
     const freed = await checkPort(port, '127.0.0.1');
     assert.equal(freed.free, true);
   });
+
+  test('checkPort rejects out-of-range ports instead of throwing', async () => {
+    assert.deepEqual(await checkPort(0, '127.0.0.1'), { free: false, reason: 'invalid-port' });
+    assert.deepEqual(await checkPort(70000, '127.0.0.1'), { free: false, reason: 'invalid-port' });
+    assert.deepEqual(await checkPort('nope', '127.0.0.1'), { free: false, reason: 'invalid-port' });
+  });
 });
 
 describe('Server controller', () => {
@@ -266,6 +272,43 @@ describe('Server controller', () => {
     await assert.rejects(() => ctl.stop('srv-does-not-exist'), /No managed server/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  test('concurrent stops share one verified termination and POSIX servers own a process group', async () => {
+    const { dir, ctl } = makeController('double-stop');
+    const port = await freePort();
+    const started = await ctl.start({ engineId: 'llamacpp-cpu', modelPath: '/m/ds.gguf', port, bind: '127.0.0.1', params: {} });
+    try {
+      const rec = ctl.processes.get(started.id);
+      if (process.platform !== 'win32') {
+        assert.equal(rec.processGroup, true, 'POSIX child is its own process-group leader');
+        assert.doesNotThrow(() => process.kill(-started.pid, 0), 'process group exists while running');
+      }
+      const [a, b] = await Promise.all([ctl.stop(started.id), ctl.stop(started.id)]);
+      assert.equal(a.confirmed, true);
+      assert.equal(b.confirmed, true);
+      assert.equal(a.pid, started.pid);
+      assert.equal(b.pid, started.pid);
+      assert.equal(ctl.list().some(s => s.id === started.id), false);
+    } finally {
+      await ctl.stopAll('test-end').catch(() => {});
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('log ring buffer stays bounded and truncates huge lines', () => {
+    const { dir, ctl } = makeController('log-ring');
+    try {
+      const p = { id: 'srv-ring', logs: [], logFile: path.join(dir, 'ring.log') };
+      for (let i = 1; i <= 1000; i++) ctl._handleServerLine(p, 'out', `line ${i}`);
+      assert.equal(p.logs.length, 800, 'ring is capped at MAX_LOG_LINES');
+      assert.match(p.logs[0], /line 201$/);
+      assert.match(p.logs[p.logs.length - 1], /line 1000$/);
+      ctl._handleServerLine(p, 'out', 'x'.repeat(20000));
+      assert.ok(p.logs[p.logs.length - 1].length < 4200, 'single runaway line is truncated');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('llama.cpp log parser', () => {
@@ -288,5 +331,11 @@ describe('llama.cpp log parser', () => {
   test('load time line', () => {
     const s = aggregate(['load time            =   3053.42 ms']);
     assert.equal(s.loadMs, 3053.42);
+  });
+  test('malformed parser input is ignored safely', () => {
+    assert.equal(parseLine(null), null);
+    assert.equal(parseLine(12345), null);
+    assert.equal(aggregate(null).loadMs, null);
+    assert.equal(aggregate([null, 42, 'random']).readySeen, false);
   });
 });

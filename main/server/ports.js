@@ -7,6 +7,10 @@ const net = require('net');
  * Returns { free, reason } — 'in-use' when something already listens there.
  */
 function checkPort(port, host = '127.0.0.1', timeoutMs = 800) {
+  const portNumber = Number(port);
+  if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
+    return Promise.resolve({ free: false, reason: 'invalid-port' });
+  }
   return new Promise(resolve => {
     const srv = net.createServer();
     let settled = false;
@@ -46,7 +50,7 @@ function checkPort(port, host = '127.0.0.1', timeoutMs = 800) {
     }, timeoutMs);
     if (timer.unref) timer.unref();
     try {
-      srv.listen({ port, host, exclusive: true });
+      srv.listen({ port: portNumber, host, exclusive: true });
     } catch (e) {
       finish({ free: false, reason: e.code });
     }
@@ -55,7 +59,12 @@ function checkPort(port, host = '127.0.0.1', timeoutMs = 800) {
 
 /** Find the first free port in a range, preferring `preferred`. */
 async function findFreePort(preferred, host = '127.0.0.1', span = 20) {
-  for (let p = preferred; p < preferred + span; p++) {
+  const rawStart = Number(preferred);
+  const start = Number.isFinite(rawStart) ? Math.max(1, Math.min(65535, Math.trunc(rawStart))) : 1;
+  const rawSpan = Number(span);
+  const count = Number.isFinite(rawSpan) ? Math.max(1, Math.trunc(rawSpan)) : 20;
+  const end = Math.min(65535, start + count - 1);
+  for (let p = start; p <= end; p++) {
     const st = await checkPort(p, host);
     if (st.free) return p;
   }
