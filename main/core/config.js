@@ -4,6 +4,7 @@
  */
 const { JsonStore } = require('./store');
 const { PARAM_SCHEMA } = require('../engines/adapters');
+const { VOICE_DEFAULTS, normalizeVoiceConfig } = require('../voice/audio');
 
 function defaultParams() {
   const p = {};
@@ -67,6 +68,8 @@ const DEFAULTS = {
     defaultRpcPort: 50052,  // standard llama.cpp rpc-server port
     pingTimeoutMs: 1500     // TCP reachability check timeout
   },
+  // Local voice mode: OpenAI-compatible local TTS/STT endpoints only.
+  voice: { ...VOICE_DEFAULTS },
   logging: { level: 'info' }
 };
 
@@ -154,6 +157,17 @@ class Config {
         changed = true;
       }
     }
+    // Ensure the local voice section exists and clamp speed to 0.25–4.0.
+    if (!this.store.data.voice || typeof this.store.data.voice !== 'object' || Array.isArray(this.store.data.voice)) {
+      this.store.data.voice = normalizeVoiceConfig({});
+      changed = true;
+    } else {
+      const normalizedVoice = normalizeVoiceConfig(this.store.data.voice);
+      if (JSON.stringify(normalizedVoice) !== JSON.stringify(this.store.data.voice)) {
+        this.store.data.voice = normalizedVoice;
+        changed = true;
+      }
+    }
     if (changed) this.store.save();
   }
 
@@ -177,6 +191,10 @@ class Config {
       cur = cur[parts[i]];
     }
     cur[parts[parts.length - 1]] = value;
+    if (path === 'voice' || path.startsWith('voice.')) {
+      this.store.data.voice = normalizeVoiceConfig(this.store.data.voice);
+      value = path === 'voice' ? this.store.data.voice : this.get(path);
+    }
     this.store.save();
     return value;
   }
@@ -200,6 +218,7 @@ class Config {
   mcp() { return { ...DEFAULTS.mcp, ...(this.store.data.mcp || {}) }; }
   daemon() { return { ...DEFAULTS.daemon, ...(this.store.data.daemon || {}) }; }
   cluster() { return { ...DEFAULTS.cluster, ...(this.store.data.cluster || {}) }; }
+  voice() { return normalizeVoiceConfig(this.store.data.voice); }
 
   markFirstRunDone() {
     this.store.data.firstRunDone = true;

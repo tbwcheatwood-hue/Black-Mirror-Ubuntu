@@ -8,8 +8,35 @@ const { assessCompatibility } = require('../compatlab/assessor');
 const { recommendAll, GOALS, saveOptimalProfile } = require('../profiles');
 const { PARAM_SCHEMA } = require('../engines/adapters');
 const { parseRpcWorkerList } = require('../cluster/rpc');
+const voiceAudio = require('../voice/audio');
 
 const PROMPT_GENERATOR = (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5);
+
+function voiceConfig(c) {
+  if (c.config && typeof c.config.voice === 'function') return c.config.voice();
+  return voiceAudio.normalizeVoiceConfig((c.config && typeof c.config.get === 'function' && c.config.get('voice', {})) || {});
+}
+
+function voiceCallOptions(c, opts = {}) {
+  const cfg = voiceConfig(c);
+  const o = opts && typeof opts === 'object' ? opts : {};
+  return {
+    ...cfg,
+    ...o,
+    ttsUrl: o.ttsUrl || cfg.ttsUrl,
+    ttsModel: o.ttsModel || cfg.ttsModel,
+    sttModel: o.sttModel || cfg.sttModel,
+    model: o.model,
+    ttsVoice: o.voice !== undefined ? o.voice : cfg.ttsVoice,
+    voice: o.voice !== undefined ? o.voice : cfg.ttsVoice,
+    ttsSpeed: o.speed !== undefined ? o.speed : cfg.ttsSpeed,
+    speed: o.speed !== undefined ? o.speed : cfg.ttsSpeed,
+    sttUrl: o.sttUrl || cfg.sttUrl,
+    sttLanguage: o.language !== undefined ? o.language : cfg.sttLanguage,
+    language: o.language !== undefined ? o.language : cfg.sttLanguage,
+    fetchImpl: c.voiceFetchImpl || undefined
+  };
+}
 
 async function dispatch(c, method, args = []) {
   switch (method) {
@@ -285,6 +312,35 @@ async function dispatch(c, method, args = []) {
     case 'chat:setMeta': return c.conversations.setMeta(args[0], args[1]);
     case 'chat:remove': return c.conversations.remove(args[0]);
     case 'chat:search': return c.conversations.search(args[0]);
+
+    // ---- local voice (TTS/STT; endpoints are local OpenAI-compatible servers) ----
+    case 'voice:status': return voiceConfig(c);
+    case 'voice:speak': {
+      const opts = voiceCallOptions(c, args[1] || {});
+      const result = await voiceAudio.synthesizeSpeech(args[0], opts);
+      return {
+        audioBase64: result.audio.toString('base64'),
+        mime: result.mime,
+        format: result.format,
+        bytes: result.bytes
+      };
+    }
+    case 'voice:transcribe': {
+      const opts = voiceCallOptions(c, args[1] || {});
+      return voiceAudio.transcribeAudio(args[0], opts);
+    }
+    case 'voice:voices': {
+      const opts = voiceCallOptions(c, args[0] || {});
+      return voiceAudio.discoverVoices(opts.ttsUrl, opts);
+    }
+    case 'voice:testTts': {
+      const opts = voiceCallOptions(c, args[0] || {});
+      return voiceAudio.testTts(opts);
+    }
+    case 'voice:testStt': {
+      const opts = voiceCallOptions(c, args[0] || {});
+      return voiceAudio.testStt(opts);
+    }
 
     case 'mcp:list': return c.mcp.list();
     case 'mcp:refresh': return c.mcp.refresh();

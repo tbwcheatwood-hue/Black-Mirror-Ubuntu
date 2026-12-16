@@ -124,6 +124,156 @@ const AgentUI = (() => {
 
 if (typeof window !== 'undefined') window.AgentUI = AgentUI;
 
+/** Pure local voice UI helpers (also exported for Node tests). */
+const VoiceUI = (() => {
+  const DEFAULTS = Object.freeze({
+    enabled: true,
+    ttsUrl: 'http://127.0.0.1:8084',
+    ttsModel: 'tts',
+    ttsVoice: '',
+    ttsSpeed: 1.0,
+    sttUrl: 'http://127.0.0.1:8085',
+    sttModel: 'whisper',
+    sttLanguage: '',
+    autoSpeak: false,
+    pttHotkey: 'Ctrl+Shift+Space'
+  });
+
+  function normalizeSettings(input = {}) {
+    const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    const str = (value, fallback, max = 512) => {
+      if (value === undefined || value === null) return fallback;
+      const s = String(value).trim().slice(0, max);
+      return s || fallback;
+    };
+    const rawSpeed = Number(src.ttsSpeed !== undefined ? src.ttsSpeed : src.speed);
+    const ttsSpeed = Number.isFinite(rawSpeed)
+      ? Math.min(4, Math.max(0.25, Math.round(rawSpeed * 100) / 100))
+      : DEFAULTS.ttsSpeed;
+    return {
+      enabled: src.enabled === undefined ? DEFAULTS.enabled : !!src.enabled,
+      ttsUrl: str(src.ttsUrl, DEFAULTS.ttsUrl, 2048),
+      ttsModel: str(src.ttsModel, DEFAULTS.ttsModel, 128),
+      ttsVoice: str(src.ttsVoice, '', 128),
+      ttsSpeed,
+      sttUrl: str(src.sttUrl, DEFAULTS.sttUrl, 2048),
+      sttModel: str(src.sttModel, DEFAULTS.sttModel, 128),
+      sttLanguage: str(src.sttLanguage, '', 32),
+      autoSpeak: src.autoSpeak === undefined ? DEFAULTS.autoSpeak : !!src.autoSpeak,
+      pttHotkey: str(src.pttHotkey, DEFAULTS.pttHotkey, 64)
+    };
+  }
+
+  /** Same predictable sentence/paragraph chunking as main/voice/audio.js. */
+  function chunkText(text, opts = {}) {
+    const raw = String(text == null ? '' : text).replace(/\r\n?/g, '\n').trim();
+    if (!raw) return [];
+    const maxChars = Math.max(40, Math.min(2000, Math.floor(Number(opts.maxChars) || 320)));
+    const paragraphs = raw.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+    const chunks = [];
+    const splitLong = (sentence) => {
+      const out = [];
+      let rest = sentence.trim();
+      while (rest.length > maxChars) {
+        let cut = rest.lastIndexOf(' ', maxChars);
+        if (cut < Math.floor(maxChars * 0.4)) cut = maxChars;
+        out.push(rest.slice(0, cut).trim());
+        rest = rest.slice(cut).trim();
+      }
+      if (rest) out.push(rest);
+      return out;
+    };
+    for (const paragraph of paragraphs) {
+      const normalized = paragraph.replace(/\s+/g, ' ').trim();
+      const sentences = normalized.match(/[^.!?。！？…]+[.!?。！？…]+["')\]]*\s*|[^.!?。！？…]+$/g) || [normalized];
+      let current = '';
+      for (const rawSentence of sentences) {
+        const sentence = rawSentence.trim();
+        if (!sentence) continue;
+        if (sentence.length > maxChars) {
+          if (current) { chunks.push(current); current = ''; }
+          for (const piece of splitLong(sentence)) chunks.push(piece);
+          continue;
+        }
+        const candidate = current ? `${current} ${sentence}` : sentence;
+        if (candidate.length > maxChars) {
+          if (current) chunks.push(current);
+          current = sentence;
+        } else {
+          current = candidate;
+        }
+      }
+      if (current) chunks.push(current);
+    }
+    return chunks;
+  }
+
+  function parseHotkey(spec) {
+    const raw = String(spec == null ? '' : spec).trim();
+    if (!raw) return null;
+    const parts = raw.split('+').map(s => s.trim()).filter(Boolean);
+    if (!parts.length) return null;
+    let key = parts.pop().toLowerCase();
+    if (key === 'esc') key = 'escape';
+    if (key === 'del') key = 'delete';
+    if (key === ' ' || key === 'spacebar') key = 'space';
+    const mods = { ctrl: false, shift: false, alt: false, meta: false };
+    for (const part of parts) {
+      const p = part.toLowerCase();
+      if (p === 'ctrl' || p === 'control') mods.ctrl = true;
+      else if (p === 'shift') mods.shift = true;
+      else if (p === 'alt' || p === 'option') mods.alt = true;
+      else if (p === 'meta' || p === 'cmd' || p === 'command' || p === 'super' || p === 'win') mods.meta = true;
+    }
+    return { key, ...mods, raw };
+  }
+
+  function matchesHotkey(event, spec) {
+    const h = typeof spec === 'string' ? parseHotkey(spec) : spec;
+    if (!h || !event) return false;
+    const key = String(event.key || '').toLowerCase();
+    const code = String(event.code || '').toLowerCase();
+    const keyMatch = key === h.key
+      || (h.key === 'space' && (key === ' ' || code === 'space'))
+      || (h.key === 'escape' && key === 'esc');
+    return keyMatch
+      && !!event.ctrlKey === h.ctrl
+      && !!event.shiftKey === h.shift
+      && !!event.altKey === h.alt
+      && !!event.metaKey === h.meta;
+  }
+
+  function base64ToArrayBuffer(b64) {
+    const text = String(b64 || '');
+    if (typeof atob === 'function') {
+      const bin = atob(text);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes.buffer;
+    }
+    if (typeof Buffer !== 'undefined') {
+      const buf = Buffer.from(text, 'base64');
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    }
+    throw new Error('Base64 decoding is not available');
+  }
+
+  function pcm16ToAudioBuffer(bytes, ctx, sampleRate = 24000) {
+    const samples = Math.max(1, Math.floor(bytes.byteLength / 2));
+    const buffer = ctx.createBuffer(1, samples, Math.max(8000, Number(sampleRate) || 24000));
+    const channel = buffer.getChannelData(0);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let i = 0; i < samples; i++) {
+      channel[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    return buffer;
+  }
+
+  return { DEFAULTS, normalizeSettings, chunkText, parseHotkey, matchesHotkey, base64ToArrayBuffer, pcm16ToAudioBuffer };
+})();
+
+if (typeof window !== 'undefined') window.VoiceUI = VoiceUI;
+
 const ChatView = (() => {
   const $ = id => document.getElementById(id);
   const TEXT_EXT = /\.(txt|md|markdown|json|jsonl|csv|tsv|log|py|js|mjs|cjs|ts|tsx|jsx|c|h|cc|cpp|hpp|cs|java|go|rs|rb|php|sh|bash|zsh|sql|html|htm|css|scss|xml|yaml|yml|toml|ini|cfg|conf|env|dockerfile|makefile)$/i;
@@ -138,6 +288,12 @@ const ChatView = (() => {
     agentApprovalCards: new Map(),
     agentToolHost: null,
     mcpBridge: { connected: false, connecting: false, toolCount: 0, serverName: null, lastError: null, url: 'http://127.0.0.1:8790/mcp' },
+    voice: {
+      settings: { ...VoiceUI.DEFAULTS },
+      recording: false, transcribing: false, holdActive: false, pendingStop: false, cancelRequested: false,
+      recorder: null, stream: null, chunks: [],
+      audioCtx: null, audioSource: null, audioToken: 0, speaking: false, speakingId: null
+    },
     windowStart: null, windowEnd: null
   };
   const WINDOW_SIZE = 80;
@@ -158,6 +314,8 @@ const ChatView = (() => {
     wireDropZone();
     try { state.config = await window.Bridge.getConfig(); } catch (_) { state.config = null; }
     state.agentMode = !!(state.config && state.config.chat && state.config.chat.agentMode);
+    state.voice.settings = VoiceUI.normalizeSettings(state.config && state.config.voice);
+    wireVoice();
     wireAgentMode();
     await refreshMcp();
     await refreshMcpBridge();
@@ -398,6 +556,9 @@ const ChatView = (() => {
 
     if (!live) {
       const actions = BMUtil.el('span', { class: 'msg-actions' });
+      if (m.role === 'assistant' && String(m.content || '').trim()) {
+        actions.appendChild(BMUtil.el('button', { class: 'link small', text: 'speak', title: 'Speak this reply with local TTS', onclick: () => speakText(m.content || '', m.id) }));
+      }
       actions.appendChild(BMUtil.el('button', { class: 'link small', text: 'copy', onclick: () => navigator.clipboard.writeText(m.content || '') }));
       if (m.role === 'user') {
         actions.appendChild(BMUtil.el('button', { class: 'link small', text: 'edit & resend', onclick: () => editMessage(m) }));
@@ -585,6 +746,354 @@ const ChatView = (() => {
       await addFiles(e.target.files);
       e.target.value = '';
     });
+  }
+
+  /* ---------- local voice (TTS playback + push-to-talk STT) ---------- */
+  function applyVoiceSettings(settings) {
+    state.voice.settings = VoiceUI.normalizeSettings(settings || {});
+    updateVoiceUi();
+  }
+
+  function updateVoiceUi() {
+    const v = state.voice;
+    const autoBtn = $('btn-auto-speak');
+    if (autoBtn) {
+      const on = !!v.settings.autoSpeak;
+      autoBtn.classList.toggle('active', on);
+      autoBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      autoBtn.textContent = on ? '🔊 Auto-Speak' : '🔇 Auto-Speak';
+      autoBtn.title = on ? 'Auto-speak assistant replies is on' : 'Auto-speak assistant replies is off';
+      autoBtn.disabled = v.settings.enabled === false;
+    }
+    const mic = $('btn-mic');
+    if (mic) {
+      mic.classList.toggle('recording', !!v.recording);
+      mic.classList.toggle('transcribing', !!v.transcribing && !v.recording);
+      mic.textContent = v.recording ? '●' : (v.transcribing ? '…' : '🎤');
+      mic.title = v.recording
+        ? 'Recording — click to stop (Esc cancels)'
+        : (v.transcribing ? 'Transcribing local audio…' : `Push-to-talk local speech-to-text (${v.settings.pttHotkey || 'no hotkey'})`);
+      mic.setAttribute('aria-label', mic.title);
+    }
+    const stopBtn = $('btn-stop-audio');
+    if (stopBtn) stopBtn.classList.toggle('hidden', !v.speaking);
+  }
+
+  function wireVoice() {
+    applyVoiceSettings(state.voice.settings);
+    const autoBtn = $('btn-auto-speak');
+    if (autoBtn) {
+      autoBtn.addEventListener('click', async () => {
+        state.voice.settings = { ...state.voice.settings, autoSpeak: !state.voice.settings.autoSpeak };
+        updateVoiceUi();
+        try {
+          if (window.Bridge && typeof window.Bridge.setConfig === 'function') {
+            await window.Bridge.setConfig('voice.autoSpeak', state.voice.settings.autoSpeak);
+          }
+        } catch (e) { toast('Could not save Auto-Speak setting: ' + e.message, 'warn'); }
+        toast(state.voice.settings.autoSpeak ? 'Auto-Speak on' : 'Auto-Speak off', 'ok');
+      });
+    }
+    const mic = $('btn-mic');
+    if (mic) {
+      mic.addEventListener('click', () => {
+        if (state.voice.recording) stopRecording();
+        else startRecording({ hold: false });
+      });
+    }
+    const stopBtn = $('btn-stop-audio');
+    if (stopBtn) stopBtn.addEventListener('click', stopAudio);
+    window.addEventListener('bm:voice-settings', e => {
+      if (e && e.detail) applyVoiceSettings(e.detail);
+    });
+    window.addEventListener('keydown', onVoiceKeyDown);
+    window.addEventListener('keyup', onVoiceKeyUp);
+    window.addEventListener('blur', () => {
+      if (state.voice.holdActive && state.voice.recording) cancelRecording();
+    });
+    window.addEventListener('beforeunload', () => {
+      cancelRecording();
+      stopAudio();
+    });
+    updateVoiceUi();
+  }
+
+  function onVoiceKeyDown(e) {
+    const v = state.voice;
+    const view = $('view-chat');
+    if (!view || !view.classList.contains('active')) return;
+    if (e.key === 'Escape' && v.recording) {
+      e.preventDefault();
+      cancelRecording();
+      return;
+    }
+    if (e.repeat || v.recording || !v.settings.pttHotkey) return;
+    if (!VoiceUI.matchesHotkey(e, v.settings.pttHotkey)) return;
+    const target = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+    const editable = target === 'input' || target === 'textarea' || target === 'select' || !!(e.target && e.target.isContentEditable);
+    const parsed = VoiceUI.parseHotkey(v.settings.pttHotkey);
+    const hasMod = !!(parsed && (parsed.ctrl || parsed.alt || parsed.meta || parsed.shift));
+    if (editable && !hasMod) return;
+    e.preventDefault();
+    v.holdActive = true;
+    startRecording({ hold: true });
+  }
+
+  function onVoiceKeyUp(e) {
+    const v = state.voice;
+    if (!v.holdActive) return;
+    if (!VoiceUI.matchesHotkey(e, v.settings.pttHotkey)) return;
+    e.preventDefault();
+    v.holdActive = false;
+    stopRecording();
+  }
+
+  function stopAudio() {
+    const v = state.voice;
+    v.audioToken++;
+    if (v.audioSource) {
+      try { v.audioSource.onended = null; v.audioSource.stop(); } catch (_) { /* already stopped */ }
+      try { v.audioSource.disconnect(); } catch (_) { /* ignore */ }
+      v.audioSource = null;
+    }
+    v.speaking = false;
+    v.speakingId = null;
+    updateVoiceUi();
+  }
+
+  async function playAudioResponse(res, token) {
+    const v = state.voice;
+    if (!res || !res.audioBase64) throw new Error('TTS endpoint returned no audio');
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) throw new Error('Web Audio API is not available');
+    if (!v.audioCtx) v.audioCtx = new AudioCtor();
+    const ctx = v.audioCtx;
+    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+      try { await ctx.resume(); } catch (_) { /* autoplay policy may still block */ }
+    }
+    if (token !== v.audioToken) return;
+    const raw = VoiceUI.base64ToArrayBuffer(res.audioBase64);
+    let decoded = null;
+    try {
+      decoded = await ctx.decodeAudioData(raw.slice(0));
+    } catch (e) {
+      if (token !== v.audioToken) return;
+      if (/pcm/i.test(res.mime || '') || /pcm/i.test(res.format || '')) {
+        decoded = VoiceUI.pcm16ToAudioBuffer(new Uint8Array(raw), ctx, res.sampleRate || 24000);
+      } else {
+        throw new Error(`Could not decode TTS audio: ${e.message}`);
+      }
+    }
+    if (token !== v.audioToken) return;
+    const source = ctx.createBufferSource();
+    source.buffer = decoded;
+    source.connect(ctx.destination);
+    v.audioSource = source;
+    await new Promise((resolve, reject) => {
+      source.onended = () => resolve();
+      try { source.start(0); } catch (e) { reject(e); }
+    });
+    if (v.audioSource === source) v.audioSource = null;
+  }
+
+  async function speakText(text, messageId) {
+    const content = String(text == null ? '' : text).trim();
+    if (!content) return;
+    const v = state.voice;
+    if (v.settings.enabled === false) {
+      toast('Voice mode is disabled — enable it in Settings → Voice.', 'warn');
+      return;
+    }
+    const voiceBridge = window.Bridge && window.Bridge.voice;
+    if (!voiceBridge || typeof voiceBridge.speak !== 'function') {
+      toast('Local TTS is unavailable in this bridge.', 'warn');
+      return;
+    }
+    stopAudio();
+    const token = ++v.audioToken;
+    v.speaking = true;
+    v.speakingId = messageId || null;
+    updateVoiceUi();
+    try {
+      const chunks = VoiceUI.chunkText(content, { maxChars: 320 });
+      const s = v.settings;
+      for (const chunk of chunks) {
+        if (token !== v.audioToken) return;
+        const res = await voiceBridge.speak(chunk, {
+          ttsUrl: s.ttsUrl,
+          model: s.ttsModel,
+          voice: s.ttsVoice,
+          speed: s.ttsSpeed,
+          responseFormat: 'wav'
+        });
+        if (token !== v.audioToken) return;
+        await playAudioResponse(res, token);
+      }
+    } catch (e) {
+      if (token === v.audioToken) toast(`Voice playback failed: ${e.message}`, 'err', 5000);
+    } finally {
+      if (token === v.audioToken) {
+        v.speaking = false;
+        v.speakingId = null;
+        v.audioSource = null;
+        updateVoiceUi();
+      }
+    }
+  }
+
+  function pickRecorderMime() {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return '';
+    for (const type of ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4']) {
+      try { if (MediaRecorder.isTypeSupported(type)) return type; } catch (_) { /* try next */ }
+    }
+    return '';
+  }
+
+  function releaseRecorderMedia() {
+    const v = state.voice;
+    try { if (v.stream && typeof v.stream.getTracks === 'function') v.stream.getTracks().forEach(t => t.stop()); } catch (_) { /* ignore */ }
+    v.recorder = null;
+    v.stream = null;
+  }
+
+  async function startRecording({ hold = false } = {}) {
+    const v = state.voice;
+    if (v.recording) return;
+    if (v.settings.enabled === false) {
+      toast('Voice mode is disabled — enable it in Settings → Voice.', 'warn');
+      return;
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function' || typeof MediaRecorder === 'undefined') {
+      toast('Microphone recording is unavailable in this environment.', 'warn');
+      return;
+    }
+    v.recording = true;
+    v.holdActive = !!hold;
+    v.pendingStop = false;
+    v.cancelRequested = false;
+    v.chunks = [];
+    v.recorder = null;
+    v.stream = null;
+    updateVoiceUi();
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      v.recording = false; v.holdActive = false; updateVoiceUi();
+      toast(`Microphone access failed: ${e.message}`, 'err', 5000);
+      return;
+    }
+    if (!v.recording || v.pendingStop || v.cancelRequested || (hold && !v.holdActive)) {
+      try { stream.getTracks().forEach(t => t.stop()); } catch (_) { /* ignore */ }
+      if (v.recording) {
+        v.recording = false; v.holdActive = false; v.pendingStop = false; v.cancelRequested = false; updateVoiceUi();
+      }
+      return;
+    }
+    try {
+      const mimeType = pickRecorderMime();
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      v.recorder = recorder;
+      v.stream = stream;
+      recorder.ondataavailable = (e) => { if (e.data && e.data.size) v.chunks.push(e.data); };
+      recorder.onerror = (e) => {
+        toast('Audio recording error: ' + ((e && e.error && e.error.message) || 'unknown'), 'err');
+      };
+      recorder.onstop = () => { finalizeRecording().catch(e => toast(e.message, 'err')); };
+      recorder.start();
+      updateVoiceUi();
+    } catch (e) {
+      try { stream.getTracks().forEach(t => t.stop()); } catch (_) { /* ignore */ }
+      v.recording = false; v.holdActive = false; v.recorder = null; v.stream = null; updateVoiceUi();
+      toast(`Could not start microphone recording: ${e.message}`, 'err', 5000);
+    }
+  }
+
+  function stopRecording({ cancel = false } = {}) {
+    const v = state.voice;
+    if (!v.recording) return;
+    if (cancel) {
+      v.cancelRequested = true;
+      v.holdActive = false;
+    }
+    if (!v.recorder) {
+      v.pendingStop = true;
+      return;
+    }
+    if (v.recorder.state === 'inactive') {
+      v.recording = false;
+      v.holdActive = false;
+      v.pendingStop = false;
+      v.cancelRequested = false;
+      releaseRecorderMedia();
+      updateVoiceUi();
+      return;
+    }
+    try {
+      if (v.recorder.state !== 'inactive') v.recorder.stop();
+    } catch (e) {
+      v.recording = false; v.holdActive = false; v.pendingStop = false; v.cancelRequested = false;
+      releaseRecorderMedia();
+      updateVoiceUi();
+      toast(`Could not stop recording: ${e.message}`, 'err');
+    }
+  }
+
+  function cancelRecording() {
+    const v = state.voice;
+    if (!v.recording) return;
+    v.cancelRequested = true;
+    v.holdActive = false;
+    stopRecording({ cancel: true });
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('Could not read audio recording'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function finalizeRecording() {
+    const v = state.voice;
+    const recorder = v.recorder;
+    const chunks = v.chunks.slice();
+    const mime = (recorder && recorder.mimeType) || (chunks[0] && chunks[0].type) || 'audio/webm';
+    const cancelled = !!v.cancelRequested;
+    v.chunks = [];
+    v.recording = false;
+    v.holdActive = false;
+    v.pendingStop = false;
+    v.cancelRequested = false;
+    releaseRecorderMedia();
+    if (cancelled || !chunks.length) { updateVoiceUi(); return; }
+    v.transcribing = true;
+    updateVoiceUi();
+    try {
+      const blob = new Blob(chunks, { type: mime });
+      const dataUrl = await blobToBase64(blob);
+      const comma = dataUrl.indexOf(',');
+      const base64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+      const filename = mime.includes('wav') ? 'speech.wav' : mime.includes('ogg') ? 'speech.ogg' : mime.includes('mp4') ? 'speech.mp4' : 'speech.webm';
+      const res = await window.Bridge.voice.transcribe(base64, { mime: blob.type || mime, filename });
+      const text = res && typeof res.text === 'string' ? res.text.trim() : '';
+      if (!text) { toast('No speech detected in the recording', 'warn'); return; }
+      const input = $('composer-input');
+      if (input) {
+        const current = input.value || '';
+        input.value = current && !/\s$/.test(current) ? `${current} ${text}` : `${current}${text}`;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+      }
+      toast('Transcript inserted into composer', 'ok');
+    } catch (e) {
+      toast(`Transcription failed: ${e.message}`, 'err', 5000);
+    } finally {
+      v.transcribing = false;
+      updateVoiceUi();
+    }
   }
 
   function hasFiles(e) {
@@ -1016,6 +1525,7 @@ const ChatView = (() => {
     state.agentToolHost = liveTools;
     state.agentApprovalCards.clear();
 
+    if (state.voice.speaking) stopAudio();
     state.streaming = true;
     $('btn-send').classList.add('hidden');
     $('btn-stop').classList.remove('hidden');
@@ -1175,6 +1685,9 @@ const ChatView = (() => {
       updateStats(saved);
       await reloadConvs(true);
       updateBudget();
+      if (state.voice.settings.autoSpeak && state.voice.settings.enabled !== false && finalContent && !result.stopped) {
+        speakText(finalContent, saved.id);
+      }
     } catch (e) {
       if (e.name === 'AbortError' || /aborted/i.test(e.message || '')) {
         contentBatcher.flushNow();
@@ -1379,5 +1892,5 @@ const ChatView = (() => {
 })();
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { ChatView, AgentUI };
+  module.exports = { ChatView, AgentUI, VoiceUI };
 }

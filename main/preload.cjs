@@ -149,6 +149,16 @@ contextBridge.exposeInMainWorld('blackMirror', {
     service: (action, opts) => invoke('daemon:service', action, opts)
   },
 
+  // local voice (TTS/STT)
+  voice: {
+    status: () => invoke('voice:status'),
+    speak: (text, opts) => invoke('voice:speak', text, opts),
+    transcribe: (audio, opts) => invoke('voice:transcribe', audio, opts),
+    voices: (opts) => invoke('voice:voices', opts),
+    testTts: (opts) => invoke('voice:testTts', opts),
+    testStt: (opts) => invoke('voice:testStt', opts)
+  },
+
   // conversations
   chat: {
     list: () => invoke('chat:list'),

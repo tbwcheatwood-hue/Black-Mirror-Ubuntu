@@ -266,6 +266,14 @@ function registerIpc() {
   handle('chat:remove', id => rpc('chat:remove', [id]));
   handle('chat:search', q => rpc('chat:search', [q]));
 
+  // ---- local voice (TTS/STT) ----
+  rpcHandle('voice:status', 'voice:status');
+  handle('voice:speak', (text, opts) => rpc('voice:speak', [text, opts || {}]));
+  handle('voice:transcribe', (audio, opts) => rpc('voice:transcribe', [audio, opts || {}]));
+  handle('voice:voices', opts => rpc('voice:voices', [opts || {}]));
+  handle('voice:testTts', opts => rpc('voice:testTts', [opts || {}]));
+  handle('voice:testStt', opts => rpc('voice:testStt', [opts || {}]));
+
   // ---- MCP tools ----
   rpcHandle('mcp:list', 'mcp:list');
   rpcHandle('mcp:refresh', 'mcp:refresh');

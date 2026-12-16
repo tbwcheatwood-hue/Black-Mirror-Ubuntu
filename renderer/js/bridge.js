@@ -74,7 +74,62 @@ function ensureMcpBridge(bridge) {
   return bridge;
 }
 
+function ensureVoiceBridge(bridge) {
+  if (!bridge) return bridge;
+  if (!bridge.voice || typeof bridge.voice !== 'object') {
+    try { bridge.voice = {}; } catch (_) { return bridge; }
+  }
+  const voice = bridge.voice;
+  const isHttp = typeof HttpBridge !== 'undefined' && bridge instanceof HttpBridge;
+  const isMock = typeof MockBridge !== 'undefined' && bridge instanceof MockBridge;
+  const defaults = {
+    enabled: true, ttsUrl: 'http://127.0.0.1:8084', ttsModel: 'tts', ttsVoice: '', ttsSpeed: 1.0,
+    sttUrl: 'http://127.0.0.1:8085', sttModel: 'whisper', sttLanguage: '', autoSpeak: false,
+    pttHotkey: 'Ctrl+Shift+Space'
+  };
+  const rpc = (method, args) => bridge._rpc(method, args);
+  if (typeof voice.status !== 'function') {
+    voice.status = async () => {
+      if (isHttp) return rpc('voice:status');
+      const cfg = bridge._config && bridge._config.voice;
+      return { ...defaults, ...(cfg && typeof cfg === 'object' ? cfg : {}) };
+    };
+  }
+  if (typeof voice.speak !== 'function') {
+    voice.speak = async (text, opts) => {
+      if (isHttp) return rpc('voice:speak', [text, opts]);
+      throw new Error(isMock ? 'Local TTS is not available in preview mode' : 'Local TTS is unavailable in this bridge');
+    };
+  }
+  if (typeof voice.transcribe !== 'function') {
+    voice.transcribe = async (audio, opts) => {
+      if (isHttp) return rpc('voice:transcribe', [audio, opts]);
+      throw new Error(isMock ? 'Local STT is not available in preview mode' : 'Local STT is unavailable in this bridge');
+    };
+  }
+  if (typeof voice.voices !== 'function') {
+    voice.voices = async opts => {
+      if (isHttp) return rpc('voice:voices', [opts]);
+      return { voices: isMock ? ['default'] : [], defaultVoice: isMock ? 'default' : null, source: isMock ? 'preview' : 'none' };
+    };
+  }
+  if (typeof voice.testTts !== 'function') {
+    voice.testTts = async opts => {
+      if (isHttp) return rpc('voice:testTts', [opts]);
+      throw new Error(isMock ? 'Local TTS is not available in preview mode' : 'Local TTS is unavailable in this bridge');
+    };
+  }
+  if (typeof voice.testStt !== 'function') {
+    voice.testStt = async opts => {
+      if (isHttp) return rpc('voice:testStt', [opts]);
+      throw new Error(isMock ? 'Local STT is not available in preview mode' : 'Local STT is unavailable in this bridge');
+    };
+  }
+  return bridge;
+}
+
 ensureMcpBridge(window.Bridge);
+ensureVoiceBridge(window.Bridge);
 
 /**
  * Uniform RPC cluster surface across Electron, live HTTP and mock bridges.
