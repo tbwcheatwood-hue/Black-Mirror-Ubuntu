@@ -24,6 +24,7 @@ const { CompatibilityLab } = require('../compatlab/lab');
 const { Diagnostics } = require('../diagnostics');
 const { DaemonService } = require('../daemon-service');
 const { McpManager } = require('../mcp');
+const { RpcCluster } = require('../cluster/rpc');
 
 let PKG_VERSION = '1.2.2';
 try { PKG_VERSION = require('../../package.json').version || PKG_VERSION; } catch (_) { /* ignore */ }
@@ -43,6 +44,9 @@ function createBackend(opts = {}) {
 
   const bus = new Emitter();
   const config = new Config(dd);
+  const rpcCluster = new RpcCluster(dd, logger, {
+    pingTimeoutMs: config.get('cluster.pingTimeoutMs', 1500)
+  });
   const conversations = new Conversations(dd, logger);
   const mcp = new McpManager(config, logger, { onEvent: e => send('mcp-event', e) });
   const library = new ModelLibrary(dd, logger, {
@@ -202,6 +206,7 @@ function createBackend(opts = {}) {
     registry,
     installer,
     controller,
+    rpcCluster,
     monitor,
     benchStore,
     bench,

@@ -137,6 +137,14 @@ class HttpBridge {
     removeRemote: (id) => this._rpc('servers:removeRemote', [id]),
     testRemote: (idOrUrl) => this._rpc('servers:testRemote', [idOrUrl])
   };
+  cluster = {
+    listNodes: () => this._rpc('cluster:listNodes'),
+    addNode: (node) => this._rpc('cluster:addNode', [node]),
+    updateNode: (id, patch) => this._rpc('cluster:updateNode', [id, patch]),
+    removeNode: (id) => this._rpc('cluster:removeNode', [id]),
+    setEnabled: (id, enabled) => this._rpc('cluster:setEnabled', [id, enabled]),
+    testNode: (target, opts) => this._rpc('cluster:testNode', [target, opts])
+  };
   gateway = {
     status: () => this._rpc('gateway:status'),
     start: () => this._rpc('gateway:start'),

@@ -12,6 +12,7 @@
  * or alter them.
  */
 const { findExecutable, findInstalledBinary } = require('../core/util');
+const { parseRpcWorkerList } = require('../cluster/rpc');
 
 /** Speculative-decoding flags can truncate tool-call JSON, so Agent Mode drops them. */
 function isSpeculativeFlag(token) {
@@ -264,6 +265,12 @@ class LlamaCppAdapter {
       const mm = this._flag('mmproj', '--mmproj', p.mmprojPath);
       if (mm) args.push(...mm);
     }
+    // Distributed inference: llama-server accepts a comma-separated list of
+    // remote rpc-server endpoints. Disabled/invalid entries are ignored.
+    const rpcWorkers = parseRpcWorkerList(
+      p.rpcWorkers !== undefined ? p.rpcWorkers : (p.rpcEndpoints !== undefined ? p.rpcEndpoints : p.rpcWorkerIds)
+    );
+    if (rpcWorkers.length) args.push('--rpc', rpcWorkers.join(','));
     if (p.extraArgs) {
       // Use the same quote-aware splitter as custom defaults so paths with
       // spaces survive (and no shell ever sees these arguments).

@@ -7,6 +7,7 @@ const os = require('os');
 const { assessCompatibility } = require('../compatlab/assessor');
 const { recommendAll, GOALS, saveOptimalProfile } = require('../profiles');
 const { PARAM_SCHEMA } = require('../engines/adapters');
+const { parseRpcWorkerList } = require('../cluster/rpc');
 
 const PROMPT_GENERATOR = (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5);
 
@@ -35,15 +36,18 @@ async function dispatch(c, method, args = []) {
       if (!model || model.invalid) throw new Error('Model not indexed or invalid');
       const opts = args[3] || {};
       const kvCacheType = opts.kvCacheType || (c.config && c.config.get('params.kvCacheType', 'f16')) || 'f16';
-      const est = c.library.estimate(args[0], { contextLength: args[1], kvCacheType });
+      const rpcVramBytes = opts.rpcVramBytes !== undefined
+        ? Math.max(0, Number(opts.rpcVramBytes) || 0)
+        : (c.rpcCluster ? c.rpcCluster.totalEnabledVramBytes() : 0);
+      const est = c.library.estimate(args[0], { contextLength: args[1], kvCacheType, rpcVramBytes });
       const { assess } = require('../models/estimate');
       const sample = c.lastMonitorSample;
       const verdict = assess(model, est, {
         freeBytes: os.freemem(),
         totalBytes: os.totalmem(),
         commitFreeBytes: sample ? sample.memory.committedFreeBytes : null
-      }, args[1], args[2], { kvCacheType });
-      return { estimate: est, verdict };
+      }, args[1], args[2], { kvCacheType, rpcVramBytes });
+      return { estimate: est, verdict, rpcVramBytes };
     }
     case 'library:hfSearch': return c.library.searchHuggingFace(args[0] || {});
     case 'library:hfRepoFiles': return c.library.listHuggingFaceFiles(args[0], args[1] || {});
@@ -90,6 +94,19 @@ async function dispatch(c, method, args = []) {
         autoRetryOnOOM: c.config ? c.config.get('guardrails.autoRetryOOM', true) : true,
         ...(args[0] || {})
       };
+      if (startOpts.params && typeof startOpts.params === 'object') {
+        const params = { ...startOpts.params };
+        const hasSelection = params.rpcWorkers !== undefined || params.rpcWorkerIds !== undefined;
+        if (hasSelection) {
+          const selection = params.rpcWorkers !== undefined ? params.rpcWorkers : params.rpcWorkerIds;
+          const endpoints = c.rpcCluster
+            ? c.rpcCluster.resolveEndpoints(selection)
+            : parseRpcWorkerList(selection);
+          if (endpoints.length) params.rpcWorkers = endpoints;
+          else delete params.rpcWorkers;
+        }
+        startOpts.params = params;
+      }
       const p = await c.controller.start(startOpts);
       if (c.bus) c.bus.emit('bench:pid', p.pid);
       return p;
@@ -115,6 +132,35 @@ async function dispatch(c, method, args = []) {
       const port = override.port || (st.settings && st.settings.port) || d.defaultPort;
       const bind = override.bind || (st.settings && st.settings.bind) || d.defaultBind || '127.0.0.1';
       return a.listModels(`http://${bind === '0.0.0.0' ? '127.0.0.1' : bind}:${port}`, fetch);
+    }
+
+    case 'cluster:listNodes': {
+      if (!c.rpcCluster) return { nodes: [], totalVramBytes: 0, enabledEndpoints: '' };
+      return {
+        nodes: c.rpcCluster.list(),
+        totalVramBytes: c.rpcCluster.totalEnabledVramBytes(),
+        enabledEndpoints: c.rpcCluster.enabledEndpoints()
+      };
+    }
+    case 'cluster:addNode': {
+      if (!c.rpcCluster) throw new Error('RPC cluster registry is not initialized');
+      return c.rpcCluster.addNode(args[0] || {});
+    }
+    case 'cluster:updateNode': {
+      if (!c.rpcCluster) throw new Error('RPC cluster registry is not initialized');
+      return c.rpcCluster.updateNode(args[0], args[1] || {});
+    }
+    case 'cluster:removeNode': {
+      if (!c.rpcCluster) return false;
+      return c.rpcCluster.removeNode(args[0]);
+    }
+    case 'cluster:setEnabled': {
+      if (!c.rpcCluster) throw new Error('RPC cluster registry is not initialized');
+      return c.rpcCluster.setEnabled(args[0], args[1]);
+    }
+    case 'cluster:testNode': {
+      if (!c.rpcCluster) throw new Error('RPC cluster registry is not initialized');
+      return c.rpcCluster.testNode(args[0], args[1] || {});
     }
 
     case 'gateway:status': return c.gateway.status();

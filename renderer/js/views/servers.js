@@ -8,7 +8,7 @@ function applyAgenticCodingPreset(values = {}) {
 
 const ServersView = (() => {
   const $ = id => document.getElementById(id);
-  const state = { servers: [], gateway: null, paramSchema: [], config: null, selectedId: null, logTimer: null, logTail: null };
+  const state = { servers: [], gateway: null, paramSchema: [], config: null, selectedId: null, logTimer: null, logTail: null, clusterNodes: [], clusterTotalVramBytes: 0 };
   let selectionSeq = 0;
   let reloadSeq = 0;
 
@@ -20,6 +20,7 @@ const ServersView = (() => {
     }
     $('btn-new-server').addEventListener('click', showLaunchForm);
     $('btn-connect-remote').addEventListener('click', showRemoteForm);
+    setupClusterPanel();
     await reload();
     window.Bridge.on('server-state', onServerState);
     window.Bridge.on('server-event', onServerEvent);
@@ -58,6 +59,153 @@ const ServersView = (() => {
         BMUtil.el('strong', { text: w.type === 'thermal' ? '⚠ GPU thermal warning: ' : '⚠ GPU VRAM warning: ' }),
         BMUtil.el('span', { text: w.message || '' })
       ]));
+    }
+  }
+
+  /* ---------- distributed llama.cpp RPC workers ---------- */
+  function setupClusterPanel() {
+    if ($('cluster-panel')) return;
+    const grid = $('servers-grid');
+    if (!grid) return;
+    const panel = BMUtil.el('div', { id: 'cluster-panel', class: 'panel glass cluster-panel', style: 'margin-bottom:10px' });
+    grid.parentNode.insertBefore(panel, grid);
+  }
+
+  async function loadCluster() {
+    try {
+      if (window.Bridge.cluster && typeof window.Bridge.cluster.listNodes === 'function') {
+        const data = await window.Bridge.cluster.listNodes();
+        state.clusterNodes = Array.isArray(data && data.nodes) ? data.nodes : [];
+        state.clusterTotalVramBytes = Number(data && data.totalVramBytes) || 0;
+      }
+    } catch (_) { /* cluster registry is optional in older bridges */ }
+    renderClusterPanel();
+  }
+
+  function renderClusterPanel() {
+    const panel = $('cluster-panel');
+    if (!panel) return;
+    panel.innerHTML = '';
+    const head = BMUtil.el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px' }, [
+      BMUtil.el('h3', { style: 'margin:0', text: 'Cluster / RPC Workers' }),
+      BMUtil.el('span', { class: 'badge', text: `${state.clusterNodes.length} node${state.clusterNodes.length === 1 ? '' : 's'}` }),
+      BMUtil.el('span', { class: 'dim small', text: `Combined enabled VRAM: ${BMUtil.formatBytes(state.clusterTotalVramBytes || 0)}` })
+    ]);
+    panel.appendChild(head);
+    panel.appendChild(BMUtil.el('p', { class: 'dim small', style: 'margin:4px 0 8px', text: 'Add LAN/Tailscale machines running llama.cpp rpc-server (default port 50052). Enabled workers can extend a llama-server launch with --rpc and add their reported VRAM to fit estimates. Black Mirror only pings TCP reachability; it never starts or stops remote workers.' }));
+
+    const form = BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-bottom:8px' });
+    const labelInput = BMUtil.el('input', { type: 'text', placeholder: 'Label (e.g. Desktop RTX 4090)', 'aria-label': 'RPC worker label', style: 'min-width:150px' });
+    const hostInput = BMUtil.el('input', { type: 'text', placeholder: 'host / Tailscale IP', 'aria-label': 'RPC worker host', style: 'min-width:150px' });
+    const defaultPort = (state.config && state.config.cluster && state.config.cluster.defaultRpcPort) || 50052;
+    const portInput = BMUtil.el('input', { type: 'number', min: 1, max: 65535, step: 1, value: defaultPort, 'aria-label': 'RPC worker port', style: 'width:90px' });
+    const vramInput = BMUtil.el('input', { type: 'number', min: 0, step: 256, placeholder: 'VRAM MB', 'aria-label': 'RPC worker reported VRAM in MB', style: 'width:110px' });
+    const addBtn = BMUtil.el('button', {
+      class: 'btn btn-primary btn-sm', text: '＋ Add RPC worker',
+      onclick: async () => {
+        const host = hostInput.value.trim();
+        if (!host) { toast('Enter a host or IP address for the RPC worker', 'warn'); return; }
+        addBtn.disabled = true;
+        try {
+          await window.Bridge.cluster.addNode({
+            label: labelInput.value.trim(),
+            host,
+            port: Number(portInput.value),
+            reportedVramMb: Number(vramInput.value) || 0,
+            enabled: true
+          });
+          toast('RPC worker added', 'ok');
+          await loadCluster();
+        } catch (e) {
+          toast(e.message, 'err');
+        } finally {
+          addBtn.disabled = false;
+        }
+      }
+    });
+    const testAllBtn = BMUtil.el('button', {
+      class: 'btn btn-ghost btn-sm', text: '⇄ Test enabled',
+      onclick: async () => {
+        const enabled = state.clusterNodes.filter(n => n.enabled !== false);
+        if (!enabled.length) { toast('No enabled RPC workers to test', 'warn'); return; }
+        testAllBtn.disabled = true; testAllBtn.textContent = '⟳ Testing…';
+        try {
+          const results = [];
+          for (const n of enabled) results.push(await window.Bridge.cluster.testNode(n.id));
+          const okCount = results.filter(r => r.ok).length;
+          toast(`${okCount}/${results.length} RPC worker${results.length === 1 ? '' : 's'} reachable`, okCount === results.length ? 'ok' : 'warn');
+          await loadCluster();
+        } catch (e) {
+          toast(e.message, 'err');
+        } finally {
+          testAllBtn.disabled = false; testAllBtn.textContent = '⇄ Test enabled';
+        }
+      }
+    });
+    for (const [labelText, input] of [['Label', labelInput], ['Host', hostInput], ['Port', portInput], ['VRAM MB', vramInput]]) {
+      form.appendChild(BMUtil.el('label', { style: 'display:flex;flex-direction:column;gap:3px;font-size:11px' }, [
+        BMUtil.el('span', { class: 'dim', text: labelText }), input
+      ]));
+    }
+    form.appendChild(addBtn);
+    form.appendChild(testAllBtn);
+    panel.appendChild(form);
+
+    if (!state.clusterNodes.length) {
+      panel.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No RPC workers configured yet.' }));
+      return;
+    }
+    for (const node of state.clusterNodes) {
+      const last = node.lastCheck;
+      const statusText = !last ? 'not tested' : last.ok ? `✓ reachable ${last.latencyMs} ms` : `✕ ${last.error || 'unreachable'}`;
+      const endpoint = node.endpoint || `${node.host}:${node.port}`;
+      const row = BMUtil.el('div', { class: 'cluster-node-row', style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:5px 0;border-top:1px solid rgba(255,255,255,0.06)' });
+      const cb = BMUtil.el('input', { type: 'checkbox', title: 'Enable this RPC worker' });
+      cb.checked = node.enabled !== false;
+      cb.addEventListener('change', async () => {
+        try {
+          await window.Bridge.cluster.setEnabled(node.id, cb.checked);
+          toast(`${node.label}: ${cb.checked ? 'enabled' : 'disabled'}`, 'ok');
+          await loadCluster();
+        } catch (e) {
+          cb.checked = !cb.checked;
+          toast(e.message, 'err');
+        }
+      });
+      const testBtn = BMUtil.el('button', {
+        class: 'btn btn-ghost btn-sm', text: '⇄ Test',
+        onclick: async () => {
+          testBtn.disabled = true; testBtn.textContent = '⟳';
+          try {
+            const res = await window.Bridge.cluster.testNode(node.id);
+            toast(res.ok ? `✓ ${node.label} reachable in ${res.latencyMs} ms` : `✕ ${node.label}: ${res.error || 'unreachable'}`, res.ok ? 'ok' : 'err');
+            await loadCluster();
+          } catch (e) {
+            toast(e.message, 'err');
+          } finally {
+            testBtn.disabled = false; testBtn.textContent = '⇄ Test';
+          }
+        }
+      });
+      const removeBtn = BMUtil.el('button', {
+        class: 'btn btn-ghost btn-sm', text: 'Remove',
+        onclick: async () => {
+          try {
+            if (typeof uiConfirm === 'function' && !(await uiConfirm('Remove RPC worker', `Remove ${node.label} (${endpoint}) from the cluster list? Nothing on the remote machine is changed.`))) return;
+            await window.Bridge.cluster.removeNode(node.id);
+            toast('RPC worker removed', 'ok');
+            await loadCluster();
+          } catch (e) { toast(e.message, 'err'); }
+        }
+      });
+      row.appendChild(cb);
+      row.appendChild(BMUtil.el('span', { class: 'server-name', text: node.label || endpoint }));
+      row.appendChild(BMUtil.el('span', { class: 'mono small', text: endpoint }));
+      row.appendChild(BMUtil.el('span', { class: 'badge', text: `${BMUtil.formatBytes((Number(node.reportedVramMb) || 0) * 1024 * 1024)} VRAM` }));
+      row.appendChild(BMUtil.el('span', { class: `small ${last && !last.ok ? 'model-err' : 'dim'}`, text: statusText }));
+      row.appendChild(testBtn);
+      row.appendChild(removeBtn);
+      panel.appendChild(row);
     }
   }
 
@@ -141,6 +289,7 @@ const ServersView = (() => {
       if (gateway) state.gateway = gateway;
       render();
       await renderExternal();
+      if (seq === reloadSeq) await loadCluster();
     } catch (e) {
       if (seq === reloadSeq) toast(e.message, 'err');
     }
@@ -339,6 +488,7 @@ const ServersView = (() => {
 
     (async () => {
       const [engines, models] = await Promise.all([window.Bridge.engines.status(), window.Bridge.library.list({ onlyValid: true })]);
+      await loadCluster();
       const usable = engines.filter(e => e.status === 'available');
 
       // engine select
@@ -352,6 +502,10 @@ const ServersView = (() => {
       const modelSel = BMUtil.el('select');
       let gpuRow = null;
       let agentPresetRow = null;
+      let rpcRow = null;
+      let rpcUseCb = null;
+      const rpcNodeChecks = new Map();
+      let rpcEnabledNodes = [];
       const fillModels = async () => {
         modelSel.innerHTML = '';
         const eng = usable.find(e => e.id === engineSel.value);
@@ -364,6 +518,7 @@ const ServersView = (() => {
         attachNote.style.display = attach ? '' : 'none';
         if (gpuRow) gpuRow.style.display = attach ? 'none' : '';
         if (agentPresetRow) agentPresetRow.style.display = attach ? 'none' : '';
+        if (rpcRow) rpcRow.style.display = attach ? 'none' : '';
         if (attach || eng.family === 'ollama' || eng.family === 'lemonade') {
           try {
             const list = await window.Bridge.servers.engineModels(eng.id, attach ? { port: Number(portInput.value) } : undefined);
@@ -436,6 +591,40 @@ const ServersView = (() => {
       });
       gpuRow.appendChild(autoGpuBtn);
       gpuRow.appendChild(gpuInfo);
+
+      // Cluster / RPC worker selection for this launch.
+      let assessNow = async () => {};
+      rpcEnabledNodes = state.clusterNodes.filter(n => n.enabled !== false);
+      rpcRow = BMUtil.el('div', { class: 'rpc-launch-row', style: 'display:flex;flex-direction:column;gap:6px;margin:6px 0' });
+      if (!rpcEnabledNodes.length) {
+        rpcRow.appendChild(BMUtil.el('span', { class: 'dim small', text: 'Cluster / RPC workers: none enabled. Add and enable nodes in the Cluster / RPC Workers panel to pool remote VRAM.' }));
+      } else {
+        rpcUseCb = BMUtil.el('input', { type: 'checkbox' });
+        rpcUseCb.checked = true;
+        const useLabel = BMUtil.el('label', { style: 'display:flex;align-items:center;gap:6px;font-size:12px' }, [
+          rpcUseCb,
+          BMUtil.el('span', { text: `Enable --rpc workers (${rpcEnabledNodes.length} enabled) — pool ${BMUtil.formatBytes(rpcEnabledNodes.reduce((a, n) => a + (Number(n.reportedVramMb) || 0) * 1024 * 1024, 0))} VRAM` })
+        ]);
+        const listBox = BMUtil.el('div', { style: 'display:flex;gap:12px;flex-wrap:wrap;margin-left:4px' });
+        for (const node of rpcEnabledNodes) {
+          const cb = BMUtil.el('input', { type: 'checkbox' });
+          cb.checked = true;
+          rpcNodeChecks.set(node.id, cb);
+          const endpoint = node.endpoint || `${node.host}:${node.port}`;
+          cb.addEventListener('change', () => assessNow());
+          listBox.appendChild(BMUtil.el('label', { style: 'display:flex;align-items:center;gap:4px;font-size:12px' }, [
+            cb,
+            BMUtil.el('span', { class: 'mono', text: `${node.label || endpoint} (${endpoint})` })
+          ]));
+        }
+        rpcUseCb.addEventListener('change', () => {
+          listBox.style.opacity = rpcUseCb.checked ? '1' : '0.45';
+          for (const cb of rpcNodeChecks.values()) cb.disabled = !rpcUseCb.checked;
+          assessNow();
+        });
+        rpcRow.appendChild(useLabel);
+        rpcRow.appendChild(listBox);
+      }
       // populate mmproj candidates when a model is picked
       const refreshMmproj = async () => {
         if (!mmprojSel) return;
@@ -463,18 +652,25 @@ const ServersView = (() => {
 
       // assessment box
       const assessBox = BMUtil.el('div', { class: 'assess-box assess-ok' });
-      const assessNow = async () => {
+      assessNow = async () => {
         const model = models.find(m => m.path === modelSel.value);
         if (!model) { assessBox.className = 'assess-box assess-ok'; assessBox.textContent = 'Select a model to see the pre-load memory assessment.'; return; }
         try {
+          const selectedRpcNodes = rpcUseCb && rpcUseCb.checked
+            ? rpcEnabledNodes.filter(n => { const cb = rpcNodeChecks.get(n.id); return !cb || cb.checked; })
+            : [];
           const assessOpts = {
             kvCacheType: inputs.kvCacheType ? inputs.kvCacheType.value : 'f16',
-            flashAttention: !!(inputs.flashAttention && inputs.flashAttention.checked)
+            flashAttention: !!(inputs.flashAttention && inputs.flashAttention.checked),
+            rpcVramBytes: selectedRpcNodes.reduce((a, n) => a + (Number(n.reportedVramMb) || 0) * 1024 * 1024, 0)
           };
           const { estimate, verdict } = await window.Bridge.library.assess(model.path, Number(inputs.contextLength.value) || 8192, Number(inputs.parallelSlots.value) || 1, assessOpts);
           assessBox.className = `assess-box assess-${verdict.level}`;
           assessBox.innerHTML = '';
           assessBox.appendChild(BMUtil.el('strong', { text: `${verdict.level === 'ok' ? '✓ Fits comfortably' : verdict.level === 'caution' ? '◔ Heavier load' : verdict.level === 'warning' ? '⚠ High memory pressure' : '⚠ Likely to fail'} — estimated ${BMUtil.formatBytes(verdict.need)} (free: ${BMUtil.formatBytes(verdict.free)})` }));
+          if (verdict.rpcVramBytes > 0) {
+            assessBox.appendChild(BMUtil.el('div', { class: 'small', text: `Cluster pool: +${BMUtil.formatBytes(verdict.rpcVramBytes)} RPC worker VRAM included (combined free ${BMUtil.formatBytes(verdict.combinedFreeBytes ?? verdict.free)}, total ${BMUtil.formatBytes(verdict.combinedTotalBytes || 0)}).` }));
+          }
           if (estimate && estimate.kvSavingsPct != null) {
             assessBox.appendChild(BMUtil.el('div', { class: 'small', text: estimate.kvCacheType === 'f16' ? 'KV cache is f16 (baseline).' : `KV cache ${estimate.kvCacheType}: ${BMUtil.formatBytes(estimate.kvBytes)} (${estimate.kvSavingsPct}% smaller than f16 ${BMUtil.formatBytes(estimate.kvBytesF16)}).` }));
           }
@@ -510,6 +706,7 @@ const ServersView = (() => {
       form.appendChild(agentPresetRow);
       form.appendChild(paramsGrid);
       form.appendChild(gpuRow);
+      form.appendChild(rpcRow);
       form.appendChild(netGrid);
       form.appendChild(assessBox);
       const attachNote = BMUtil.el('p', { class: 'dim small', style: 'display:none', text: 'This engine runs its own server and manages model loading and runtime settings itself — Black Mirror only attaches to it, so the launch parameters do not apply and nothing in the engine is started, stopped, loaded or unloaded.' });
@@ -528,7 +725,14 @@ const ServersView = (() => {
         }
         // Attach engines: the parameter controls are not shown for them, so
         // the engine's own defaults apply instead of the hidden fields' values.
-        if ((usable.find(e => e.id === engineSel.value) || {}).lifecycle === 'attach') delete params.thinkingMode;
+        const selectedEngine = usable.find(e => e.id === engineSel.value) || {};
+        if (selectedEngine.lifecycle === 'attach') delete params.thinkingMode;
+        if (selectedEngine.lifecycle !== 'attach' && rpcUseCb && rpcUseCb.checked) {
+          const ids = rpcEnabledNodes
+            .filter(n => { const cb = rpcNodeChecks.get(n.id); return cb && cb.checked; })
+            .map(n => n.id);
+          if (ids.length) params.rpcWorkerIds = ids;
+        }
         try {
           const model = modelSel.value === '__none__' ? null : modelSel.value;
           const s = await window.Bridge.servers.start({

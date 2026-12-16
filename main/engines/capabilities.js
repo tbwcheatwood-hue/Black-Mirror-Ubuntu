@@ -34,7 +34,8 @@ const LLAMA_HELP_FLAGS = [
   { flag: '--main-gpu', id: 'mainGpu', affects: 'server' },
   { flag: '--tensor-split', id: 'tensorSplit', affects: 'server' },
   { flag: '--split-mode', id: 'splitMode', affects: 'server' },
-  { flag: '--device', id: 'gpuDevices', affects: 'server' }
+  { flag: '--device', id: 'gpuDevices', affects: 'server' },
+  { flag: '--rpc', id: 'rpc', affects: 'server' }
 ];
 
 function probe(exe, opts = {}) {
@@ -115,6 +116,7 @@ function summarize(descriptor, caps) {
     flashAttention: !!caps.helpFlags.flashAttention,
     cpuMoeOffload: !!caps.helpFlags.cpuMoeLayers,
     parallelSlots: !!caps.helpFlags.parallelSlots,
+    rpcWorkers: !!caps.helpFlags.rpc,
     devices: caps.devices,
     note: caps.devices.length ? `detected devices: ${caps.devices.map(d => d.description).join('; ')}` : null
   };

@@ -76,6 +76,37 @@ function ensureMcpBridge(bridge) {
 
 ensureMcpBridge(window.Bridge);
 
+/**
+ * Uniform RPC cluster surface across Electron, live HTTP and mock bridges.
+ * Older bridges without cluster methods fall back to an empty registry.
+ */
+function ensureClusterBridge(bridge) {
+  if (!bridge) return bridge;
+  if (!bridge.cluster || typeof bridge.cluster !== 'object') {
+    try {
+      bridge.cluster = {
+        listNodes: async () => ({ nodes: [], totalVramBytes: 0, enabledEndpoints: '' }),
+        addNode: async () => { throw new Error('RPC cluster is not available'); },
+        updateNode: async () => { throw new Error('RPC cluster is not available'); },
+        removeNode: async () => false,
+        setEnabled: async () => { throw new Error('RPC cluster is not available'); },
+        testNode: async () => ({ ok: false, error: 'RPC cluster is not available' })
+      };
+    } catch (_) { /* frozen bridge without cluster support */ }
+    return bridge;
+  }
+  const cluster = bridge.cluster;
+  if (typeof cluster.listNodes !== 'function') cluster.listNodes = async () => ({ nodes: [], totalVramBytes: 0, enabledEndpoints: '' });
+  if (typeof cluster.addNode !== 'function') cluster.addNode = async () => { throw new Error('RPC cluster is not available'); };
+  if (typeof cluster.updateNode !== 'function') cluster.updateNode = async () => { throw new Error('RPC cluster is not available'); };
+  if (typeof cluster.removeNode !== 'function') cluster.removeNode = async () => false;
+  if (typeof cluster.setEnabled !== 'function') cluster.setEnabled = async () => { throw new Error('RPC cluster is not available'); };
+  if (typeof cluster.testNode !== 'function') cluster.testNode = async () => ({ ok: false, error: 'RPC cluster is not available' });
+  return bridge;
+}
+
+ensureClusterBridge(window.Bridge);
+
 if (window.LiveWeb && typeof window.addEventListener === 'function') {
   window.addEventListener('beforeunload', () => {
     if (window.Bridge && typeof window.Bridge.dispose === 'function') window.Bridge.dispose();

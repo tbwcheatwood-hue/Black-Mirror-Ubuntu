@@ -27,6 +27,12 @@ const BPW = {
 const KV_BITS = { f16: 16, bf16: 16, q8_0: 8.5, q4_0: 4.5 };
 const KV_BYTES = Object.fromEntries(Object.entries(KV_BITS).map(([k, bits]) => [k, bits / 8]));
 
+function rpcVramBytesFromOpts(opts) {
+  const raw = opts && (opts.rpcVramBytes !== undefined ? opts.rpcVramBytes : opts.clusterVramBytes);
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
 function bitsPerWeight(quant) {
   if (!quant) return null;
   // Normalize "mostly q4_K_M", "Q4_K_M", "q4-k-m" → "Q4_K_M"
@@ -86,6 +92,7 @@ function estimateMemory(model, opts = {}) {
     : null;
   const rawMmproj = Number(opts.mmprojBytes);
   const mmproj = Number.isFinite(rawMmproj) && rawMmproj > 0 ? rawMmproj : 0;
+  const rpcVramBytes = rpcVramBytesFromOpts(opts);
   return {
     weightsBytes: weights + mmproj,
     kvBytes: kv,
@@ -99,6 +106,8 @@ function estimateMemory(model, opts = {}) {
     mmprojBytes: mmproj,
     totalBytes: weights + mmproj + kv + overhead,
     totalBytesMax: weights + mmproj + kv * (isMoE ? 1.05 : 1.0) + overhead * 1.1,
+    rpcVramBytes,
+    clusterVramBytes: rpcVramBytes,
     uncertainty: 'weights from file size (±2%), KV from architecture math (±5%), compute buffer from a 0.5–2 GB documented allowance (±30%) — ESTIMATES, not measurements',
     paramCountEstimate,
     kvPerTokenBytes: kvPerTokenPerLayer,
@@ -115,14 +124,17 @@ function estimateMemory(model, opts = {}) {
  * measurement and never blocks the user.
  */
 function maxContextForMemory(model, availableBytes, opts = {}) {
-  const budget = Number(availableBytes);
-  if (!Number.isFinite(budget) || budget <= 0) return null;
+  const localBudget = Number(availableBytes);
+  const rpcVramBytes = rpcVramBytesFromOpts(opts);
+  if (!Number.isFinite(localBudget) || localBudget < 0) return null;
+  const budget = localBudget + rpcVramBytes;
+  if (budget <= 0) return null;
   const ctxTrain = Math.max(1, Number(opts.ctxTrain || model.ctxTrain || 131072));
   const kvCacheType = KV_BYTES[opts.kvCacheType] ? opts.kvCacheType : 'f16';
   const slots = Math.max(1, Number(opts.parallelSlots) || 1);
   const mmprojBytes = opts.mmprojBytes || 0;
   const fits = ctx => {
-    const est = estimateMemory({ ...model, ctxTrain }, { contextLength: ctx, kvCacheType, mmprojBytes });
+    const est = estimateMemory({ ...model, ctxTrain }, { contextLength: ctx, kvCacheType, mmprojBytes, rpcVramBytes });
     const needed = est.weightsBytes + est.kvBytes * slots + est.computeBufBytes;
     return needed <= budget;
   };
@@ -152,26 +164,37 @@ function assess(model, memory, avail, contextLength, parallelSlots = 1, opts = {
   // graph overhead. Use the same estimate model as maxContextForMemory().
   const slots = Math.max(1, Number(parallelSlots) || 1);
   const need = memory.weightsBytes + memory.kvBytes * slots + memory.computeBufBytes;
-  const free = avail.freeBytes ?? avail.totalBytes ?? 0;
-  const ratio = avail.totalBytes ? need / avail.totalBytes : null;
+  const localFree = avail.freeBytes ?? avail.totalBytes ?? 0;
+  const localTotal = avail.totalBytes ?? 0;
+  // RPC worker VRAM extends the pool available to the model. Local RAM/VRAM
+  // remains the host budget; remote capacity is added on top for fit checks.
+  const rpcVramBytes = rpcVramBytesFromOpts(opts) || Number(memory.rpcVramBytes) || 0;
+  const free = localFree + rpcVramBytes;
+  const combinedTotal = localTotal + rpcVramBytes;
+  const ratio = combinedTotal ? need / combinedTotal : null;
   const kvCacheType = (opts && opts.kvCacheType) || memory.kvCacheType || 'f16';
   const requestedCtx = Number(contextLength) || 0;
-  const maxContextTokens = maxContextForMemory(model, free, {
+  const maxContextTokens = maxContextForMemory(model, localFree, {
     kvCacheType,
     parallelSlots,
-    mmprojBytes: memory.mmprojBytes || 0
+    mmprojBytes: memory.mmprojBytes || 0,
+    rpcVramBytes
   });
   const ctxTrain = model.ctxTrain || null;
+
+  if (rpcVramBytes > 0) {
+    notes.push(`Cluster pool: ${fmtGB(rpcVramBytes)} of enabled RPC worker VRAM is included in the available budget (combined ${fmtGB(free)} free, ${fmtGB(combinedTotal)} total).`);
+  }
 
   if (free && need > free * 0.95) {
     level = 'danger';
     notes.push(`Estimated ${fmtGB(need)} needed but only ${fmtGB(free)} is free. Loading will very likely fail or push the system into heavy paging.`);
   } else if (ratio !== null && ratio > 0.85) {
     level = 'warning';
-    notes.push(`Estimated ${fmtGB(need)} is above 85% of total RAM (${fmtGB(avail.totalBytes)}). The system may become unresponsive under load.`);
+    notes.push(`Estimated ${fmtGB(need)} is above 85% of the combined memory pool (${fmtGB(combinedTotal)}${rpcVramBytes > 0 ? ' including RPC worker VRAM' : ''}). The system may become unresponsive under load.`);
   } else if (ratio !== null && ratio > 0.7) {
     level = 'caution';
-    notes.push(`Estimated ${fmtGB(need)} is a large share of your ${fmtGB(avail.totalBytes)} RAM. Close other heavy applications before loading.`);
+    notes.push(`Estimated ${fmtGB(need)} is a large share of the combined memory pool (${fmtGB(combinedTotal)}${rpcVramBytes > 0 ? ' including RPC worker VRAM' : ''}). Close other heavy applications before loading.`);
   }
 
   if (maxContextTokens != null && requestedCtx > maxContextTokens) {
@@ -185,10 +208,11 @@ function assess(model, memory, avail, contextLength, parallelSlots = 1, opts = {
   // Windows commit headroom: a load that fits physical RAM can still fail or
   // force pagefile growth when the commit charge is near its limit.
   if (avail.commitFreeBytes != null) {
-    if (need > avail.commitFreeBytes) {
+    const commitHeadroom = avail.commitFreeBytes + rpcVramBytes;
+    if (need > commitHeadroom) {
       if (level === 'ok') level = 'warning';
       notes.push(`Estimated ${fmtGB(need)} exceeds the remaining Windows commit charge headroom (${fmtGB(avail.commitFreeBytes)} of commit limit free). The load may fail or grow the pagefile.`);
-    } else if (need > avail.commitFreeBytes * 0.9 && level === 'ok') {
+    } else if (need > commitHeadroom * 0.9 && level === 'ok') {
       level = 'caution';
       notes.push(`Loading will consume most of the remaining commit charge headroom (${fmtGB(avail.commitFreeBytes)} free of the commit limit).`);
     }
@@ -201,6 +225,12 @@ function assess(model, memory, avail, contextLength, parallelSlots = 1, opts = {
   }
   return {
     level, need, free, notes,
+    localFreeBytes: localFree,
+    localTotalBytes: localTotal,
+    rpcVramBytes,
+    clusterVramBytes: rpcVramBytes,
+    combinedFreeBytes: free,
+    combinedTotalBytes: combinedTotal,
     fitsProbably: level !== 'danger',
     maxContextTokens,
     maxContextCeiling: maxContextTokens,
@@ -218,4 +248,4 @@ function fmtGB(b) {
   return (b / (1024 ** 3)).toFixed(1) + ' GB';
 }
 
-module.exports = { BPW, KV_BITS, KV_BYTES, bitsPerWeight, estimateMemory, maxContextForMemory, assess, kvBytesPerTokenPerLayer };
+module.exports = { BPW, KV_BITS, KV_BYTES, rpcVramBytesFromOpts, bitsPerWeight, estimateMemory, maxContextForMemory, assess, kvBytesPerTokenPerLayer };
