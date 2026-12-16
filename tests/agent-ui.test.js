@@ -100,10 +100,25 @@ describe('MCP bridge settings persistence', () => {
   test('normalizes defaults and clamps the agent step cap', () => {
     assert.deepEqual(normalizeBridgeSettings({}), {
       bridgeUrl: DEFAULT_BRIDGE_URL,
+      bridgeToken: null,
+      bridgeRefreshToken: null,
+      bridgeClientId: null,
+      bridgeClientSecret: null,
       maxAgentSteps: DEFAULT_MAX_AGENT_STEPS
     });
-    assert.deepEqual(normalizeBridgeSettings({ bridgeUrl: ' http://127.0.0.1:9999/mcp ', maxAgentSteps: '7' }), {
+    assert.deepEqual(normalizeBridgeSettings({
+      bridgeUrl: ' http://127.0.0.1:9999/mcp ',
+      bridgeToken: ' tok ',
+      bridgeRefreshToken: ' refresh ',
+      bridgeClientId: ' client ',
+      bridgeClientSecret: ' secret ',
+      maxAgentSteps: '7'
+    }), {
       bridgeUrl: 'http://127.0.0.1:9999/mcp',
+      bridgeToken: 'tok',
+      bridgeRefreshToken: 'refresh',
+      bridgeClientId: 'client',
+      bridgeClientSecret: 'secret',
       maxAgentSteps: 7
     });
     assert.equal(normalizeBridgeSettings({ maxAgentSteps: 0 }).maxAgentSteps, 1);
@@ -115,20 +130,43 @@ describe('MCP bridge settings persistence', () => {
     assert.throws(() => normalizeBridgeSettings({ bridgeUrl: 'ftp://127.0.0.1/mcp' }), /http:\/\/ or https:\/\//);
   });
 
-  test('saves bridgeUrl and maxAgentSteps through the settings bridge', async () => {
+  test('saves bridgeUrl, token and maxAgentSteps through the settings bridge', async () => {
     const calls = [];
     const bridge = {
       setConfig: async (key, value) => { calls.push([key, value]); return value; }
     };
     const saved = await saveBridgeSettings(bridge, {
-      bridgeUrl: 'http://127.0.0.1:8765/mcp',
+      bridgeUrl: 'http://127.0.0.1:8790/mcp',
+      bridgeToken: ' tok ',
+      bridgeRefreshToken: ' refresh ',
+      bridgeClientId: ' client ',
+      bridgeClientSecret: ' secret ',
       maxAgentSteps: 9
     });
-    assert.deepEqual(saved, { bridgeUrl: 'http://127.0.0.1:8765/mcp', maxAgentSteps: 9 });
+    assert.deepEqual(saved, {
+      bridgeUrl: 'http://127.0.0.1:8790/mcp',
+      bridgeToken: 'tok',
+      bridgeRefreshToken: 'refresh',
+      bridgeClientId: 'client',
+      bridgeClientSecret: 'secret',
+      maxAgentSteps: 9
+    });
     assert.deepEqual(calls, [
-      ['mcp.bridgeUrl', 'http://127.0.0.1:8765/mcp'],
+      ['mcp.bridgeUrl', 'http://127.0.0.1:8790/mcp'],
+      ['mcp.bridgeToken', 'tok'],
+      ['mcp.bridgeRefreshToken', 'refresh'],
+      ['mcp.bridgeClientId', 'client'],
+      ['mcp.bridgeClientSecret', 'secret'],
       ['mcp.maxAgentSteps', 9]
     ]);
+  });
+
+  test('clears an empty bridge token instead of storing a blank string', async () => {
+    const calls = [];
+    const bridge = { setConfig: async (key, value) => { calls.push([key, value]); return value; } };
+    const saved = await saveBridgeSettings(bridge, { bridgeToken: '   ' });
+    assert.equal(saved.bridgeToken, null);
+    assert.deepEqual(calls[1], ['mcp.bridgeToken', null]);
   });
 
   test('fails clearly when the settings bridge is unavailable', async () => {

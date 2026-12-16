@@ -27,7 +27,7 @@ function ensureMcpBridge(bridge) {
     toolCount: 0,
     serverName: null,
     lastError: null,
-    url: 'http://127.0.0.1:8765/mcp'
+    url: 'http://127.0.0.1:8790/mcp'
   });
 
   if (typeof mcp.status !== 'function') {
@@ -37,9 +37,14 @@ function ensureMcpBridge(bridge) {
     };
   }
   if (typeof mcp.connect !== 'function') {
-    mcp.connect = async (url) => {
-      if (isHttp) return bridge._rpc('mcp:connect', [url]);
+    mcp.connect = async (url, token) => {
+      if (isHttp) return bridge._rpc('mcp:connect', [url, token]);
       return mcp.status();
+    };
+  }
+  if (typeof mcp.oauthConnect !== 'function') {
+    mcp.oauthConnect = async () => {
+      throw new Error('OAuth bridge login is only available in the desktop app');
     };
   }
   if (typeof mcp.disconnect !== 'function') {
@@ -55,13 +60,17 @@ function ensureMcpBridge(bridge) {
     };
   }
 
-  const originalCallTool = typeof mcp.callTool === 'function' ? mcp.callTool.bind(mcp) : null;
-  mcp.callTool = async (name, args, opts) => {
-    if (isHttp) return bridge._rpc('mcp:callTool', [name, args, opts]);
-    if (originalCallTool) return originalCallTool(name, args, opts);
-    if (isMock) throw new Error('MCP tools are not available in preview mode');
-    throw new Error('MCP tool execution is not available');
-  };
+  if (isHttp || isMock || typeof mcp.callTool !== 'function') {
+    const originalCallTool = typeof mcp.callTool === 'function' ? mcp.callTool.bind(mcp) : null;
+    try {
+      mcp.callTool = async (name, args, opts) => {
+        if (isHttp) return bridge._rpc('mcp:callTool', [name, args, opts]);
+        if (originalCallTool) return originalCallTool(name, args, opts);
+        if (isMock) throw new Error('MCP tools are not available in preview mode');
+        throw new Error('MCP tool execution is not available');
+      };
+    } catch (_) { /* frozen Electron bridge already provides callTool */ }
+  }
   return bridge;
 }
 

@@ -3,7 +3,7 @@
  * MCP bridge client.
  *
  * Connects Black Mirror to an already-running MCP server (by default the
- * local tim-mcp-bridge at http://127.0.0.1:8765/mcp). This module is a pure
+ * local tim-mcp-bridge at http://127.0.0.1:8790/mcp). This module is a pure
  * client: it never spawns, stops or reconfigures the server.
  *
  * Transport order:
@@ -17,9 +17,10 @@ const {
 } = require('@modelcontextprotocol/client');
 const { sanitizeToolName, translateTools } = require('./schema');
 
-const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8765/mcp';
+const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790/mcp';
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
+const TOKEN_REFRESH_SKEW_MS = 60 * 1000;
 const CLIENT_INFO = { name: 'black-mirror', version: '1.2.2' };
 
 function isPlainObject(value) {
@@ -56,6 +57,13 @@ function isMethodNotFound(error) {
   if (!error) return false;
   if (error.code === -32601) return true;
   return /method not found|not implemented/i.test(String(error.message || ''));
+}
+
+function isAuthError(error) {
+  if (!error) return false;
+  const code = String(error.code == null ? '' : error.code);
+  if (code === '401' || code === '-32001') return true;
+  return /unauthorized|invalid_token|bearer token|401/i.test(String(error.message || ''));
 }
 
 /** Convert an MCP tools/call result into plain text for the model. */
@@ -121,6 +129,12 @@ class McpBridgeClient {
     this._connecting = false;
     this._connectPromise = null;
     this._url = this._configuredUrl();
+    this._token = '';
+    this._refreshToken = '';
+    this._clientId = '';
+    this._clientSecret = '';
+    this._tokenExpiresAt = 0;
+    this._refreshPromise = null;
     this._tools = [];
     this._toolNameMap = new Map();
     this._serverName = null;
@@ -143,13 +157,114 @@ class McpBridgeClient {
     return normalizeUrl(this._configGet('mcp.bridgeUrl', DEFAULT_BRIDGE_URL));
   }
 
+  _configuredToken() {
+    const value = this._configGet('mcp.bridgeToken', '');
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  _configuredAuth() {
+    const refreshToken = this._configGet('mcp.bridgeRefreshToken', '');
+    const clientId = this._configGet('mcp.bridgeClientId', '');
+    const clientSecret = this._configGet('mcp.bridgeClientSecret', '');
+    return {
+      token: this._configuredToken(),
+      refreshToken: typeof refreshToken === 'string' ? refreshToken.trim() : '',
+      clientId: typeof clientId === 'string' ? clientId.trim() : '',
+      clientSecret: typeof clientSecret === 'string' ? clientSecret : ''
+    };
+  }
+
+  _applyConfiguredAuth() {
+    const auth = this._configuredAuth();
+    this._refreshToken = auth.refreshToken;
+    this._clientId = auth.clientId;
+    this._clientSecret = auth.clientSecret;
+    return auth;
+  }
+
+  _tokenEndpoint(url) {
+    try { return new URL('/token', url).href; } catch (_) { return ''; }
+  }
+
+  _persistAuth() {
+    const values = {
+      bridgeToken: this._token || null,
+      bridgeRefreshToken: this._refreshToken || null
+    };
+    if (this.config && typeof this.config.set === 'function') {
+      for (const [key, value] of Object.entries(values)) {
+        try { this.config.set(`mcp.${key}`, value); } catch (_) { /* config persistence is best-effort */ }
+      }
+    } else if (this.config && this.config.mcp) {
+      Object.assign(this.config.mcp, values);
+    }
+  }
+
+  _needsRefresh() {
+    return !!this._refreshToken && !!this._token && this._tokenExpiresAt > 0
+      && this._tokenExpiresAt <= Date.now() + TOKEN_REFRESH_SKEW_MS;
+  }
+
+  async _refreshAccessToken() {
+    if (this._refreshPromise) return this._refreshPromise;
+    if (!this._refreshToken) throw new Error('Bridge access token expired and no refresh token is configured');
+    const endpoint = this._tokenEndpoint(this._url);
+    if (!endpoint) throw new Error('Cannot derive the bridge token endpoint');
+    const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: this._refreshToken });
+    if (this._clientId) body.set('client_id', this._clientId);
+    if (this._clientSecret) body.set('client_secret', this._clientSecret);
+    const fetchFn = this.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+    if (!fetchFn) throw new Error('No fetch implementation is available for token refresh');
+    this._refreshPromise = (async () => {
+      const response = await withTimeout(
+        fetchFn(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body
+        }),
+        this.timeoutMs,
+        'MCP token refresh'
+      );
+      let payload = null;
+      try { payload = await response.json(); } catch (_) { payload = null; }
+      if (response && response.ok === false) {
+        const reason = payload && (payload.error_description || payload.error)
+          ? (payload.error_description || payload.error)
+          : `HTTP ${response.status}`;
+        throw new Error(`MCP token refresh failed: ${reason}`);
+      }
+      if (!payload || !payload.access_token) throw new Error('MCP token refresh failed: no access token returned');
+      this._token = payload.access_token;
+      if (payload.refresh_token) this._refreshToken = payload.refresh_token;
+      const expiresIn = Number(payload.expires_in);
+      this._tokenExpiresAt = Date.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn * 1000 : 3600 * 1000);
+      this._persistAuth();
+      this._emit('bridge', { status: 'token-refreshed', url: this._url });
+      return this._token;
+    })().finally(() => { this._refreshPromise = null; });
+    return this._refreshPromise;
+  }
+
   _emit(event, payload) {
     try { this.onEvent({ event, ...payload, ts: Date.now() }); } catch (_) { /* UI event failure is non-fatal */ }
   }
 
-  _transportOptions() {
+  _transportOptions(token) {
     const opts = {};
-    if (this.fetchImpl) opts.fetch = this.fetchImpl;
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (Object.keys(headers).length) {
+      const baseFetch = this.fetchImpl || (typeof fetch === 'function' ? fetch : null);
+      if (baseFetch) {
+        opts.fetch = (input, init = {}) => {
+          const merged = new Headers(init.headers || {});
+          for (const [key, value] of Object.entries(headers)) merged.set(key, value);
+          return baseFetch(input, { ...init, headers: merged });
+        };
+      }
+    } else if (this.fetchImpl) {
+      opts.fetch = this.fetchImpl;
+    }
     return opts;
   }
 
@@ -185,11 +300,11 @@ class McpBridgeClient {
     }
   }
 
-  async _connectWith(TransportClass, url) {
+  async _connectWith(TransportClass, url, token) {
     const client = new this.ClientClass(CLIENT_INFO);
     let transport = null;
     try {
-      transport = new TransportClass(new URL(url), this._transportOptions());
+      transport = new TransportClass(new URL(url), this._transportOptions(token));
       await withTimeout(
         client.connect(transport, { timeout: this.connectTimeoutMs }),
         this.connectTimeoutMs,
@@ -210,6 +325,7 @@ class McpBridgeClient {
       this._tools = tools;
       this._serverName = this._serverNameFrom(client);
       this._connected = true;
+      this._token = token || '';
       this._lastError = null;
       this._rebuildToolNameMap();
       this._emit('bridge', {
@@ -230,7 +346,19 @@ class McpBridgeClient {
     }
   }
 
-  async _doConnect(url) {
+  async _connectTransport(TransportClass, url, token) {
+    try {
+      return await this._connectWith(TransportClass, url, token);
+    } catch (error) {
+      if (isAuthError(error) && this._refreshToken) {
+        const refreshed = await this._refreshAccessToken();
+        return await this._connectWith(TransportClass, url, refreshed);
+      }
+      throw error;
+    }
+  }
+
+  async _doConnect(url, token) {
     const target = normalizeUrl(url || this._configuredUrl());
     this._url = target;
     this._connecting = true;
@@ -238,18 +366,19 @@ class McpBridgeClient {
     this._emit('bridge', { status: 'connecting', url: target });
     let streamError = null;
     try {
-      await this._connectWith(this.StreamableTransportClass, target);
+      await this._connectTransport(this.StreamableTransportClass, target, token);
       return this.getStatus();
     } catch (error) {
       streamError = error;
       await this._closeQuietly();
     }
     try {
-      await this._connectWith(this.SSETransportClass, target);
+      await this._connectTransport(this.SSETransportClass, target, this._token || token);
       return this.getStatus();
     } catch (error) {
       await this._closeQuietly();
       this._connected = false;
+      this._token = '';
       this._tools = [];
       this._toolNameMap.clear();
       this._serverName = null;
@@ -266,12 +395,28 @@ class McpBridgeClient {
   }
 
   /** Connect to the bridge. Idempotent and safe to call concurrently. */
-  async connect(url) {
+  async connect(url, token) {
+    const previousUrl = this._url;
     const target = normalizeUrl(url || this._configuredUrl());
-    if (this._connected && this._client && target === this._url) return this.getStatus();
-    if (this._connected && target !== this._url) await this.disconnect();
-    if (this._connectPromise) return this._connectPromise;
-    this._connectPromise = this._doConnect(target).finally(() => {
+    const configured = this._applyConfiguredAuth();
+    let nextToken = token === undefined
+      ? configured.token
+      : String(token == null ? '' : token).trim();
+    const needsRefresh = this._needsRefresh();
+    if (this._connected && this._client && target === previousUrl && nextToken === this._token && !needsRefresh) {
+      return this.getStatus();
+    }
+    if (this._connected && (target !== previousUrl || nextToken !== this._token || needsRefresh)) await this.disconnect();
+    this._url = target;
+    if (token === undefined && this._refreshToken && (!nextToken || needsRefresh)) {
+      try { nextToken = await this._refreshAccessToken(); } catch (error) { if (!nextToken) throw error; }
+    }
+    if (this._connectPromise) {
+      try { await this._connectPromise; } catch (_) { /* retry below */ }
+      if (this._connected && target === this._url && nextToken === this._token && !this._needsRefresh()) return this.getStatus();
+      if (this._connected) await this.disconnect();
+    }
+    this._connectPromise = this._doConnect(target, nextToken).finally(() => {
       this._connectPromise = null;
     });
     return this._connectPromise;
@@ -279,13 +424,33 @@ class McpBridgeClient {
 
   /** Close the MCP session. Never touches the external server process. */
   async disconnect() {
+    const pending = this._connectPromise;
     this._connected = false;
     this._connecting = false;
+    this._token = '';
+    this._tokenExpiresAt = 0;
     this._tools = [];
     this._toolNameMap.clear();
     this._serverName = null;
     this._lastError = null;
     await this._closeQuietly();
+    if (pending) {
+      try { await pending; } catch (_) { /* a cancelled connect is expected */ }
+      this._connected = false;
+      this._connecting = false;
+      this._token = '';
+      this._tokenExpiresAt = 0;
+      this._tools = [];
+      this._toolNameMap.clear();
+      this._serverName = null;
+      await this._closeQuietly();
+    }
+    const pendingRefresh = this._refreshPromise;
+    if (pendingRefresh) {
+      try { await pendingRefresh; } catch (_) { /* disconnect still clears the active token */ }
+      this._token = '';
+      this._tokenExpiresAt = 0;
+    }
     this._emit('bridge', { status: 'disconnected', url: this._url });
     return this.getStatus();
   }
@@ -293,10 +458,12 @@ class McpBridgeClient {
   getStatus() {
     return {
       connected: !!this._connected,
-      connecting: !!this._connecting,
+      connecting: !!this._connecting && !this._connected,
       url: this._url,
       toolCount: this._tools.length,
       serverName: this._serverName,
+      tokenConfigured: !!this._token,
+      refreshTokenConfigured: !!this._refreshToken,
       lastError: this._lastError
     };
   }
@@ -312,15 +479,31 @@ class McpBridgeClient {
       throw new Error(this._lastError || `tim-mcp-bridge is not reachable at ${this._url}`);
     }
     try {
-      const listed = await withTimeout(this._client.listTools(), this.timeoutMs, 'MCP tools/list');
-      this._tools = listed && Array.isArray(listed.tools) ? listed.tools.filter(t => t && t.name) : [];
-      this._rebuildToolNameMap();
-      return this._tools;
+      return await this._listToolsOnce();
     } catch (error) {
+      if (isAuthError(error) && this._refreshToken) {
+        try {
+          await this._refreshAccessToken();
+          await this.disconnect();
+          await this.connect();
+          return await this._listToolsOnce();
+        } catch (refreshError) {
+          this._lastError = `MCP tools/list failed: ${refreshError.message}`;
+          this._emit('bridge', { status: 'error', url: this._url, error: this._lastError });
+          throw refreshError;
+        }
+      }
       this._lastError = `MCP tools/list failed: ${error.message}`;
       this._emit('bridge', { status: 'error', url: this._url, error: this._lastError });
       throw error;
     }
+  }
+
+  async _listToolsOnce() {
+    const listed = await withTimeout(this._client.listTools(), this.timeoutMs, 'MCP tools/list');
+    this._tools = listed && Array.isArray(listed.tools) ? listed.tools.filter(t => t && t.name) : [];
+    this._rebuildToolNameMap();
+    return this._tools;
   }
 
   /** OpenAI-compatible tools array for the active MCP tools. */
@@ -333,6 +516,20 @@ class McpBridgeClient {
    * loop: `{ name, originalName, text, isError, raw }`.
    */
   async callTool(name, args, opts = {}) {
+    try {
+      return await this._callToolOnce(name, args, opts);
+    } catch (error) {
+      if (isAuthError(error) && this._refreshToken) {
+        await this._refreshAccessToken();
+        await this.disconnect();
+        await this.connect();
+        return this._callToolOnce(name, args, opts);
+      }
+      throw error;
+    }
+  }
+
+  async _callToolOnce(name, args, opts = {}) {
     if (!this._connected || !this._client) await this.connect();
     if (!this._connected || !this._client) {
       throw new Error(this._lastError || `tim-mcp-bridge is not reachable at ${this._url}`);

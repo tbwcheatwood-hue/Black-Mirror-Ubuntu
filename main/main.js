@@ -17,6 +17,7 @@ const { dispatch } = require('./core/rpc-dispatch');
 const { DaemonClient } = require('./daemon-client');
 const { CompatibilityLab } = require('./compatlab/lab');
 const { McpBridgeClient } = require('./mcp/client');
+const { oauthConnect } = require('./mcp/oauth');
 const { translateTools } = require('./mcp/schema');
 
 // Prevent a second app instance (duplicate managed inference processes).
@@ -30,6 +31,7 @@ let backend = null;
 let daemonClient = null;
 let daemonEventsStop = null;
 let bridgeMcp = null;
+let oauthConnectPromise = null;
 let logger = null;
 let rendererReady = false;
 const pendingEvents = [];
@@ -225,7 +227,30 @@ function registerIpc() {
   rpcHandle('mcp:refresh', 'mcp:refresh');
   rpcHandle('mcp:tools', 'mcp:tools');
   handle('mcp:status', () => bridgeMcp.getStatus());
-  handle('mcp:connect', url => bridgeMcp.connect(url));
+  handle('mcp:connect', (url, token) => bridgeMcp.connect(url, token));
+  handle('mcp:oauthConnect', () => {
+    if (oauthConnectPromise) return oauthConnectPromise;
+    oauthConnectPromise = (async () => {
+      const cfg = bridgeMcp.config;
+      const bridgeUrl = cfg && typeof cfg.get === 'function'
+        ? cfg.get('mcp.bridgeUrl', bridgeMcp.getStatus().url)
+        : bridgeMcp.getStatus().url;
+      const auth = await oauthConnect({
+        bridgeUrl,
+        openExternal: async target => { await shell.openExternal(target); },
+        logger
+      });
+      if (cfg && typeof cfg.set === 'function') {
+        cfg.set('mcp.bridgeToken', auth.accessToken);
+        cfg.set('mcp.bridgeRefreshToken', auth.refreshToken || null);
+        cfg.set('mcp.bridgeClientId', auth.clientId || null);
+        cfg.set('mcp.bridgeClientSecret', auth.clientSecret || null);
+      }
+      await bridgeMcp.disconnect();
+      return bridgeMcp.connect();
+    })().finally(() => { oauthConnectPromise = null; });
+    return oauthConnectPromise;
+  });
   handle('mcp:disconnect', () => bridgeMcp.disconnect());
   handle('mcp:listTools', async () => {
     const tools = await bridgeMcp.listTools();

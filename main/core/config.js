@@ -51,7 +51,11 @@ const DEFAULTS = {
   mcp: {
     servers: [],            // stdio/HTTP MCP servers (see main/mcp/manager.js)
     approvals: {},          // "Always Allow" tool approvals by OpenAI tool name
-    bridgeUrl: 'http://127.0.0.1:8765/mcp', // running tim-mcp-bridge endpoint
+    bridgeUrl: 'http://127.0.0.1:8790/mcp', // running tim-mcp-bridge endpoint
+    bridgeToken: null,      // optional bearer token for an OAuth-protected bridge
+    bridgeRefreshToken: null, // lets the client renew an expired access token
+    bridgeClientId: null,   // OAuth client that owns the refresh token
+    bridgeClientSecret: null,
     maxAgentSteps: 12       // safety cap for the agent tool loop
   },
   daemon: {
@@ -101,6 +105,21 @@ class Config {
       if (typeof this.store.data.mcp.bridgeUrl !== 'string' || !this.store.data.mcp.bridgeUrl.trim()) {
         this.store.data.mcp.bridgeUrl = DEFAULTS.mcp.bridgeUrl;
         changed = true;
+      } else if (this.store.data.mcp.bridgeUrl === 'http://127.0.0.1:8765/mcp') {
+        // The old default pointed at a port the HTTP bridge does not use.
+        this.store.data.mcp.bridgeUrl = DEFAULTS.mcp.bridgeUrl;
+        changed = true;
+      }
+      for (const key of ['bridgeToken', 'bridgeRefreshToken', 'bridgeClientId', 'bridgeClientSecret']) {
+        const value = this.store.data.mcp[key];
+        if (value !== undefined && value !== null && typeof value !== 'string') {
+          this.store.data.mcp[key] = null;
+          changed = true;
+        }
+        if (value === undefined) {
+          this.store.data.mcp[key] = null;
+          changed = true;
+        }
       }
       const steps = Number(this.store.data.mcp.maxAgentSteps);
       if (!Number.isInteger(steps) || steps < 1) {
