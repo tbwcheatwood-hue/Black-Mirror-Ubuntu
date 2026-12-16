@@ -62,6 +62,50 @@ function splitArgs(text) {
   return out;
 }
 
+const DRAFT_MAX_MIN = 1;
+const DRAFT_MAX_MAX = 256;
+const LORA_SCALE_MIN = 0;
+const LORA_SCALE_MAX = 2;
+
+function normalizeDraftMax(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(DRAFT_MAX_MAX, Math.max(DRAFT_MAX_MIN, Math.round(n)));
+}
+
+function clampLoraScale(value) {
+  if (value === undefined || value === null || value === '') return 1;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 1;
+  return Math.min(LORA_SCALE_MAX, Math.max(LORA_SCALE_MIN, Math.round(n * 1000) / 1000));
+}
+
+function formatLoraScale(scale) {
+  const n = Number(scale);
+  if (!Number.isFinite(n)) return '1';
+  return String(Number(n.toFixed(4)));
+}
+
+/** Normalize LoRA attachments to [{ path, scale }] with scales clamped 0..2. */
+function normalizeLoraAdapters(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const entry of value) {
+    let rawPath = null;
+    let rawScale = 1;
+    if (typeof entry === 'string') rawPath = entry;
+    else if (entry && typeof entry === 'object') {
+      rawPath = entry.path || entry.filePath || entry.file || entry.adapter || null;
+      rawScale = entry.scale;
+    }
+    const p = rawPath == null ? '' : String(rawPath).trim();
+    if (!p || p.includes('\u0000')) continue;
+    out.push({ path: p, scale: clampLoraScale(rawScale) });
+  }
+  return out;
+}
+
 /**
  * Parameter schema shared by all engines (used to build the Settings UI).
  * Each field: id, label, type, min, max, step, default, engineKey.
@@ -187,11 +231,14 @@ class LlamaCppAdapter {
     // receives tool definitions and emits OpenAI-format tool_calls. Enabled
     // by default; an explicit toolCalling:false keeps the legacy template.
     const toolCalling = p.toolCalling !== false;
+    // Agent Mode / tool calling is sensitive to truncated tool-call JSON, so
+    // speculative decoding is suppressed whenever either is active.
+    const speculativeSuppressed = toolCalling || p.agentMode === true || p.agentMode === 'on';
     // Default flags registered with a custom binary apply before explicit
     // profile flags, so a user's launch/profile parameters can override them.
     if (this.installed && this.installed.customDefaultFlags) {
       const defaults = splitArgs(this.installed.customDefaultFlags);
-      args.push(...(toolCalling ? stripSpeculativeFlags(defaults) : defaults));
+      args.push(...(speculativeSuppressed ? stripSpeculativeFlags(defaults) : defaults));
     }
     const jinja = toolCalling ? this._flag('jinja', '--jinja') : null;
     if (jinja) args.push(...jinja);
@@ -264,11 +311,27 @@ class LlamaCppAdapter {
       const mm = this._flag('mmproj', '--mmproj', p.mmprojPath);
       if (mm) args.push(...mm);
     }
+    // Speculative decoding (llama.cpp -md): only emitted when tool calling /
+    // Agent Mode is not active. Draft paths are passed verbatim as one arg.
+    if (!speculativeSuppressed && p.draftModelId) {
+      const draftPath = String(p.draftModelId).trim();
+      if (draftPath && !draftPath.includes('\u0000')) {
+        args.push('-md', draftPath);
+        const draftMax = normalizeDraftMax(p.draftMax);
+        if (draftMax != null) args.push('--draft-max', String(draftMax));
+      }
+    }
+    // LoRA adapters: --lora for scale 1, --lora-scaled <path>:<scale> otherwise.
+    const loras = normalizeLoraAdapters(p.loras || p.loraAdapters);
+    for (const lora of loras) {
+      if (lora.scale === 1) args.push('--lora', lora.path);
+      else args.push('--lora-scaled', `${lora.path}:${formatLoraScale(lora.scale)}`);
+    }
     if (p.extraArgs) {
       // Use the same quote-aware splitter as custom defaults so paths with
       // spaces survive (and no shell ever sees these arguments).
       const extra = splitArgs(p.extraArgs);
-      for (const a of (toolCalling ? stripSpeculativeFlags(extra) : extra)) args.push(a);
+      for (const a of (speculativeSuppressed ? stripSpeculativeFlags(extra) : extra)) args.push(a);
     }
     return args;
   }
@@ -550,4 +613,4 @@ function createAdapter(descriptor, installed, capabilities) {
   return new Cls(descriptor, installed, capabilities);
 }
 
-module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES, parseGpuDeviceIndices, gpuSelectionEnv, splitArgs };
+module.exports = { PARAM_SCHEMA, EngineError, LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, LmStudioAdapter, createAdapter, FAMILY_CLASSES, parseGpuDeviceIndices, gpuSelectionEnv, splitArgs, normalizeLoraAdapters, clampLoraScale, normalizeDraftMax };

@@ -338,8 +338,11 @@ const ServersView = (() => {
     form.appendChild(BMUtil.el('p', { class: 'dim small', text: 'The context length you set here is passed to the engine exactly as configured — Black Mirror never silently reduces it.' }));
 
     (async () => {
-      const [engines, models] = await Promise.all([window.Bridge.engines.status(), window.Bridge.library.list({ onlyValid: true })]);
+      const [engines, libraryEntries] = await Promise.all([window.Bridge.engines.status(), window.Bridge.library.list({ onlyValid: true })]);
       const usable = engines.filter(e => e.status === 'available');
+      const allEntries = Array.isArray(libraryEntries) ? libraryEntries : [];
+      const models = allEntries.filter(m => !m.kind || m.kind === 'model');
+      const loras = allEntries.filter(m => m.kind === 'lora');
 
       // engine select
       const engineSel = BMUtil.el('select');
@@ -352,6 +355,8 @@ const ServersView = (() => {
       const modelSel = BMUtil.el('select');
       let gpuRow = null;
       let agentPresetRow = null;
+      let draftRow = null;
+      let loraRow = null;
       const fillModels = async () => {
         modelSel.innerHTML = '';
         const eng = usable.find(e => e.id === engineSel.value);
@@ -364,6 +369,9 @@ const ServersView = (() => {
         attachNote.style.display = attach ? '' : 'none';
         if (gpuRow) gpuRow.style.display = attach ? 'none' : '';
         if (agentPresetRow) agentPresetRow.style.display = attach ? 'none' : '';
+        const isLlama = !!(eng && (eng.family === 'llama.cpp' || /llama/i.test(String(eng.id || ''))));
+        if (draftRow) draftRow.style.display = (attach || !isLlama) ? 'none' : '';
+        if (loraRow) loraRow.style.display = (attach || !isLlama) ? 'none' : '';
         if (attach || eng.family === 'ollama' || eng.family === 'lemonade') {
           try {
             const list = await window.Bridge.servers.engineModels(eng.id, attach ? { port: Number(portInput.value) } : undefined);
@@ -379,6 +387,7 @@ const ServersView = (() => {
             modelSel.appendChild(BMUtil.el('option', { value: m.path, text: `${m.name} · ${m.quant || '?'} · ${BMUtil.formatBytes(m.splitTotalBytes || m.sizeBytes)}${splitTag}` }));
           }
         }
+        if (draftRow) { refreshDrafts(); updateDraftState(); }
         assessNow();
       };
       engineSel.addEventListener('change', fillModels);
@@ -436,6 +445,82 @@ const ServersView = (() => {
       });
       gpuRow.appendChild(autoGpuBtn);
       gpuRow.appendChild(gpuInfo);
+
+      // Speculative decoding draft model (-md): only smaller base GGUFs are offered.
+      const draftSel = BMUtil.el('select', { id: 'draft-model-select', 'aria-label': 'Draft model' });
+      const draftMaxInput = BMUtil.el('input', { type: 'number', min: 1, max: 256, step: 1, placeholder: 'engine default', value: '' });
+      const draftNote = BMUtil.el('span', { class: 'dim small' });
+      const refreshDrafts = () => {
+        const base = models.find(m => m.path === modelSel.value);
+        const baseSize = base ? Number(base.splitTotalBytes || base.sizeBytes) : NaN;
+        const prev = draftSel.value;
+        draftSel.innerHTML = '';
+        draftSel.appendChild(BMUtil.el('option', { value: '', text: 'none (off)' }));
+        for (const m of models) {
+          if (base && m.path === base.path) continue;
+          const size = Number(m.splitTotalBytes || m.sizeBytes);
+          if (Number.isFinite(baseSize) && baseSize > 0 && (!Number.isFinite(size) || size >= baseSize)) continue;
+          draftSel.appendChild(BMUtil.el('option', { value: m.path, text: `${m.name || m.fileName} · ${m.quant || '?'} · ${BMUtil.formatBytes(size)}` }));
+        }
+        if (prev && Array.from(draftSel.options).some(o => o.value === prev)) draftSel.value = prev;
+        else draftSel.value = '';
+      };
+      const updateDraftState = () => {
+        const toolOn = !!(inputs.toolCalling && inputs.toolCalling.checked);
+        draftSel.disabled = toolOn;
+        draftMaxInput.disabled = toolOn;
+        draftNote.textContent = toolOn
+          ? 'Speculative decoding is suppressed while tool calling / Agent Mode is enabled.'
+          : 'Draft decoding only pairs smaller GGUFs and runs when tool calling is off.';
+      };
+      draftRow = BMUtil.el('div', { class: 'draft-lora-row', style: 'display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin:8px 0' }, [
+        BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Draft model (speculative decoding, -md)' }), draftSel]),
+        BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Draft max (--draft-max)' }), draftMaxInput]),
+        draftNote
+      ]);
+      if (inputs.toolCalling) inputs.toolCalling.addEventListener('change', updateDraftState);
+      modelSel.addEventListener('change', refreshDrafts);
+
+      // LoRA adapter attachments with per-adapter scale sliders (0.0 - 2.0).
+      const loraList = BMUtil.el('div', { class: 'lora-list' });
+      const loraRows = [];
+      const addLoraRow = (initialPath, initialScale) => {
+        if (!loras.length) return;
+        const sel = BMUtil.el('select', { 'aria-label': 'LoRA adapter' });
+        sel.appendChild(BMUtil.el('option', { value: '', text: 'choose LoRA adapter…' }));
+        for (const l of loras) {
+          sel.appendChild(BMUtil.el('option', { value: l.path, text: `${l.fileName || l.name} · ${BMUtil.formatBytes(l.sizeBytes)}` }));
+        }
+        if (initialPath) sel.value = initialPath;
+        const range = BMUtil.el('input', { type: 'range', min: '0', max: '2', step: '0.05', value: String(initialScale == null ? 1 : initialScale), 'aria-label': 'LoRA scale' });
+        const val = BMUtil.el('span', { class: 'mono small', text: Number(range.value).toFixed(2) });
+        range.addEventListener('input', () => { val.textContent = Number(range.value).toFixed(2); });
+        const row = BMUtil.el('div', { class: 'lora-row', style: 'display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap' }, [
+          sel, range, val,
+          BMUtil.el('button', {
+            class: 'btn btn-ghost btn-sm', text: '✕', title: 'Remove LoRA adapter',
+            onclick: () => {
+              const i = loraRows.findIndex(r => r.row === row);
+              if (i >= 0) loraRows.splice(i, 1);
+              row.remove();
+            }
+          })
+        ]);
+        loraList.appendChild(row);
+        loraRows.push({ row, sel, range });
+      };
+      const addLoraBtn = BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '＋ Add LoRA adapter', onclick: () => addLoraRow('', 1) });
+      if (!loras.length) addLoraBtn.disabled = true;
+      loraRow = BMUtil.el('div', { class: 'lora-section', style: 'margin:8px 0' }, [
+        BMUtil.el('div', { class: 'small dim', text: 'LoRA adapters (hot-swapped at launch; scale 0.0–2.0)' }),
+        loraList,
+        BMUtil.el('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px' }, [
+          addLoraBtn,
+          loras.length ? null : BMUtil.el('span', { class: 'dim small', text: 'No LoRA adapters indexed. Scan a folder containing LoRA .gguf files.' })
+        ])
+      ]);
+      if (loras.length) addLoraRow('', 1);
+
       // populate mmproj candidates when a model is picked
       const refreshMmproj = async () => {
         if (!mmprojSel) return;
@@ -510,6 +595,8 @@ const ServersView = (() => {
       form.appendChild(agentPresetRow);
       form.appendChild(paramsGrid);
       form.appendChild(gpuRow);
+      form.appendChild(draftRow);
+      form.appendChild(loraRow);
       form.appendChild(netGrid);
       form.appendChild(assessBox);
       const attachNote = BMUtil.el('p', { class: 'dim small', style: 'display:none', text: 'This engine runs its own server and manages model loading and runtime settings itself — Black Mirror only attaches to it, so the launch parameters do not apply and nothing in the engine is started, stopped, loaded or unloaded.' });
@@ -526,9 +613,21 @@ const ServersView = (() => {
           const v = inputs[f.id];
           params[f.id] = f.type === 'bool' ? v.checked : (f.type === 'int' || f.type === 'float' ? Number(v.value) : v.value);
         }
+        const chosenEngine = usable.find(e => e.id === engineSel.value) || {};
+        const chosenFamily = String(chosenEngine.family || '');
         // Attach engines: the parameter controls are not shown for them, so
         // the engine's own defaults apply instead of the hidden fields' values.
-        if ((usable.find(e => e.id === engineSel.value) || {}).lifecycle === 'attach') delete params.thinkingMode;
+        if (chosenEngine.lifecycle === 'attach') delete params.thinkingMode;
+        if (chosenFamily === 'llama.cpp') {
+          if (draftSel.value) {
+            params.draftModelId = draftSel.value;
+            if (draftMaxInput.value !== '') params.draftMax = Number(draftMaxInput.value);
+          }
+          const chosenLoras = loraRows
+            .map(r => ({ path: r.sel.value, scale: Number(r.range.value) }))
+            .filter(x => x.path);
+          if (chosenLoras.length) params.loras = chosenLoras;
+        }
         try {
           const model = modelSel.value === '__none__' ? null : modelSel.value;
           const s = await window.Bridge.servers.start({
