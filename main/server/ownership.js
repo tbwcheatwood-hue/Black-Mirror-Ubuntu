@@ -85,9 +85,26 @@ function _splitWinCmdline(cmd) {
   return out;
 }
 
-/** Quick liveness probe. */
+/** Quick liveness probe. Zombies answer signal 0 but are not running. */
 function isAlive(pid) {
-  try { process.kill(Number(pid), 0); return true; } catch (e) { return e.code === 'EPERM'; }
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+  if (process.platform !== 'win32') {
+    const stat = _readProc(n, 'stat');
+    if (stat) {
+      const close = stat.lastIndexOf(')');
+      if (close >= 0) {
+        const state = stat.slice(close + 2).split(' ')[0];
+        if (state === 'Z' || state === 'X' || state === 'x') return false;
+      }
+    }
+  }
+  return true;
 }
 
 /**
