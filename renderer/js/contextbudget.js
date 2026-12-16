@@ -56,8 +56,11 @@ const ContextBudget = (() => {
     if (Array.isArray(m.attachments)) {
       for (const a of m.attachments) total += attachmentTokens(a, imageTokens);
     }
-    if (Array.isArray(m.toolCalls) && m.toolCalls.length) {
-      total += estimateTokens(JSON.stringify(m.toolCalls));
+    const toolCalls = Array.isArray(m.toolCalls) && m.toolCalls.length
+      ? m.toolCalls
+      : (Array.isArray(m.tool_calls) && m.tool_calls.length ? m.tool_calls : null);
+    if (toolCalls) {
+      total += estimateTokens(JSON.stringify(toolCalls));
     }
     return total;
   }

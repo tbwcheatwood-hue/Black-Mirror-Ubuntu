@@ -8,7 +8,9 @@ const BMUtil = {
     while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
     return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
   },
-  formatTps(v) { return v ? v.toFixed(1) + ' tok/s' : '—'; },
+  formatTps(v) {
+    return v === null || v === undefined || isNaN(v) ? '—' : Number(v).toFixed(1) + ' tok/s';
+  },
   formatDuration(sec) {
     if (sec == null) return '—';
     const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);

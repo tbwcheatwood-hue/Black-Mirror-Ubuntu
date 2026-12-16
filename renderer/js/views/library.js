@@ -14,7 +14,7 @@ const LibraryView = (() => {
   const scheduleLibraryRefresh = BMUtil.debounce(() => { refresh(false).catch(() => {}); }, 600);
 
   async function init() {
-    $('btn-refresh-library').addEventListener('click', () => refresh(true));
+    $('btn-refresh-library').addEventListener('click', () => refresh(true).catch(e => toast(e.message, 'err')));
     $('lib-search').addEventListener('input', BMUtil.debounce(() => { state.filter.search = $('lib-search').value; render(); }, 200));
     $('lib-arch').addEventListener('change', () => { state.filter.arch = $('lib-arch').value || undefined; render(); });
     $('lib-cat').addEventListener('change', () => { state.filter.category = $('lib-cat').value || undefined; render(); });
@@ -27,7 +27,10 @@ const LibraryView = (() => {
     const queryInput = $('hf-query');
     if (queryInput) queryInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); runHfSearch(); } });
     const chooseBtn = $('btn-hf-choose-dest');
-    if (chooseBtn) chooseBtn.addEventListener('click', async () => { const dir = await chooseHfDest(); if (dir) renderHfDestinations(); });
+    if (chooseBtn) chooseBtn.addEventListener('click', async () => {
+      try { const dir = await chooseHfDest(); if (dir) renderHfDestinations(); }
+      catch (e) { toast(e.message, 'err'); }
+    });
     const destSel = $('hf-dest');
     if (destSel) destSel.addEventListener('change', () => { state.hfDestDir = destSel.value || null; });
 
@@ -85,9 +88,13 @@ const LibraryView = (() => {
   }
 
   function card(m) {
-    const c = BMUtil.el('div', { class: 'model-card glass' + (m.invalid ? ' invalid' : '') + (m.favorite ? ' selected' : ''), onclick: () => showDetail(m) });
+    const c = BMUtil.el('div', { class: 'model-card glass' + (m.invalid ? ' invalid' : '') + (m.favorite ? ' selected' : ''), onclick: () => showDetail(m).catch(e => toast(e.message, 'err')) });
     const head = BMUtil.el('div', { class: 'model-name' }, [
-      BMUtil.el('button', { class: 'fav', text: m.favorite ? '★' : '☆', title: 'Toggle favorite', onclick: async (e) => { e.stopPropagation(); await window.Bridge.library.toggleFavorite(m.path); refresh(false); } }),
+      BMUtil.el('button', { class: 'fav', text: m.favorite ? '★' : '☆', title: 'Toggle favorite', onclick: async (e) => {
+        e.stopPropagation();
+        try { await window.Bridge.library.toggleFavorite(m.path); await refresh(false); }
+        catch (err) { toast(err.message, 'err'); }
+      } }),
       BMUtil.el('span', { text: m.name || m.fileName })
     ]);
     c.appendChild(head);
@@ -216,13 +223,18 @@ const LibraryView = (() => {
     profBox.appendChild(grid);
     const btnRow = BMUtil.el('div', { style: 'display:flex;gap:8px;margin-top:10px' }, [
       BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: 'Save profile', onclick: async () => {
-        const patch = { ...(prof || {}) };
-        for (const [k] of fields) if (inputs[k].value !== '') patch[k] = Number(inputs[k].value);
-        delete patch.savedAt;
-        await window.Bridge.library.saveProfile(m.path, patch);
-        toast('Profile saved for this model', 'ok');
+        try {
+          const patch = { ...(prof || {}) };
+          for (const [k] of fields) if (inputs[k].value !== '') patch[k] = Number(inputs[k].value);
+          delete patch.savedAt;
+          await window.Bridge.library.saveProfile(m.path, patch);
+          toast('Profile saved for this model', 'ok');
+        } catch (e) { toast(e.message, 'err'); }
       } }),
-      BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Delete profile', onclick: async () => { await window.Bridge.library.deleteProfile(m.path); toast('Profile removed'); } })
+      BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Delete profile', onclick: async () => {
+        try { await window.Bridge.library.deleteProfile(m.path); toast('Profile removed'); }
+        catch (e) { toast(e.message, 'err'); }
+      } })
     ]);
     profBox.appendChild(btnRow);
     wrap.appendChild(profBox);

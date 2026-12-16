@@ -81,10 +81,19 @@ const EnginesView = (() => {
           v.previousGood ? BMUtil.el('span', { class: 'badge badge-on', text: 'previous known-good' }) : null,
           BMUtil.el('span', { text: v.installedAt ? new Date(v.installedAt).toLocaleDateString() : '', class: 'dim small' }),
           BMUtil.el('span', { class: 'spacer' }),
-          !v.active ? BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'use this version', onclick: async () => { await window.Bridge.engines.setActive(e.id, v.tag); reload(); toast(`Switched ${e.displayName} to ${v.label}`, 'ok'); } }) : null,
+          !v.active ? BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'use this version', onclick: async () => {
+            try {
+              await window.Bridge.engines.setActive(e.id, v.tag);
+              await reload();
+              toast(`Switched ${e.displayName} to ${v.label}`, 'ok');
+            } catch (err) { toast(err.message, 'err'); }
+          } }) : null,
           BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'remove', onclick: async () => {
-            if (!(await uiConfirm('Remove engine version', `Remove installed version ${v.label}? Only files inside Black Mirror's engines folder are deleted.`))) return;
-            await window.Bridge.engines.uninstall(e.id, v.tag); reload();
+            try {
+              if (!(await uiConfirm('Remove engine version', `Remove installed version ${v.label}? Only files inside Black Mirror's engines folder are deleted.`))) return;
+              await window.Bridge.engines.uninstall(e.id, v.tag);
+              await reload();
+            } catch (err) { toast(err.message, 'err'); }
           } })
         ]));
       }
@@ -190,7 +199,7 @@ const EnginesView = (() => {
     if (p === null) return;
     try {
       await window.Bridge.engines.setCustomPath(e.id, p.trim() || null);
-      reload();
+      await reload();
       toast(p ? 'Custom path saved' : 'Custom path cleared', 'ok');
     } catch (err) { toast(err.message, 'err'); }
   }

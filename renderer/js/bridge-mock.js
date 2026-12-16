@@ -9,7 +9,9 @@
 class MockBridge {
   constructor() {
     this.preview = true;
-    this._convs = JSON.parse(localStorage.getItem('bm-mock-convs') || 'null') || [];
+    let stored = [];
+    try { stored = JSON.parse(localStorage.getItem('bm-mock-convs') || 'null') || []; } catch (_) { stored = []; }
+    this._convs = Array.isArray(stored) ? stored : [];
     this._servers = [];
     this._remotes = [];
     this._gatewayRunning = true;
@@ -44,10 +46,22 @@ class MockBridge {
     ];
   }
 
-  _persistConvs() { localStorage.setItem('bm-mock-convs', JSON.stringify(this._convs)); }
+  _persistConvs() {
+    try { localStorage.setItem('bm-mock-convs', JSON.stringify(this._convs)); } catch (_) { /* storage is optional in preview */ }
+  }
 
   getConfig() { return Promise.resolve(structuredClone(this._config)); }
-  setConfig(path, v) { return Promise.resolve(v); }
+  setConfig(path, v) {
+    const parts = String(path || '').split('.').filter(Boolean);
+    if (!parts.length) return Promise.resolve(v);
+    let cur = this._config;
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+      cur = cur[parts[i]];
+    }
+    cur[parts[parts.length - 1]] = v;
+    return Promise.resolve(v);
+  }
   setParams(patch) { Object.assign(this._config.params, patch); return Promise.resolve(this._config.params); }
 
   library = {

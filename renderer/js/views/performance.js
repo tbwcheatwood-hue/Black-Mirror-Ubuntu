@@ -37,6 +37,7 @@ const PerformanceView = (() => {
   }
 
   function onSample(s) {
+    if (!s || !s.cpu || !s.memory) return;
     state.samples.push(s);
     if (state.samples.length > HISTORY) state.samples.shift();
     renderCards(s);
@@ -44,12 +45,13 @@ const PerformanceView = (() => {
     drawChart('chart-cpu', state.samples.map(x => x.cpu.percent), 100);
     drawChart('chart-mem', state.samples.map(x => x.memory.usedPct), 100);
     renderProcesses(s);
-    if (s.servers && s.servers.length) {
+    if (Array.isArray(s.servers) && s.servers.length) {
       $('perf-uptime').textContent = s.servers.map(x => `server up ${BMUtil.formatDuration(x.uptimeSec)}`).join(' · ');
     }
   }
 
   function renderCards(s) {
+    const managed = Array.isArray(s.managedProcesses) ? s.managedProcesses : [];
     const cards = [
       { label: 'CPU', value: s.cpu.percent != null ? s.cpu.percent.toFixed(1) + '%' : '—', sub: `${s.cpu.cores} threads · ${s.cpu.model}` },
       { label: 'RAM used', value: s.memory.usedPct.toFixed(1) + '%', sub: `${BMUtil.formatBytes(s.memory.totalBytes - s.memory.freeBytes)} of ${BMUtil.formatBytes(s.memory.totalBytes)} · free ${BMUtil.formatBytes(s.memory.freeBytes)}` },
@@ -63,7 +65,7 @@ const PerformanceView = (() => {
         if (g.temperatureC != null) bits.push(`${g.temperatureC}°C`);
         return { label: 'GPU', value: g.available && g.utilizationPercent != null ? g.utilizationPercent + '%' : (g.temperatureC != null ? `${g.temperatureC}°C` : 'n/a'), sub: bits.length ? bits.join(' · ') : (g.note || '').slice(0, 120) };
       })(),
-      { label: 'Model memory', value: s.managedProcesses.length ? BMUtil.formatBytes(s.managedProcesses.reduce((a, p) => a + p.memoryBytes, 0)) : '—', sub: s.managedProcesses.length ? `${s.managedProcesses.length} managed process${s.managedProcesses.length === 1 ? '' : 'es'}` : 'no managed inference process' },
+      { label: 'Model memory', value: managed.length ? BMUtil.formatBytes(managed.reduce((a, p) => a + (Number(p.memoryBytes) || 0), 0)) : '—', sub: managed.length ? `${managed.length} managed process${managed.length === 1 ? '' : 'es'}` : 'no managed inference process' },
       { label: 'System uptime', value: BMUtil.formatDuration(s.uptimeSec), sub: '' }
     ];
     const liveDevices = Array.isArray(s.gpu && s.gpu.devices) ? s.gpu.devices.filter(d => d && (d.vramTotalBytes != null || d.temperatureC != null)) : [];
@@ -117,8 +119,9 @@ const PerformanceView = (() => {
 
   function renderProcesses(s) {
     const box = $('perf-processes');
-    if (!s.managedProcesses.length) { box.innerHTML = '<div class="dim small">No managed inference processes are running.</div>'; return; }
-    box.innerHTML = s.managedProcesses.map(p => `
+    const managed = Array.isArray(s.managedProcesses) ? s.managedProcesses : [];
+    if (!managed.length) { box.innerHTML = '<div class="dim small">No managed inference processes are running.</div>'; return; }
+    box.innerHTML = managed.map(p => `
       <div class="proc-row mono"><span class="badge badge-on">managed</span><span>pid ${p.pid}</span><span>${BMUtil.formatBytes(p.memoryBytes)} RSS</span></div>
     `).join('');
   }

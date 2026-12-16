@@ -17,36 +17,62 @@ class HttpBridge {
     this.url = url;
     this.preview = false;
     this._listeners = {};
+    this._disposed = false;
+    this._polling = false;
     this._timer = setInterval(() => this._poll().catch(() => {}), 1500);
     this.platform = 'linux';
     this.versions = { app: '1.2.2', electron: null, node: null };
     this._poll().catch(() => {});
   }
   async _rpc(method, args) {
-    const res = await fetch(this.url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ method, args: args || [] })
-    });
-    const j = await res.json();
+    let res;
+    try {
+      res = await fetch(this.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ method, args: args || [] })
+      });
+    } catch (e) {
+      throw new Error(`Backend request failed: ${e && e.message ? e.message : e}`);
+    }
+    let j = null;
+    try { j = await res.json(); } catch (_) { j = null; }
     if (!j || j.ok !== true) {
-      const err = new Error(j && j.error ? j.error : 'request failed');
+      const detail = j && j.error ? j.error : `request failed${res && res.status ? ` (HTTP ${res.status})` : ''}`;
+      const err = new Error(detail);
       err.code = j && j.code;
       throw err;
     }
     return j.data;
   }
   async _poll() {
-    const batch = await this._rpc('events:poll', []);
-    if (batch && batch.platform) this.platform = batch.platform;
-    if (batch && batch.versions) this.versions = batch.versions;
-    for (const ev of (batch && batch.events) || []) {
-      for (const h of (this._listeners[ev.channel] || [])) {
-        try { h(ev.payload); } catch (_) { /* ignore */ }
+    if (this._disposed || this._polling) return;
+    this._polling = true;
+    try {
+      const batch = await this._rpc('events:poll', []);
+      if (this._disposed) return;
+      if (batch && batch.platform) this.platform = batch.platform;
+      if (batch && batch.versions) this.versions = batch.versions;
+      for (const ev of (batch && batch.events) || []) {
+        for (const h of (this._listeners[ev.channel] || [])) {
+          try { h(ev.payload); } catch (_) { /* ignore */ }
+        }
       }
+    } finally {
+      this._polling = false;
     }
   }
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (this._timer != null) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+    this._listeners = {};
+  }
   on(channel, handler) {
+    if (this._disposed) return () => {};
     (this._listeners[channel] = this._listeners[channel] || []).push(handler);
     return () => { this._listeners[channel] = (this._listeners[channel] || []).filter(h => h !== handler); };
   }
