@@ -184,6 +184,25 @@ class ServerController {
       this._nextRemoteId = this._remoteStore.data.nextId || 1;
       for (const r of this._remoteStore.data.remotes || []) this.remotes.set(r.id, r);
     } catch (_) { /* non-fatal */ }
+    // Attach-lifecycle endpoints (LM Studio) survive an app restart.
+    try {
+      this._attachStore = new JsonStore(path.join(opts.dataDir || '.', 'attached.json'), { records: [] });
+      this._attachStore.load();
+    } catch (_) { this._attachStore = { data: { records: [] }, save() {} }; }
+    this._healthTimer = null;
+  }
+
+  _saveAttached() {
+    try {
+      const records = [...this.processes.values()]
+        .filter(p => p.mode === 'attached' && p.status !== 'stopped')
+        .map(p => ({
+          engineId: p.engineId, model: p.model, port: p.port, bind: p.bind,
+          params: p.params || {}, idleTtlSeconds: p.idleTtlSeconds
+        }));
+      this._attachStore.data.records = records;
+      this._attachStore.save();
+    } catch (_) { /* non-fatal */ }
   }
 
   _saveOwnership() {
@@ -653,10 +672,20 @@ class ServerController {
   async _startAttached(d, adapter, opts) {
     if (!opts.model) throw new EngineError(`Choose a model from ${d.displayName}'s library first.`, 'unknown-model');
     const base = `http://${opts.bind === '0.0.0.0' ? '127.0.0.1' : (opts.bind || '127.0.0.1')}:${opts.port}`;
+    const params = opts.params || {};
     // Reachability and model check both come from the engine's own library.
-    const entry = (await adapter.listModels(base, this.fetchImpl)).find(m => m.id === opts.model);
+    const entry = (await adapter.listModels(base, this.fetchImpl, { apiKey: params.apiKey })).find(m => m.id === opts.model);
     if (!entry) throw new EngineError(`Model "${opts.model}" is not in ${d.displayName}'s library.`, 'unknown-model');
+    const p = this._createAttached(d, { ...opts, params }, base, false);
+    if (entry.state && entry.state !== 'loaded') {
+      this._appendLog(p, 'sys', `model "${opts.model}" is not loaded yet — it loads on the first message when the engine's JIT loading is enabled, otherwise load it in ${d.displayName} first`);
+    }
+    this.logger.info('controller', `attached engine=${d.id} model=${opts.model} port=${opts.port} (engine-run server, never stopped)`);
+    this._emit('server-ready', { id: p.id, pid: null, port: p.port });
+    return this._public(p);
+  }
 
+  _createAttached(d, opts, base, restored) {
     const id = 'srv-' + (this._nextId++);
     const p = {
       id, engineId: opts.engineId, model: opts.model, modelPath: opts.model,
@@ -669,13 +698,76 @@ class ServerController {
       readyUrl: base + '/v1/models', adapter: d.api
     };
     this.processes.set(id, p);
-    this._appendLog(p, 'sys', `attached to ${d.displayName} at ${base} (model ${opts.model}) — the server is not owned by Black Mirror and is never stopped by it`);
-    if (entry.state && entry.state !== 'loaded') {
-      this._appendLog(p, 'sys', `model "${opts.model}" is not loaded yet — it loads on the first message when the engine's JIT loading is enabled, otherwise load it in ${d.displayName} first`);
+    this._appendLog(p, 'sys', `${restored ? 're-attached' : 'attached'} to ${d.displayName} at ${base} (model ${opts.model}) — the server is not owned by Black Mirror and is never stopped by it`);
+    this._saveAttached();
+    return p;
+  }
+
+  /** Re-attach saved endpoints after an app restart when the engine is reachable. */
+  async restoreAttached() {
+    const records = Array.isArray(this._attachStore.data.records) ? this._attachStore.data.records.slice() : [];
+    const restored = [];
+    for (const rec of records) {
+      try {
+        if (!rec || !rec.engineId || !rec.model || !rec.port) continue;
+        const d = this.registry.descriptor(rec.engineId);
+        if (!d || d.lifecycle !== 'attach') continue;
+        const adapter = this.registry.adapter(rec.engineId);
+        const base = `http://${rec.bind === '0.0.0.0' ? '127.0.0.1' : (rec.bind || '127.0.0.1')}:${rec.port}`;
+        const params = rec.params || {};
+        const entry = (await adapter.listModels(base, this.fetchImpl, { apiKey: params.apiKey })).find(m => m.id === rec.model);
+        if (!entry) {
+          this.logger.warn('controller', `cannot restore attached ${rec.engineId} model=${rec.model}: model not in library`);
+          continue;
+        }
+        if ([...this.processes.values()].some(p => p.mode === 'attached' && p.engineId === rec.engineId && p.model === rec.model)) continue;
+        const p = this._createAttached(d, { ...rec, params }, base, true);
+        restored.push(this._public(p));
+        this._emit('server-ready', { id: p.id, pid: null, port: p.port, restored: true });
+      } catch (e) {
+        this.logger.warn('controller', `cannot restore attached ${rec.engineId} port=${rec.port}: ${e.message}`);
+      }
     }
-    this.logger.info('controller', `attached engine=${d.id} model=${opts.model} port=${opts.port} (engine-run server, never stopped)`);
-    this._emit('server-ready', { id, pid: null, port: p.port });
-    return this._public(p);
+    return restored;
+  }
+
+  startHealthChecks(intervalMs = 10000) {
+    if (this._healthTimer) return;
+    this._healthTimer = setInterval(() => { this.checkAttachedHealth().catch(() => {}); }, intervalMs);
+    if (this._healthTimer.unref) this._healthTimer.unref();
+  }
+
+  stopHealthChecks() {
+    if (this._healthTimer) { clearInterval(this._healthTimer); this._healthTimer = null; }
+  }
+
+  /** Probe attached engine servers and update their status when reachability changes. */
+  async checkAttachedHealth() {
+    const attached = [...this.processes.values()]
+      .filter(p => p.mode === 'attached' && (p.status === 'running' || p.status === 'unreachable'));
+    let changed = false;
+    await Promise.all(attached.map(async p => {
+      const base = `http://${p.bind === '0.0.0.0' ? '127.0.0.1' : (p.bind || '127.0.0.1')}:${p.port}`;
+      let ok = false;
+      try {
+        const apiKey = p.params && p.params.apiKey;
+        const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+        const res = await this.fetchImpl(`${base}/api/v0/models`, { headers, signal: AbortSignal.timeout(2500) });
+        ok = !!(res && res.ok);
+      } catch (_) { ok = false; }
+      const next = ok ? 'running' : 'unreachable';
+      if (p.status === next) return;
+      p.status = next;
+      changed = true;
+      if (ok) {
+        this._appendLog(p, 'sys', `reconnected to engine at ${base}`);
+        this._emit('server-ready', { id: p.id, pid: null, port: p.port, reconnected: true });
+      } else {
+        this._appendLog(p, 'sys', `engine server at ${base} is unreachable`);
+        this._emit('server-exit', { id: p.id, pid: null, code: null, signal: null, status: 'unreachable' });
+      }
+    }));
+    return changed;
   }
 
   async _waitReady(p) {
@@ -740,6 +832,7 @@ class ServerController {
       // Nothing was spawned, so detaching is the whole stop. The engine's own
       // server — and any model it has loaded — is left running.
       this.processes.delete(p.id);
+      this._saveAttached();
       this._emit('server-exit', { id: p.id, pid: null, code: 0, signal: null, status: 'stopped' });
       this.logger.info('controller', `detached from ${p.engineId} model=${p.model} (engine-run server left running)`);
       return { id: p.id, pid: null, killed: false, detached: true, exitObserved: true, pidAliveAfter: false, portReleased: false, httpDown: false, confirmed: true };
@@ -883,9 +976,17 @@ class ServerController {
    */
   async stopAll(reason = 'app-shutdown') {
     const ids = [...this.processes.keys()];
-    this.logger.info('controller', `stopping ${ids.length} managed server(s): ${reason}`);
     const outcomes = {};
-    await Promise.allSettled(ids.map(async id => {
+    // Attach-lifecycle endpoints are not owned: forget them for this session but
+    // keep their saved record so the next start can restore them.
+    const attachedIds = ids.filter(id => { const p = this.processes.get(id); return p && p.mode === 'attached'; });
+    for (const id of attachedIds) {
+      this.processes.delete(id);
+      outcomes[id] = { id, pid: null, killed: false, detached: true, confirmed: true, keptForRestore: true };
+    }
+    const managedIds = ids.filter(id => !attachedIds.includes(id));
+    this.logger.info('controller', `stopping ${managedIds.length} managed server(s): ${reason}`);
+    await Promise.allSettled(managedIds.map(async id => {
       try { outcomes[id] = await this.stop(id); }
       catch (e) { outcomes[id] = { id, confirmed: false, error: e.message }; }
     }));

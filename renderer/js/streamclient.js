@@ -67,7 +67,7 @@ class StreamClient {
     // OpenAI-compatible servers (LM Studio, Lemonade) reject unknown fields
     // such as chat_template_kwargs or reasoning_budget with HTTP 400.
     // llama.cpp streams include usage only when explicitly requested.
-    if (family === 'llama.cpp') body.stream_options = { include_usage: true };
+    if (family === 'llama.cpp' || family === 'lmstudio') body.stream_options = { include_usage: true };
     if (Array.isArray(opts.tools) && opts.tools.length) {
       body.tools = opts.tools;
       if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
@@ -80,6 +80,9 @@ class StreamClient {
         body.chat_template_kwargs = { enable_thinking: true };
       } else if (family === 'ollama') {
         body.think = true;
+      } else if (family === 'lmstudio') {
+        // LM Studio 0.4.8+ maps reasoning_effort on /v1/chat/completions.
+        body.reasoning_effort = 'medium';
       }
     } else if (thinking === 'off') {
       if (family === 'llama.cpp') {
@@ -90,6 +93,8 @@ class StreamClient {
         body.reasoning_budget = 0;
       } else if (family === 'ollama') {
         body.think = false;
+      } else if (family === 'lmstudio') {
+        body.reasoning_effort = 'none';
       }
     }
 

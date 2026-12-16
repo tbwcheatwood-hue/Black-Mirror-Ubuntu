@@ -171,7 +171,9 @@ async function dispatch(c, method, args = []) {
       if (!a.listModels) throw new Error(`Engine ${engineId} does not expose a model registry`);
       const port = override.port || (st.settings && st.settings.port) || d.defaultPort;
       const bind = override.bind || (st.settings && st.settings.bind) || d.defaultBind || '127.0.0.1';
-      return a.listModels(`http://${bind === '0.0.0.0' ? '127.0.0.1' : bind}:${port}`, fetch);
+      const attached = c.controller.list().find(p => p.mode === 'attached' && p.engineId === engineId && Number(p.port) === Number(port));
+      const apiKey = override.apiKey || (attached && attached.params && attached.params.apiKey) || undefined;
+      return a.listModels(`http://${bind === '0.0.0.0' ? '127.0.0.1' : bind}:${port}`, fetch, { apiKey });
     }
     case 'server:listSlots': return c.controller.listSlots(args[0]);
     case 'server:saveSlot': return c.controller.saveSlot(args[0], args[1], args[2]);

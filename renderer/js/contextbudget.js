@@ -27,40 +27,45 @@ const ContextBudget = (() => {
     try { return JSON.stringify(value); } catch (_) { return String(value); }
   }
 
-  function estimateTokens(value) {
+  function safeRatio(ratio) {
+    const r = Number(ratio);
+    return Number.isFinite(r) && r > 0 ? r : 1;
+  }
+
+  function estimateTokens(value, ratio = 1) {
     const text = toText(value);
     if (!text) return 0;
-    return Math.ceil(text.length / CHARS_PER_TOKEN);
+    return Math.ceil((text.length / CHARS_PER_TOKEN) * safeRatio(ratio));
   }
 
-  function attachmentTokens(a, imageTokens = IMAGE_TOKENS_DEFAULT) {
+  function attachmentTokens(a, imageTokens = IMAGE_TOKENS_DEFAULT, ratio = 1) {
     if (!a) return 0;
     if (a.kind === 'image') return Number.isFinite(a.tokens) ? Number(a.tokens) : imageTokens;
-    const header = 4 + estimateTokens(a.name || 'attachment');
-    return header + estimateTokens(a.content || '');
+    const header = 4 + estimateTokens(a.name || 'attachment', ratio);
+    return header + estimateTokens(a.content || '', ratio);
   }
 
-  function messageTokens(m, imageTokens = IMAGE_TOKENS_DEFAULT) {
+  function messageTokens(m, imageTokens = IMAGE_TOKENS_DEFAULT, ratio = 1) {
     if (!m) return 0;
-    let total = MESSAGE_OVERHEAD + estimateTokens(m.role || '');
+    let total = MESSAGE_OVERHEAD + estimateTokens(m.role || '', ratio);
     if (Array.isArray(m.content)) {
       for (const part of m.content) {
         if (!part) continue;
-        if (part.type === 'text') total += estimateTokens(part.text || '');
+        if (part.type === 'text') total += estimateTokens(part.text || '', ratio);
         else if (part.type === 'image_url' || part.type === 'image') total += imageTokens;
-        else total += estimateTokens(part);
+        else total += estimateTokens(part, ratio);
       }
     } else {
-      total += estimateTokens(m.content || '');
+      total += estimateTokens(m.content || '', ratio);
     }
     if (Array.isArray(m.attachments)) {
-      for (const a of m.attachments) total += attachmentTokens(a, imageTokens);
+      for (const a of m.attachments) total += attachmentTokens(a, imageTokens, ratio);
     }
     const toolCalls = Array.isArray(m.toolCalls) && m.toolCalls.length
       ? m.toolCalls
       : (Array.isArray(m.tool_calls) && m.tool_calls.length ? m.tool_calls : null);
     if (toolCalls) {
-      total += estimateTokens(JSON.stringify(toolCalls));
+      total += estimateTokens(JSON.stringify(toolCalls), ratio);
     }
     return total;
   }
@@ -78,13 +83,14 @@ const ContextBudget = (() => {
   function computeContextBudget(opts = {}) {
     const limit = Math.max(0, Number(opts.contextLength) || 0);
     const imageTokens = Number(opts.imageTokens) || IMAGE_TOKENS_DEFAULT;
-    const systemBase = estimateTokens(opts.systemPrompt || '');
+    const ratio = safeRatio(opts.calibrationRatio);
+    const systemBase = estimateTokens(opts.systemPrompt || '', ratio);
     const system = systemBase > 0 ? systemBase + MESSAGE_OVERHEAD : 0;
 
     let history = 0;
     const perMessage = [];
     for (const m of (Array.isArray(opts.messages) ? opts.messages : [])) {
-      const n = messageTokens(m, imageTokens);
+      const n = messageTokens(m, imageTokens, ratio);
       history += n;
       perMessage.push(n);
     }
@@ -92,13 +98,13 @@ const ContextBudget = (() => {
     let pending = 0;
     const pendingBreakdown = [];
     for (const a of (Array.isArray(opts.attachments) ? opts.attachments : [])) {
-      const n = attachmentTokens(a, imageTokens);
+      const n = attachmentTokens(a, imageTokens, ratio);
       pending += n;
       pendingBreakdown.push(n);
     }
 
     const tools = Array.isArray(opts.tools) && opts.tools.length
-      ? estimateTokens(JSON.stringify(opts.tools))
+      ? estimateTokens(JSON.stringify(opts.tools), ratio)
       : 0;
     const reserve = opts.reserveTokens != null
       ? Math.max(0, Number(opts.reserveTokens) || 0)

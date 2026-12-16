@@ -760,10 +760,17 @@ class LmStudioAdapter {
    * current load state (embedding models are left out). Also the reachability
    * check: an unreachable server fails with guidance on how to start it.
    */
-  async listModels(baseUrl, fetchImpl) {
+  async listModels(baseUrl, fetchImpl, opts = {}) {
+    const fetchFn = fetchImpl || fetch;
+    const apiKey = opts && opts.apiKey ? String(opts.apiKey) : '';
+    const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+    const positive = v => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    };
     let res;
     try {
-      res = await (fetchImpl || fetch)(`${baseUrl}/api/v0/models`, { signal: AbortSignal.timeout(8000) });
+      res = await fetchFn(`${baseUrl}/api/v0/models`, { headers, signal: AbortSignal.timeout(8000) });
     } catch (e) {
       throw new EngineError(
         `LM Studio's local server is not reachable at ${baseUrl} (${e.message}). Start it in LM Studio (Developer → Start Server) or run "lms server start".`,
@@ -772,30 +779,73 @@ class LmStudioAdapter {
     if (!res.ok) throw new EngineError(`LM Studio API error ${res.status} at ${baseUrl}`, 'api');
     const data = await res.json();
     const list = Array.isArray(data) ? data : (data.models || data.data || []);
-    const positive = v => {
-      const n = Number(v);
-      return Number.isFinite(n) && n > 0 ? n : null;
-    };
-    return list
-      .filter(m => (m.type || 'llm') !== 'embeddings')
-      .map(m => {
-        const loadedContextLength = positive(m.loaded_context_length);
-        const maxContextLength = positive(m.max_context_length);
-        const isLoaded = m.state === 'loaded';
-        return {
-          id: m.id || m.model || m.name,
-          displayName: m.id || m.model || m.name,
-          state: m.state || null,
-          quant: m.quantization || null,
-          architecture: m.arch || null,
-          parameterSize: null,
-          loadedContextLength,
-          maxContextLength,
-          // A loaded model's real limit is the loaded context. Never substitute the
-          // model maximum there: LM Studio may load it with a smaller default.
-          contextLength: loadedContextLength || (isLoaded ? null : maxContextLength) || null
-        };
+    // /api/v1/models is the newer LM Studio REST API. It reports loaded
+    // instances with the real loaded context_length when v0 omits it.
+    const v1ByKey = new Map();
+    try {
+      const v1res = await fetchFn(`${baseUrl}/api/v1/models`, { headers, signal: AbortSignal.timeout(8000) });
+      if (v1res && v1res.ok) {
+        const v1 = await v1res.json();
+        const v1list = Array.isArray(v1) ? v1 : (v1.models || v1.data || []);
+        for (const m of (Array.isArray(v1list) ? v1list : [])) {
+          if (!m || typeof m !== 'object') continue;
+          const key = m.key || m.id || m.model || m.name;
+          if (key) v1ByKey.set(String(key), m);
+        }
+      }
+    } catch (_) { /* older LM Studio: use /api/v0/models only */ }
+    const out = [];
+    const seen = new Set();
+    for (const m of (Array.isArray(list) ? list : [])) {
+      if (!m || (m.type || 'llm') === 'embeddings') continue;
+      const key = m.id || m.model || m.name;
+      if (!key) continue;
+      seen.add(String(key));
+      const v1m = v1ByKey.get(String(key)) || null;
+      const instances = v1m && Array.isArray(v1m.loaded_instances) ? v1m.loaded_instances : [];
+      const v1Context = instances.length
+        ? positive(instances[0] && instances[0].config && instances[0].config.context_length)
+        : null;
+      const loadedContextLength = positive(m.loaded_context_length) || v1Context;
+      const maxContextLength = positive(m.max_context_length) || (v1m ? positive(v1m.max_context_length) : null);
+      const isLoaded = m.state === 'loaded' || instances.length > 0;
+      out.push({
+        id: key,
+        displayName: (v1m && v1m.display_name) || key,
+        state: isLoaded ? 'loaded' : (m.state || 'not-loaded'),
+        quant: m.quantization || null,
+        architecture: m.arch || null,
+        parameterSize: null,
+        loadedContextLength,
+        maxContextLength,
+        // A loaded model's real limit is the loaded context. Never substitute the
+        // model maximum there: LM Studio may load it with a smaller default.
+        contextLength: loadedContextLength || (isLoaded ? null : maxContextLength) || null
       });
+    }
+    // Models that only /api/v1/models lists (newer LM Studio versions).
+    for (const [key, v1m] of v1ByKey) {
+      if (seen.has(key)) continue;
+      if ((v1m.type || 'llm') === 'embeddings') continue;
+      const instances = Array.isArray(v1m.loaded_instances) ? v1m.loaded_instances : [];
+      const loadedContextLength = instances.length
+        ? positive(instances[0] && instances[0].config && instances[0].config.context_length)
+        : null;
+      const maxContextLength = positive(v1m.max_context_length);
+      const isLoaded = instances.length > 0;
+      out.push({
+        id: key,
+        displayName: v1m.display_name || key,
+        state: isLoaded ? 'loaded' : 'not-loaded',
+        quant: v1m.quantization || null,
+        architecture: v1m.architecture || v1m.arch || null,
+        parameterSize: null,
+        loadedContextLength,
+        maxContextLength,
+        contextLength: loadedContextLength || (isLoaded ? null : maxContextLength) || null
+      });
+    }
+    return out;
   }
 }
 

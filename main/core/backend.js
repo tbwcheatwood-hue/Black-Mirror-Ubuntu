@@ -165,6 +165,12 @@ function createBackend(opts = {}) {
       if (started) return recovery;
       started = true;
       try { recovery = await controller.recoverAtStartup(); } catch (e) { logger.warn('backend', `recovery failed: ${e.message}`); }
+      // Restore saved attach endpoints (LM Studio) and watch them for reachability.
+      try {
+        const restored = await controller.restoreAttached();
+        if (restored.length) send('server-state', controller.list());
+      } catch (e) { logger.warn('backend', `attach restore failed: ${e.message}`); }
+      controller.startHealthChecks();
       send('recovery-report', recovery);
       if (startOpts.monitor !== false) monitor.start();
       if (startOpts.refreshLibrary !== false) {
@@ -187,6 +193,7 @@ function createBackend(opts = {}) {
       logger.info('backend', `shutdown (${reason}): stopping managed servers`);
       if (gateway) await gateway.stop();
       monitor.stop();
+      controller.stopHealthChecks();
       await controller.stopAll(reason);
       try { await mcp.closeAll(); } catch (_) { /* non-fatal */ }
     } finally {

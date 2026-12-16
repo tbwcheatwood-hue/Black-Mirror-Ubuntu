@@ -183,8 +183,39 @@ describe('v1.2.2 StreamClient thinking + usage payload', () => {
     assert.equal('reasoning_budget' in bodies[1], false);
   });
 
+  test('LM Studio receives stream_options and reasoning_effort instead of llama.cpp fields', async () => {
+    for (const [thinking, expected] of [['off', 'none'], ['on', 'medium']]) {
+      let body = null;
+      const { srv, port } = await sseServer((req, res) => {
+        let raw = '';
+        req.on('data', d => { raw += d; });
+        req.on('end', () => {
+          body = JSON.parse(raw);
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          chunk(res, { choices: [{ delta: { content: 'ok' } }] });
+          res.write('data: [DONE]\n\n');
+          res.end();
+        });
+      });
+      await StreamClient.chat({
+        baseUrl: `http://127.0.0.1:${port}`,
+        messages: [{ role: 'user', content: 'hi' }],
+        params: { thinkingMode: thinking },
+        thinking,
+        engineFamily: 'lmstudio'
+      });
+      assert.deepEqual(body.stream_options, { include_usage: true });
+      assert.equal(body.reasoning_effort, expected);
+      assert.equal('chat_template_kwargs' in body, false);
+      assert.equal('reasoning_budget' in body, false);
+      assert.equal('think' in body, false);
+      srv.close();
+      await new Promise(r => srv.on('close', r));
+    }
+  });
+
   test('non-llama engine families omit llama.cpp-only thinking fields', async () => {
-    for (const family of ['lmstudio', 'lemonade', 'ollama']) {
+    for (const family of ['lemonade', 'ollama']) {
       let body = null;
       const { srv, port } = await sseServer((req, res) => {
         let raw = '';

@@ -38,7 +38,8 @@ const DEFAULTS = {
   chat: {
     stream: true,
     showThinking: true,
-    theme: 'dark'
+    theme: 'dark',
+    tokenRatio: 1
   },
   benchmark: { promptTokens: 512, genTokens: 128, reps: 2 },
   monitor: { intervalMs: 2000 },

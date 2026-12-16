@@ -354,7 +354,7 @@ const ServersView = (() => {
   function card(s) {
     const running = s.status === 'running';
     const c = BMUtil.el('div', { class: 'server-card glass' + (state.selectedId === s.id ? ' selected' : '') });
-    const badge = running ? 'badge badge-on' : s.status === 'starting' ? 'badge badge-warn' : s.status === 'crashed' ? 'badge badge-err' : 'badge';
+    const badge = running ? 'badge badge-on' : (s.status === 'starting' || s.status === 'unreachable') ? 'badge badge-warn' : s.status === 'crashed' ? 'badge badge-err' : 'badge';
     const head = BMUtil.el('div', { class: 'server-head' }, [
       BMUtil.el('input', { type: 'radio', name: 'sel-server', style: 'display:none', checked: state.selectedId === s.id }),
       BMUtil.el('span', { class: 'server-name', text: s.displayName || s.model }),
@@ -436,7 +436,7 @@ const ServersView = (() => {
     if (s.mode === 'attached') {
       // Engine-run server (LM Studio): nothing was spawned, so there is no
       // process to stop — detaching only forgets the endpoint here.
-      act('✕ Detach', async () => { try { await window.Bridge.servers.stop(s.id); reload(); toast('Detached — the engine keeps running', 'ok'); } catch (e) { toast(e.message, 'err'); } }, 'btn-danger', !running);
+      act('✕ Detach', async () => { try { await window.Bridge.servers.stop(s.id); reload(); toast('Detached — the engine keeps running', 'ok'); } catch (e) { toast(e.message, 'err'); } }, 'btn-danger', !(running || s.status === 'unreachable'));
       act('▤ Logs', () => selectServer(s));
       c.appendChild(actions);
       return c;
@@ -638,6 +638,9 @@ const ServersView = (() => {
       let rpcEnabledNodes = [];
       let draftRow = null;
       let loraRow = null;
+      const attachTokenRow = BMUtil.el('div', { style: 'display:none' });
+      const attachTokenInput = BMUtil.el('input', { type: 'password', placeholder: 'optional API token' });
+      attachTokenRow.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Engine API token (optional)' }), attachTokenInput]));
       const fillModels = async () => {
         modelSel.innerHTML = '';
         const eng = usable.find(e => e.id === engineSel.value);
@@ -645,6 +648,7 @@ const ServersView = (() => {
         // already listens and the launch parameters do not apply.
         const attach = !!(eng && eng.lifecycle === 'attach');
         if (attach) portInput.value = (eng.settings && eng.settings.port) || eng.defaultPort || portInput.value;
+        attachTokenRow.style.display = attach ? '' : 'none';
         paramsGrid.style.display = attach ? 'none' : '';
         assessBox.style.display = attach ? 'none' : '';
         attachNote.style.display = attach ? '' : 'none';
@@ -656,8 +660,11 @@ const ServersView = (() => {
         if (loraRow) loraRow.style.display = (attach || !isLlama) ? 'none' : '';
         if (attach || eng.family === 'ollama' || eng.family === 'lemonade') {
           try {
-            const list = await window.Bridge.servers.engineModels(eng.id, attach ? { port: Number(portInput.value) } : undefined);
-            for (const m of (list || [])) modelSel.appendChild(BMUtil.el('option', { value: m.id, text: `${m.displayName || m.id}${m.parameterSize ? ' · ' + m.parameterSize : ''}${m.quant ? ' · ' + m.quant : ''}${m.state === 'loaded' ? ' · loaded' : ''}` }));
+            const override = attach
+              ? { port: Number(portInput.value), ...(attachTokenInput.value.trim() ? { apiKey: attachTokenInput.value.trim() } : {}) }
+              : undefined;
+            const list = await window.Bridge.servers.engineModels(eng.id, override);
+            for (const m of (list || [])) modelSel.appendChild(BMUtil.el('option', { value: m.id, text: `${m.displayName || m.id}${m.parameterSize ? ' · ' + m.parameterSize : ''}${m.quant ? ' · ' + m.quant : ''}${m.state === 'loaded' ? ' · loaded' : ''}${m.loadedContextLength ? ' · ' + Number(m.loadedContextLength).toLocaleString() + ' tok' : ''}` }));
           } catch (e) {
             modelSel.appendChild(BMUtil.el('option', { value: '__none__', text: `(service offline: ${e.message})` }));
           }
@@ -942,6 +949,7 @@ const ServersView = (() => {
       form.appendChild(draftRow);
       form.appendChild(loraRow);
       form.appendChild(netGrid);
+      form.appendChild(attachTokenRow);
       form.appendChild(assessBox);
       const attachNote = BMUtil.el('p', { class: 'dim small', style: 'display:none', text: 'This engine runs its own server and manages model loading and runtime settings itself — Black Mirror only attaches to it, so the launch parameters do not apply and nothing in the engine is started, stopped, loaded or unloaded.' });
       form.appendChild(attachNote);
@@ -949,19 +957,27 @@ const ServersView = (() => {
         const eng = usable.find(e => e.id === engineSel.value);
         if (eng && eng.lifecycle === 'attach') fillModels();
       });
+      attachTokenInput.addEventListener('change', () => {
+        const eng = usable.find(e => e.id === engineSel.value);
+        if (eng && eng.lifecycle === 'attach') fillModels();
+      });
       await fillModels();
 
       const launch = BMUtil.el('button', { class: 'btn btn-primary', text: '▶ Launch server', onclick: async () => {
-        const params = {};
-        for (const f of state.paramSchema) {
-          const v = inputs[f.id];
-          params[f.id] = f.type === 'bool' ? v.checked : (f.type === 'int' || f.type === 'float' ? Number(v.value) : v.value);
-        }
         const chosenEngine = usable.find(e => e.id === engineSel.value) || {};
         const chosenFamily = String(chosenEngine.family || '');
-        // Attach engines: the parameter controls are not shown for them, so
-        // the engine's own defaults apply instead of the hidden fields' values.
-        if (chosenEngine.lifecycle === 'attach') delete params.thinkingMode;
+        const params = {};
+        // Attach engines manage their own runtime settings; only the optional
+        // engine API token is passed through.
+        if (chosenEngine.lifecycle === 'attach') {
+          const token = attachTokenInput.value.trim();
+          if (token) params.apiKey = token;
+        } else {
+          for (const f of state.paramSchema) {
+            const v = inputs[f.id];
+            params[f.id] = f.type === 'bool' ? v.checked : (f.type === 'int' || f.type === 'float' ? Number(v.value) : v.value);
+          }
+        }
         if (chosenEngine.lifecycle !== 'attach' && rpcUseCb && rpcUseCb.checked) {
           const ids = rpcEnabledNodes
             .filter(n => { const cb = rpcNodeChecks.get(n.id); return cb && cb.checked; })

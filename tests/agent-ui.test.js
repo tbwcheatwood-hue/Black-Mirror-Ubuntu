@@ -7,7 +7,7 @@ const vm = require('vm');
 
 const {
   AgentUI, buildChatApiMessages, buildChatTargets, chooseChatTargetId,
-  chatContextLimit, fitChatMessages, formatChatError
+  chatContextLimit, fitChatMessages, formatChatError, parseChatContextError
 } = require('../renderer/js/views/chat');
 const ContextBudget = require('../renderer/js/contextbudget');
 const { applyAgenticCodingPreset } = require('../renderer/js/views/servers');
@@ -349,11 +349,14 @@ describe('Renderer audit regressions', () => {
         { id: 'qwen/qwen3-30b-a3b', displayName: 'qwen/qwen3-30b-a3b', state: 'not-loaded', maxContextLength: 32768, contextLength: 32768 }
       ]
     });
-    assert.equal(targets.length, 1, 'only loaded LM Studio models are offered');
-    assert.equal(targets[0].modelKey, 'qwen/qwen4-35b-a3b');
-    assert.equal(targets[0].loaded, true);
-    assert.equal(targets[0].contextLength, 12288);
-    assert.equal(chatContextLimit(targets[0], { params: { contextLength: 32768 } }), 12288);
+    assert.equal(targets.length, 2, 'all library models are offered with load state');
+    const loadedTarget = targets.find(t => t.loaded);
+    const notLoadedTarget = targets.find(t => !t.loaded);
+    assert.equal(loadedTarget.modelKey, 'qwen/qwen4-35b-a3b');
+    assert.equal(loadedTarget.contextLength, 12288);
+    assert.equal(notLoadedTarget.modelKey, 'qwen/qwen3-30b-a3b');
+    assert.equal(chooseChatTargetId(targets), loadedTarget.id, 'the loaded model is the default target');
+    assert.equal(chatContextLimit(loadedTarget, { params: { contextLength: 32768 } }), 12288);
   });
 
   test('chat target selection prefers the newest running server, not the first stale one', () => {
@@ -434,6 +437,23 @@ describe('Renderer audit regressions', () => {
     assert.match(msg, /8,192 tokens/);
     assert.match(msg, /context window/i);
     assert.equal(formatChatError('some other failure'), 'some other failure');
+  });
+
+  test('parseChatContextError reads the real token counts from LM Studio errors', () => {
+    assert.deepEqual(
+      parseChatContextError('Inference request failed: request (8699 tokens) exceeds the available context size (8192 tokens)'),
+      { requestTokens: 8699, contextTokens: 8192 }
+    );
+    assert.deepEqual(parseChatContextError('maximum context length is 4096 tokens'), { requestTokens: null, contextTokens: 4096 });
+    assert.equal(parseChatContextError('terminated'), null);
+  });
+
+  test('fitChatMessages applies a calibrated token ratio', () => {
+    const messages = [{ role: 'user', content: 'a'.repeat(400) }];
+    const base = fitChatMessages(messages, { contextLength: 150, tools: [], reserveTokens: 0 });
+    assert.equal(base.over, false);
+    const scaled = fitChatMessages(messages, { contextLength: 150, tools: [], reserveTokens: 0, calibrationRatio: 2 });
+    assert.equal(scaled.over, true, 'larger calibrated token counts push the request over the limit');
   });
 
   test('formatTps keeps a measured zero value', () => {
