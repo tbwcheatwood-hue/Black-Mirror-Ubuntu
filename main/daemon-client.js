@@ -10,8 +10,11 @@ const path = require('path');
 class DaemonClient {
   constructor(info, opts = {}) {
     this.info = { ...info };
+    this.token = typeof info.token === 'string' ? info.token : '';
     this.fetchImpl = opts.fetchImpl || fetch;
     this.pollMs = opts.pollMs || 300;
+    this.rpcTimeoutMs = Number(opts.rpcTimeoutMs) > 0 ? Number(opts.rpcTimeoutMs) : 0;
+    this.eventPollTimeoutMs = Number(opts.eventPollTimeoutMs) > 0 ? Number(opts.eventPollTimeoutMs) : 10000;
     let host = info.host || '127.0.0.1';
     if (host === '0.0.0.0' || host === '::') host = '127.0.0.1';
     const bracketed = host.includes(':') ? `[${host}]` : host;
@@ -50,12 +53,29 @@ class DaemonClient {
     return res.json();
   }
 
-  async call(method, args = []) {
-    const res = await this.fetchImpl(this.rpcUrl, {
+  async call(method, args = [], opts = {}) {
+    const headers = { 'content-type': 'application/json' };
+    if (this.token) headers.authorization = `Bearer ${this.token}`;
+    const timeoutMs = opts.timeoutMs !== undefined ? Number(opts.timeoutMs) : this.rpcTimeoutMs;
+    const init = {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify({ method, args: args || [] })
-    });
+    };
+    if (timeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      init.signal = AbortSignal.timeout(timeoutMs);
+    }
+    let res;
+    try {
+      res = await this.fetchImpl(this.rpcUrl, init);
+    } catch (e) {
+      if (init.signal && init.signal.aborted) {
+        const err = new Error(`daemon request timed out after ${timeoutMs}ms: ${method}`);
+        err.code = 'timeout';
+        throw err;
+      }
+      throw e;
+    }
     const j = await res.json();
     if (!j || j.ok !== true) {
       const err = new Error(j && j.error ? j.error : 'daemon request failed');
@@ -74,9 +94,12 @@ class DaemonClient {
     const loop = async () => {
       if (this._stopped) return;
       try {
-        const batch = await this.call('events:poll', []);
+        const batch = await this.call('events:poll', [], { timeoutMs: this.eventPollTimeoutMs });
         for (const ev of (batch && batch.events) || []) {
-          try { onEvent(ev); } catch (_) { /* listener error must not break polling */ }
+          try {
+            const result = onEvent(ev);
+            if (result && typeof result.catch === 'function') result.catch(() => { /* async listener error must not break polling */ });
+          } catch (_) { /* listener error must not break polling */ }
         }
       } catch (_) { /* daemon may be restarting; keep polling */ }
       if (!this._stopped) {

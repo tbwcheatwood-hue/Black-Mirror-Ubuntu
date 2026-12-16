@@ -14,6 +14,7 @@ const { Logger } = require('../main/core/log');
 const { EngineRegistry } = require('../main/engines/registry');
 const { EngineInstaller } = require('../main/engines/installer');
 const { LlamaCppAdapter, splitArgs } = require('../main/engines/adapters');
+const { fakeExecutable } = require('./helpers/fakebin');
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `bm-ops-${prefix}-`));
@@ -89,9 +90,16 @@ describe('Headless daemon', () => {
       assert.equal(health.pid, process.pid);
       assert.equal(health.dataDir, dataDir);
 
+      const discovery = JSON.parse(fs.readFileSync(path.join(dataDir, 'daemon.json'), 'utf8'));
+      assert.match(discovery.token, /^[A-Za-z0-9_-]{32,}$/);
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(path.join(dataDir, 'daemon.json')).mode & 0o777, 0o600);
+      }
+      const rpcHeaders = { 'content-type': 'application/json', authorization: `Bearer ${discovery.token}` };
+
       const cfgRes = await fetch(daemon.rpcUrl, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: rpcHeaders,
         body: JSON.stringify({ method: 'config:get', args: [] })
       });
       const cfg = await cfgRes.json();
@@ -100,7 +108,7 @@ describe('Headless daemon', () => {
 
       const status = await (await fetch(daemon.rpcUrl, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: rpcHeaders,
         body: JSON.stringify({ method: 'daemon:status', args: [] })
       })).json();
       assert.equal(status.ok, true);
@@ -108,9 +116,10 @@ describe('Headless daemon', () => {
       assert.equal(status.data.mode, 'daemon');
       assert.equal(status.data.daemon.pid, process.pid);
 
-      const discovery = JSON.parse(fs.readFileSync(path.join(dataDir, 'daemon.json'), 'utf8'));
       assert.equal(discovery.port, daemon.port);
       assert.equal(discovery.rpcPath, '/api/bm');
+      assert.ok(discovery.token);
+      assert.equal(status.data.daemon.token, undefined, 'token is not exposed in daemon status responses');
 
       const client = await DaemonClient.discover(dataDir);
       assert.ok(client, 'electron main can discover the daemon');
@@ -119,7 +128,7 @@ describe('Headless daemon', () => {
       assert.deepEqual(listed, []);
       client.close();
 
-      const bad = await fetch(daemon.rpcUrl, { method: 'POST', body: '{not-json' });
+      const bad = await fetch(daemon.rpcUrl, { method: 'POST', headers: rpcHeaders, body: '{not-json' });
       assert.equal(bad.status, 400);
     } finally {
       await daemon.stop();
@@ -129,6 +138,49 @@ describe('Headless daemon', () => {
     assert.equal(await DaemonClient.discover(dataDir), null);
     await assert.rejects(fetch(`${daemon.url}/health`));
     fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  test('daemon RPC rejects missing/wrong tokens before dispatch (regression)', async () => {
+    const dataDir = tmpDir('daemon-auth');
+    const daemon = await startDaemon({
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      monitor: false,
+      refreshLibrary: false,
+      logger: quietLogger(),
+      systemdRun: fakeSystemctl().run,
+      appVersion: '1.2.2'
+    });
+    try {
+      const discovery = JSON.parse(fs.readFileSync(path.join(dataDir, 'daemon.json'), 'utf8'));
+      const body = JSON.stringify({ method: 'config:set', args: ['daemon.port', 65001] });
+
+      const missing = await fetch(daemon.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      assert.equal(missing.status, 401);
+      assert.equal((await missing.json()).code, 'unauthorized');
+
+      const wrong = await fetch(daemon.rpcUrl, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer wrong-token' }, body });
+      assert.equal(wrong.status, 401);
+      assert.equal((await wrong.json()).code, 'unauthorized');
+
+      const authHeaders = { 'content-type': 'application/json', authorization: `Bearer ${discovery.token}` };
+      const cfg = await (await fetch(daemon.rpcUrl, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ method: 'config:get', args: [] })
+      })).json();
+      assert.equal(cfg.ok, true);
+      assert.equal(cfg.data.daemon.port, 8788, 'unauthorized RPC did not dispatch config:set');
+
+      const client = await DaemonClient.discover(dataDir);
+      assert.ok(client);
+      assert.equal((await client.call('daemon:status', [])).mode, 'daemon');
+      client.close();
+    } finally {
+      await daemon.stop();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   test('parseArgs handles CLI flags', () => {
@@ -168,9 +220,9 @@ describe('systemd user service management', () => {
     assert.equal(installed.ok, true);
     assert.equal(fs.existsSync(svc.unitFile), true);
     const unit = fs.readFileSync(svc.unitFile, 'utf8');
-    assert.match(unit, /ExecStart="\/usr\/bin\/node" ".*main\/daemon\.js" --host 127\.0\.0\.1 --port 8788/);
+    assert.match(unit, /ExecStart="\/usr\/bin\/node" ".*main\/daemon\.js" --host "127\.0\.0\.1" --port 8788/);
     assert.match(unit, /WantedBy=default\.target/);
-    assert.match(unit, /Environment=BLACK_MIRROR_DATA_DIR=/);
+    assert.match(unit, /Environment="BLACK_MIRROR_DATA_DIR=/);
     assert.ok(!/@[A-Z_]+@/.test(unit), 'all template placeholders replaced');
     assert.ok(fake.state.calls.some(c => c.includes('daemon-reload')));
     assert.equal(svc.status().installed, true);
@@ -236,8 +288,8 @@ describe('Versioned engine retention, rollback and custom binaries', () => {
     const dir = tmpDir('installer');
     const zipDir = tmpDir('zip');
     const zip = createZip(zipDir, {
-      'llama-server': '#!/bin/sh\necho version: 100 (abc)\n',
-      'llama-server.exe': 'MZfake'
+      'llama-server': fakeExecutable({ platform: 'linux' }),
+      'llama-server.exe': fakeExecutable({ platform: 'win32' })
     });
     const descDir = path.join(dir, 'desc');
     fs.mkdirSync(descDir, { recursive: true });
@@ -252,7 +304,8 @@ describe('Versioned engine retention, rollback and custom binaries', () => {
       install: {
         type: 'github-release-zip',
         repo: 'ggml-org/llama.cpp',
-        assetTemplate: 'llama-{tag}-bin-linux-x64.zip'
+        assetTemplate: 'llama-{tag}-bin-linux-x64.zip',
+        checksumTemplate: 'http://local/SHA256SUMS-{tag}.txt'
       },
       versionProbe: { type: 'cli', args: ['--version'], regex: 'version:\\s*(\\d+)' },
       readyProbe: { type: 'http', path: '/health' },
@@ -260,7 +313,13 @@ describe('Versioned engine retention, rollback and custom binaries', () => {
       defaultBind: '127.0.0.1'
     };
     fs.writeFileSync(path.join(descDir, 'vulkan.json'), JSON.stringify(descriptor));
+    const crypto = require('crypto');
+    const zipDigest = crypto.createHash('sha256').update(fs.readFileSync(zip)).digest('hex');
     const fetchImpl = async (url, init = {}) => {
+      if (url.includes('SHA256SUMS-')) {
+        const tag = (url.match(/SHA256SUMS-(.*)\.txt/) || [])[1] || 'b200';
+        return { ok: true, status: 200, text: async () => `${zipDigest}  llama-${tag}-bin-linux-x64.zip\n` };
+      }
       if (init && (init.method === 'HEAD' || init.method === 'head')) return { ok: true, status: 200 };
       const data = fs.readFileSync(zip);
       return {

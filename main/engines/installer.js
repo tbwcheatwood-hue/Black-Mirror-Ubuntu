@@ -10,9 +10,11 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { EngineError } = require('./adapters');
 const { isWindows, findInstalledBinary } = require('../core/util');
+const { validateArchive } = require('./archive');
 
 class EngineInstaller {
   constructor(registry, logger, opts = {}) {
@@ -20,6 +22,9 @@ class EngineInstaller {
     this.logger = logger;
     this.fetchImpl = opts.fetchImpl || fetch;
     this.maxZipBytes = opts.maxZipBytes || 3 * 1024 * 1024 * 1024; // sanity cap
+    this.maxExtractBytes = opts.maxExtractBytes || 12 * 1024 * 1024 * 1024;
+    this.maxArchiveEntries = opts.maxArchiveEntries || 20000;
+    this.downloadTimeoutMs = opts.downloadTimeoutMs !== undefined ? Number(opts.downloadTimeoutMs) : 30 * 60 * 1000;
     this.onProgress = opts.onProgress || (() => {});
   }
 
@@ -33,23 +38,23 @@ class EngineInstaller {
    *   4. expanded_assets scrape — asset names of the newest listed release
    */
   async resolveTag(descriptor, explicitTag) {
-    if (explicitTag) return { tag: explicitTag, via: 'explicit' };
+    if (explicitTag) return { tag: safeSegment(explicitTag, 'version tag'), via: 'explicit' };
     const inst = descriptor.install;
     const attempts = [];
     // 2. stable pointer
     try {
       if (inst.stableTagPointer && inst.stableTagPointer.includes('nightly-tag')) {
-        const res = await this.fetchImpl(inst.stableTagPointer, { timeout: 15000 });
+        const res = await this.fetchImpl(inst.stableTagPointer, { ...timeoutOpts(15000) });
         if (res.ok) {
           const txt = (await res.text()).trim();
-          if (/^[a-z][\w.-]*\d+$/i.test(txt)) return { tag: txt, via: 'stable-pointer' };
+          if (/^[a-z][\w.-]*\d+$/i.test(txt)) return { tag: safeSegment(txt, 'version tag'), via: 'stable-pointer' };
           attempts.push('stable-pointer: unparseable content');
         } else attempts.push(`stable-pointer: HTTP ${res.status}`);
       } else if (inst.stableTagPointer && inst.stableTagPointer.includes('api.github.com')) {
-        const res = await this.fetchImpl(inst.stableTagPointer, { timeout: 15000, headers: { 'User-Agent': 'BlackMirror' } });
+        const res = await this.fetchImpl(inst.stableTagPointer, { ...timeoutOpts(15000), headers: { 'User-Agent': 'BlackMirror' } });
         if (res.ok) {
           const j = await res.json();
-          if (j.tag_name) return { tag: j.tag_name, via: 'github-api-latest' };
+          if (j.tag_name) return { tag: safeSegment(j.tag_name, 'version tag'), via: 'github-api-latest' };
         } else attempts.push(`github-api: HTTP ${res.status}`);
       }
     } catch (e) {
@@ -62,12 +67,12 @@ class EngineInstaller {
       const bTags = tags.filter(t => /b\d+$/i.test(t))
         .map(t => ({ t, n: parseInt(t.match(/b(\d+)$/i)[1], 10) }))
         .sort((a, b) => b.n - a.n);
-      if (bTags.length) return { tag: bTags[0].t, via: 'releases-page', recentTags: bTags.slice(0, 6).map(x => x.t) };
+      if (bTags.length) return { tag: safeSegment(bTags[0].t, 'version tag'), via: 'releases-page', recentTags: bTags.slice(0, 6).map(x => x.t) };
       attempts.push('releases page: no b-tags');
       if (inst.tagStyle === 'semver') {
         const sem = tags.filter(t => /^v?\d+\.\d+\.\d+/.test(t));
         sem.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-        if (sem.length) return { tag: sem[0], via: 'releases-page-semver', recentTags: sem.slice(0, 6) };
+        if (sem.length) return { tag: safeSegment(sem[0], 'version tag'), via: 'releases-page-semver', recentTags: sem.slice(0, 6) };
         attempts.push('releases page: no semver tags');
       }
     } catch (e) {
@@ -81,7 +86,7 @@ class EngineInstaller {
   /** Scrape tag links from the releases listing page. */
   async _scrapeReleaseTags(repo) {
     const res = await this.fetchImpl(`https://github.com/${repo}/releases`, {
-      timeout: 20000,
+      ...timeoutOpts(20000),
       headers: { 'User-Agent': 'BlackMirror', 'Accept': 'text/html' }
     });
     if (!res.ok) throw new EngineError(`GitHub unreachable (${res.status})`, 'network');
@@ -97,7 +102,8 @@ class EngineInstaller {
    */
   async resolveAsset(descriptor, tag, recentTags = []) {
     const inst = descriptor.install;
-    const tryTags = [tag, ...recentTags.filter(t => t !== tag)].slice(0, 6);
+    const safeTag = safeSegment(tag, 'version tag');
+    const tryTags = [safeTag, ...recentTags.filter(t => t !== tag && safeSegmentOrNull(t, 'version tag')).map(t => safeSegment(t, 'version tag'))].slice(0, 6);
     const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
     const platformKey = `${process.platform}-${arch}`;
     let templates = [];
@@ -112,7 +118,7 @@ class EngineInstaller {
       for (const t of tryTags) {
         const url = `https://github.com/${inst.repo}/releases/download/${t}/${fill(template, t)}`;
         try {
-          const head = await this.fetchImpl(url, { method: 'HEAD', timeout: 15000 });
+          const head = await this.fetchImpl(url, { method: 'HEAD', ...timeoutOpts(15000) });
           if (head.ok || head.status === 302 || head.status === 200) {
             if (t !== tag && this.logger) this.logger.warn('installer', `asset for ${tag} missing; using ${t} instead`);
             return { url, tag: t, via: `asset-verify(${platformKey})` };
@@ -120,49 +126,75 @@ class EngineInstaller {
         } catch (_) { /* try next */ }
       }
     }
-    return { url: `https://github.com/${inst.repo}/releases/download/${tag}/${fill(templates[0], tag)}`, tag, via: 'unverified' };
+    return { url: `https://github.com/${inst.repo}/releases/download/${safeTag}/${fill(templates[0], safeTag)}`, tag: safeTag, via: 'unverified' };
   }
 
   /** Download a URL to a file with progress reporting. */
   async download(url, destFile) {
-    const res = await this.fetchImpl(url, { timeout: 0 });
+    let res;
+    try {
+      res = await this.fetchImpl(url, { ...timeoutOpts(this.downloadTimeoutMs) });
+    } catch (e) {
+      throw new EngineError(`Download failed: ${e.message}`, 'network');
+    }
     if (!res.ok) throw new EngineError(`Download failed (${res.status}) for ${url}`, 'network');
-    const total = Number(res.headers.get('content-length') || 0);
+    const total = Number((res.headers && res.headers.get && res.headers.get('content-length')) || 0);
+    if (total > this.maxZipBytes) throw new EngineError('Download exceeds size cap', 'size');
+    if (!res.body) throw new EngineError(`Download failed (empty body) for ${url}`, 'network');
     let received = 0;
     const out = fs.createWriteStream(destFile);
-    const reader = res.body.getReader ? res.body.getReader() : null;
-    await new Promise((resolve, reject) => {
-      const pump = async () => {
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            received += value.length;
-            if (received > this.maxZipBytes) throw new EngineError('Download exceeded size cap', 'size');
-            if (!out.write(Buffer.from(value))) {
-              await new Promise(r => out.once('drain', r));
-            }
-            this.onProgress({ url, received, total, ratio: total ? received / total : null });
-          }
-          out.end(resolve);
-        } catch (e) {
-          out.end();
-          reject(e);
-        }
-      };
-      if (reader) pump();
-      else {
-        // Node 18+ fetch gives a web stream; body is already a ReadableStream.
-        require('stream').Readable.fromWeb(res.body).pipe(out)
-          .on('error', reject)
-          .on('finish', resolve);
+    let outError = null;
+    out.on('error', err => { outError = err; });
+    const writeChunk = async value => {
+      if (outError) throw outError;
+      received += value.length;
+      if (received > this.maxZipBytes) throw new EngineError('Download exceeded size cap', 'size');
+      if (!out.write(Buffer.from(value))) {
+        await new Promise((resolve, reject) => {
+          const onDrain = () => { cleanup(); resolve(); };
+          const onErr = err => { cleanup(); reject(err); };
+          const cleanup = () => { out.removeListener('drain', onDrain); out.removeListener('error', onErr); };
+          out.once('drain', onDrain);
+          out.once('error', onErr);
+        });
       }
-    });
+      this.onProgress({ url, received, total, ratio: total ? received / total : null });
+    };
+    try {
+      if (typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          await writeChunk(value);
+        }
+      } else {
+        const { Readable } = require('stream');
+        for await (const value of Readable.fromWeb(res.body)) {
+          await writeChunk(value);
+        }
+      }
+      if (total && received !== total) {
+        throw new EngineError(`Download incomplete: expected ${total} bytes, got ${received}`, 'network');
+      }
+      await new Promise((resolve, reject) => {
+        out.once('error', reject);
+        out.end(resolve);
+      });
+    } catch (e) {
+      try { out.destroy(); } catch (_) { /* ignore */ }
+      throw e;
+    }
     return { bytes: received };
   }
 
   /** Extract a release archive (zip or tar.gz) into destDir. */
   async extractZip(archiveFile, destDir) {
+    // Validate every entry BEFORE invoking an external extractor.
+    await validateArchive(archiveFile, {
+      maxExtractBytes: this.maxExtractBytes,
+      maxEntries: this.maxArchiveEntries
+    });
     fs.mkdirSync(destDir, { recursive: true });
     const isTarGz = archiveFile.toLowerCase().endsWith('.tar.gz') || archiveFile.toLowerCase().endsWith('.tgz');
     if (isWindows() && !isTarGz) {
@@ -190,15 +222,16 @@ class EngineInstaller {
    * Ollama/llama.cpp — everything lands under <dataDir>/engines/<id>/<tag>.
    */
   async install(engineId, { tag } = {}) {
+    const safeId = safeSegment(engineId, 'engine id');
     const d = this._platformDescriptor(this.registry.descriptor(engineId));
     const resolved = await this.resolveTag(d, tag);
-    const resolvedTag = resolved.tag;
+    const resolvedTag = safeSegment(resolved.tag, 'version tag');
     const existing = this.registry.state(engineId).versions.find(v => v.tag === resolvedTag);
     if (existing && !d.install.url) {
       if (this.logger) this.logger.info('installer', `${engineId} ${resolvedTag} already installed`);
       return { tag: resolvedTag, via: resolved.via, dir: existing.dir, alreadyInstalled: true };
     }
-    const engineDir = path.join(this.registry.enginesDir, engineId);
+    const engineDir = path.join(this.registry.enginesDir, safeId);
     const dir = path.join(engineDir, resolvedTag);
     // Never delete a target version directory before the replacement has been
     // downloaded, extracted and validated. Previous versions stay on disk for
@@ -207,15 +240,16 @@ class EngineInstaller {
 
     if (d.install.type === 'github-release-zip') {
       const asset = await this.resolveAsset(d, resolvedTag, resolved.recentTags || []);
+      asset.tag = safeSegment(asset.tag, 'version tag');
       // Disk-space guard: refuse to start a download we cannot finish.
       await this._assertDiskSpace(this.registry.enginesDir, 600 * 1024 * 1024);
       // STAGING: extract into .staging-<tag> and validate BEFORE anything
       // touches an existing working install. Failed updates can never
       // destroy the previously working engine version.
-      const staging = path.join(this.registry.enginesDir, engineId, `.staging-${asset.tag}`);
+      const staging = path.join(engineDir, `.staging-${asset.tag}`);
       fs.rmSync(staging, { recursive: true, force: true });
       fs.mkdirSync(staging, { recursive: true });
-      const tmp = path.join(this.registry.enginesDir, engineId, archiveName(asset.url, asset.tag));
+      const tmp = path.join(engineDir, archiveName(asset.url, asset.tag));
       this.onProgress({ engineId, stage: 'downloading', url: asset.url, via: asset.via });
       try {
         await this.download(asset.url, tmp);
@@ -235,7 +269,7 @@ class EngineInstaller {
       // The verified asset may have walked to a different tag than the
       // pointer suggested — install under the tag actually shipped.
       const finalTag = asset.tag;
-      const finalDir = path.join(this.registry.enginesDir, engineId, finalTag);
+      const finalDir = path.join(engineDir, finalTag);
       const existingFinal = fs.existsSync(finalDir);
       if (existingFinal) {
         // Re-install/update of the same tag: keep the previous known-good tree
@@ -250,9 +284,14 @@ class EngineInstaller {
       // e.g. Ollama — download the official installer; user runs it (or we
       // launch it on Windows). We do NOT modify their existing installs.
       const url = d.install.url;
-      const tmp = path.join(this.registry.enginesDir, engineId, 'installer.exe');
+      const tmp = path.join(engineDir, 'installer.exe');
       this.onProgress({ engineId, stage: 'downloading', url });
       await this.download(url, tmp);
+      if (d.install.checksumTemplate || d.install.repo) {
+        await this._verifyChecksum(d, { tag: resolvedTag, url }, tmp);
+      } else if (this.logger) {
+        this.logger.warn('installer', `no checksum source declared for ${d.id} installer — download was not hash-verified`);
+      }
       if (isWindows()) {
         this.onProgress({ engineId, stage: 'launching-installer' });
         const { spawn: sp } = require('child_process');
@@ -285,36 +324,82 @@ class EngineInstaller {
     }
   }
 
-  /**
-   * Verify an official checksum when the descriptor provides a source.
-   * (llama.cpp does not publish per-asset checksums; Ollama installers are
-   * verified by the OS installer. The mechanism exists for descriptors that
-   * do — absence of a source is reported, never silently skipped.)
-   */
-  async _verifyChecksum(descriptor, asset, archiveFile) {
-    const inst = descriptor.install;
-    if (!inst.checksumTemplate) {
-      if (this.logger) this.logger.info('installer', `no official checksum published for ${descriptor.id} — archive integrity enforced by extraction validation`);
-      return { verified: false, reason: 'no official checksum source in descriptor' };
-    }
-    const url = inst.checksumTemplate.replace('{tag}', asset.tag);
-    const res = await this.fetchImpl(url, { timeout: 20000 });
+  async _sha256File(file) {
+    const hash = crypto.createHash('sha256');
+    await new Promise((resolve, reject) => {
+      const stream = fs.createReadStream(file);
+      stream.on('data', chunk => hash.update(chunk));
+      stream.on('end', resolve);
+      stream.on('error', reject);
+    });
+    return hash.digest('hex');
+  }
+
+  async _checksumFromTemplate(inst, asset, name) {
+    const url = String(inst.checksumTemplate)
+      .replaceAll('{tag}', asset.tag)
+      .replaceAll('{asset}', encodeURIComponent(name));
+    let res;
+    try { res = await this.fetchImpl(url, { ...timeoutOpts(20000) }); }
+    catch (e) { throw new EngineError(`Checksum source unreachable (${e.message}) — refusing to install without verification.`, 'checksum'); }
     if (!res.ok) throw new EngineError(`Checksum source unreachable (HTTP ${res.status}) — refusing to install without verification.`, 'checksum');
     const text = await res.text();
-    const name = asset.url.split('/').pop();
-    const line = text.split(/\r?\n/).find(l => l.includes(name));
-    if (!line) throw new EngineError(`Checksum list does not contain ${name} — refusing install.`, 'checksum');
-    const expected = line.trim().split(/\s+/)[0].toLowerCase();
-    const actual = require('crypto').createHash('sha256').update(fs.readFileSync(archiveFile)).digest('hex');
-    if (actual !== expected) throw new EngineError(`Checksum mismatch for ${name}: expected ${expected}, got ${actual}. Archive corrupted or tampered — nothing was installed.`, 'checksum');
-    return { verified: true, sha256: actual };
+    for (const line of text.split(/\r?\n/)) {
+      const m = /^\s*([0-9a-fA-F]{64})\s+[* ]?(.+?)\s*$/.exec(line);
+      if (m && (m[2] === name || path.basename(m[2]) === name)) {
+        return { expected: m[1].toLowerCase(), source: 'checksum-template' };
+      }
+    }
+    throw new EngineError(`Checksum list does not contain ${name} — refusing install.`, 'checksum');
+  }
+
+  async _checksumFromGitHub(inst, asset, name) {
+    const apiUrl = `https://api.github.com/repos/${inst.repo}/releases/tags/${encodeURIComponent(asset.tag)}`;
+    let res;
+    try {
+      res = await this.fetchImpl(apiUrl, {
+        ...timeoutOpts(20000),
+        headers: { 'User-Agent': 'BlackMirror', 'Accept': 'application/vnd.github+json' }
+      });
+    } catch (e) {
+      throw new EngineError(`GitHub checksum source unreachable (${e.message}) — refusing to install without verification.`, 'checksum');
+    }
+    if (!res.ok) {
+      throw new EngineError(`GitHub checksum source unreachable (HTTP ${res.status}) — refusing to install without verification.`, 'checksum');
+    }
+    let release;
+    try { release = await res.json(); }
+    catch (_) { throw new EngineError('GitHub checksum response was not valid JSON — refusing install.', 'checksum'); }
+    const item = (release && Array.isArray(release.assets) ? release.assets : []).find(a => a && a.name === name);
+    if (!item) throw new EngineError(`GitHub release ${asset.tag} does not list ${name} — refusing install.`, 'checksum');
+    const m = /^sha256:([0-9a-f]{64})$/i.exec(String(item.digest || ''));
+    if (!m) throw new EngineError(`GitHub release ${asset.tag} has no SHA256 digest for ${name} — refusing install without verification.`, 'checksum');
+    return { expected: m[1].toLowerCase(), source: 'github-release-digest' };
   }
 
   /**
-   * Validate a staged engine tree BEFORE activation: the expected server
-   * binary must exist and be executable-looking. Catches wrong-arch assets,
-   * incomplete downloads and failed extractions before anything is replaced.
+   * Verify an archive against an official checksum source. Fail closed:
+   * a descriptor checksum template or GitHub's immutable release-asset
+   * SHA256 digest is required before an engine archive is extracted.
    */
+  async _verifyChecksum(descriptor, asset, archiveFile) {
+    const inst = descriptor.install || {};
+    const name = assetFileName(asset.url);
+    let expected, source;
+    if (inst.checksumTemplate) {
+      ({ expected, source } = await this._checksumFromTemplate(inst, asset, name));
+    } else if (inst.repo) {
+      ({ expected, source } = await this._checksumFromGitHub(inst, asset, name));
+    } else {
+      throw new EngineError(`No checksum source for ${descriptor.id} (${name}) — refusing to install without verification.`, 'checksum');
+    }
+    const actual = await this._sha256File(archiveFile);
+    if (actual !== expected) {
+      throw new EngineError(`Checksum mismatch for ${name}: expected ${expected}, got ${actual}. Archive corrupted or tampered — nothing was installed.`, 'checksum');
+    }
+    return { verified: true, sha256: actual, source };
+  }
+
   /** Apply per-OS install overrides without mutating the shared descriptor. */
   _platformDescriptor(d) {
     const plat = d.install && d.install.platforms && d.install.platforms[process.platform];
@@ -322,6 +407,11 @@ class EngineInstaller {
     return { ...d, serverBinary: plat.serverBinary || d.serverBinary, install: { ...d.install, ...plat } };
   }
 
+  /**
+   * Validate a staged engine tree BEFORE activation: the expected server
+   * binary must be a regular, contained host executable (ELF/PE magic and
+   * architecture checked), not a symlink, script, directory or wrong asset.
+   */
   _validateStaged(descriptor, stagingDir) {
     const serverBinary = descriptor.serverBinary;
     if (!serverBinary) return { ok: true };
@@ -332,24 +422,68 @@ class EngineInstaller {
         `Staged ${descriptor.id} archive does not contain the expected ${exeName} binary — wrong asset, wrong architecture, or corrupted archive. Nothing was installed; your previous version is untouched.`,
         'invalid-archive');
     }
+    let stat;
+    try { stat = fs.lstatSync(found); } catch (e) {
+      throw new EngineError(`Cannot inspect staged ${exeName}: ${e.message}`, 'invalid-archive');
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new EngineError(`Staged ${exeName} is not a regular file — refusing to activate it.`, 'invalid-archive');
+    }
+    let rootReal, foundReal;
+    try {
+      rootReal = fs.realpathSync(stagingDir);
+      foundReal = fs.realpathSync(found);
+    } catch (e) {
+      throw new EngineError(`Cannot resolve staged ${exeName}: ${e.message}`, 'invalid-archive');
+    }
+    const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+    const contains = process.platform === 'win32'
+      ? foundReal.toLowerCase().startsWith(rootPrefix.toLowerCase())
+      : foundReal.startsWith(rootPrefix);
+    if (!contains) {
+      throw new EngineError(`Staged ${exeName} resolves outside the staging directory — refusing to activate it.`, 'invalid-archive');
+    }
+    assertExecutableFormat(found, descriptor.id, exeName);
     try { fs.chmodSync(found, 0o755); } catch (_) { /* Windows or read-only */ }
     return { ok: true, binary: found };
   }
 
   /** Uninstall one version (only files inside Black Mirror's engines dir). */
   uninstall(engineId, tag) {
+    safeSegment(engineId, 'engine id');
+    safeSegment(tag, 'version tag');
     const st = this.registry.state(engineId);
     const v = st.versions.find(v => v.tag === tag);
     if (!v) throw new EngineError(`Version ${tag} not installed`, 'not-installed');
-    // Safety: only remove inside our engines dir.
+    // Safety: only remove a version directory strictly inside our engines dir.
     const base = path.resolve(this.registry.enginesDir);
     const dir = path.resolve(v.dir);
-    if (!dir.startsWith(base)) {
+    if (dir === base || !dir.startsWith(base + path.sep)) {
       throw new EngineError('Refusing to remove a directory outside Black Mirror engines folder', 'safety');
     }
     fs.rmSync(dir, { recursive: true, force: true });
     return this.registry.removeVersion(engineId, tag);
   }
+}
+
+function timeoutOpts(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return {};
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return { signal: AbortSignal.timeout(ms) };
+  }
+  return {};
+}
+
+function safeSegmentOrNull(value, label) {
+  try { return safeSegment(value, label); } catch (_) { return null; }
+}
+
+function safeSegment(value, label) {
+  const s = String(value == null ? '' : value);
+  if (!s || s === '.' || s === '..' || s.includes('..') || !/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(s)) {
+    throw new EngineError(`Unsafe ${label} "${s}" — refusing a path with traversal or unusual characters.`, 'unsafe-path');
+  }
+  return s;
 }
 
 function archiveName(url, tag) {
@@ -358,4 +492,62 @@ function archiveName(url, tag) {
   return `${tag || 'engine'}.zip`;
 }
 
-module.exports = { EngineInstaller, archiveName };
+function assetFileName(url) {
+  try {
+    const part = new URL(String(url)).pathname.split('/').pop() || '';
+    return decodeURIComponent(part);
+  } catch (_) {
+    return String(url || '').split('?')[0].split('/').pop() || '';
+  }
+}
+
+const ARCH_MACHINE = {
+  linux: { x64: 0x3e, arm64: 0xb7, ia32: 0x03, arm: 0x28, riscv64: 0xf3 },
+  win32: { x64: 0x8664, arm64: 0xaa64, ia32: 0x014c, arm: 0x01c4 }
+};
+
+function assertExecutableFormat(file, engineId, exeName) {
+  const fail = msg => {
+    throw new EngineError(`Staged ${engineId} ${exeName} is not a valid executable for ${process.platform}/${process.arch}: ${msg}`, 'invalid-archive');
+  };
+  const fd = fs.openSync(file, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.size < 64) fail('file is too small to be an engine binary');
+    if (process.platform === 'linux') {
+      const head = Buffer.alloc(64);
+      fs.readSync(fd, head, 0, 64, 0);
+      if (head[0] !== 0x7f || head[1] !== 0x45 || head[2] !== 0x4c || head[3] !== 0x46) fail('missing ELF magic');
+      const cls = head[4];
+      const endian = head[5];
+      if (endian !== 1 && endian !== 2) fail('unknown ELF byte order');
+      const machine = endian === 1 ? head.readUInt16LE(18) : head.readUInt16BE(18);
+      const expected = ARCH_MACHINE.linux[process.arch];
+      if (expected && machine !== expected) {
+        fail(`ELF machine 0x${machine.toString(16)} does not match host architecture ${process.arch}`);
+      }
+      if ((process.arch === 'x64' || process.arch === 'arm64') && cls !== 2) fail('expected a 64-bit ELF binary');
+      if ((process.arch === 'ia32' || process.arch === 'arm') && cls !== 1) fail('expected a 32-bit ELF binary');
+    } else if (process.platform === 'win32') {
+      const mz = Buffer.alloc(64);
+      fs.readSync(fd, mz, 0, 64, 0);
+      if (mz[0] !== 0x4d || mz[1] !== 0x5a) fail('missing MZ header');
+      const peOffset = mz.readUInt32LE(0x3c);
+      if (peOffset < 0x40 || peOffset + 26 > stat.size) fail('invalid PE header offset');
+      const pe = Buffer.alloc(26);
+      fs.readSync(fd, pe, 0, 26, peOffset);
+      if (pe[0] !== 0x50 || pe[1] !== 0x45 || pe[2] !== 0 || pe[3] !== 0) fail('missing PE signature');
+      const machine = pe.readUInt16LE(4);
+      const expected = ARCH_MACHINE.win32[process.arch];
+      if (expected && machine !== expected) {
+        fail(`PE machine 0x${machine.toString(16)} does not match host architecture ${process.arch}`);
+      }
+      const optMagic = pe.readUInt16LE(24);
+      if (optMagic !== 0x10b && optMagic !== 0x20b) fail('missing PE optional header magic');
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+module.exports = { EngineInstaller, archiveName, assetFileName, assertExecutableFormat, safeSegment };

@@ -18,6 +18,7 @@ const http = require('http');
 const crypto = require('crypto');
 const path = require('path');
 const os = require('os');
+const net = require('net');
 
 const { DEFAULTS } = require('../core/config');
 const { PARAM_SCHEMA } = require('../engines/adapters');
@@ -81,6 +82,14 @@ function withTimeout(promise, ms, makeError) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+function isLoopbackHost(host) {
+  const raw = String(host || '').trim().toLowerCase();
+  const h = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  if (h === 'localhost' || h === '::1') return true;
+  if (h.startsWith('::ffff:')) return isLoopbackHost(h.slice(7));
+  return net.isIPv4(h) && h.split('.')[0] === '127';
+}
+
 class OpenAIGateway {
   constructor({ controller, registry, library, config, logger, onEvent, fetchImpl, ...opts } = {}) {
     this.controller = controller;
@@ -142,6 +151,17 @@ class OpenAIGateway {
     this._state.error = null;
     this._state.host = host;
     this._state.configuredPort = port;
+
+    // Fail closed: an interface reachable beyond this machine must never
+    // expose unauthenticated model access.
+    if (!isLoopbackHost(host) && !(cfg.apiKey && String(cfg.apiKey).length)) {
+      const message = `Gateway bind ${host} is reachable beyond this machine and requires a Bearer API key. Generate an API key or bind to 127.0.0.1.`;
+      this._state.running = false;
+      this._state.port = null;
+      this._state.error = message;
+      this._emit({ type: 'gateway-error', message });
+      throw new GatewayError(400, message, 'invalid_request_error', 'auth_required');
+    }
 
     this._starting = new Promise((resolve, reject) => {
       const server = http.createServer((req, res) => {
@@ -292,6 +312,12 @@ class OpenAIGateway {
   rotateApiKey() { return this.generateApiKey(); }
 
   clearApiKey() {
+    const cfg = this._gatewayCfg();
+    const boundHost = (this._server && this._state.host) ? this._state.host : String(cfg.bind || '127.0.0.1');
+    if (!isLoopbackHost(boundHost)) {
+      throw new GatewayError(409, `Cannot disable authentication while the gateway is bound to ${boundHost}. Bind to 127.0.0.1 first.`,
+        'invalid_request_error', 'auth_required');
+    }
     this._setApiKey(null);
     this._emit({ type: 'gateway-key-rotated' });
     return null;
@@ -938,6 +964,10 @@ class OpenAIGateway {
 
   async _readJsonBody(req) {
     const maxBytes = 64 * 1024 * 1024;
+    const declared = Number(req.headers && req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new GatewayError(413, 'Request body is too large', 'invalid_request_error', 'request_too_large');
+    }
     const chunks = [];
     let size = 0;
     for await (const chunk of req) {
@@ -1050,11 +1080,33 @@ class OpenAIGateway {
     }
   }
 
+  _hostAllowed(req, bindHost) {
+    // For loopback binds, reject foreign Host headers (DNS rebinding): a web
+    // page resolving its own hostname to 127.0.0.1 must not reach the gateway.
+    if (!isLoopbackHost(bindHost)) return true;
+    const raw = String((req.headers && req.headers.host) || '').trim();
+    if (!raw) return false;
+    let hostname;
+    try { hostname = new URL(`http://${raw}`).hostname.toLowerCase(); }
+    catch (_) { return false; }
+    return isLoopbackHost(hostname);
+  }
+
+  _isJsonRequest(req) {
+    const raw = String((req.headers && req.headers['content-type']) || '').trim().toLowerCase();
+    const mediaType = raw.split(';')[0].trim();
+    return mediaType === 'application/json' || /^application\/[a-z0-9.+-]+\+json$/.test(mediaType);
+  }
+
   async _handle(req, res) {
     const cfg = this._gatewayCfg();
     let url;
     try { url = new URL(req.url || '/', 'http://gateway.local'); }
     catch (_) { return this._sendError(res, 400, 'Bad request URL', 'invalid_request_error', 'bad_url'); }
+    const bindHost = this._state.host || String(cfg.bind || '127.0.0.1').trim() || '127.0.0.1';
+    if (!this._hostAllowed(req, bindHost)) {
+      return this._sendError(res, 403, 'Host header is not allowed for this gateway bind address', 'invalid_request_error', 'invalid_host');
+    }
     const pathname = (url.pathname.replace(/\/+$/, '') || '/');
 
     if (req.method === 'OPTIONS') {
@@ -1083,6 +1135,9 @@ class OpenAIGateway {
     }
 
     if (req.method === 'POST' && POST_ROUTES.has(pathname)) {
+      if (!this._isJsonRequest(req)) {
+        return this._sendError(res, 415, 'Content-Type must be application/json', 'invalid_request_error', 'unsupported_media_type');
+      }
       const body = await this._readJsonBody(req);
       const requested = body && body.model !== undefined && body.model !== null ? String(body.model) : '';
       const target = await this._resolveTarget(requested, cfg);

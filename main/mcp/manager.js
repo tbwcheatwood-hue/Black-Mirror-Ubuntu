@@ -304,6 +304,9 @@ class McpManager {
   }
 
   async setApproval(toolName, allowed) {
+    if (this._initialized && !this.toolMap.has(toolName)) {
+      throw new Error(`Unknown MCP tool: ${toolName}`);
+    }
     const approvals = this._approvals();
     if (allowed) approvals[toolName] = true;
     else delete approvals[toolName];

@@ -21,11 +21,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=@APP_ROOT@
-Environment=BLACK_MIRROR_DATA_DIR=@DATA_DIR@
-Environment=BLACK_MIRROR_APP_ROOT=@APP_ROOT@
+WorkingDirectory="@APP_ROOT@"
+Environment="BLACK_MIRROR_DATA_DIR=@DATA_DIR@"
+Environment="BLACK_MIRROR_APP_ROOT=@APP_ROOT@"
 Environment=NODE_ENV=production
-ExecStart="@NODE@" "@APP_ROOT@/main/daemon.js" --host @HOST@ --port @PORT@
+ExecStart="@NODE@" "@APP_ROOT@/main/daemon.js" --host "@HOST@" --port @PORT@
 Restart=on-failure
 RestartSec=3
 KillMode=mixed
@@ -47,7 +47,10 @@ function resolveAppRoot() {
 }
 
 function escapeUnitValue(value) {
-  return String(value).replace(/%/g, '%%').replace(/"/g, '\\"');
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/%/g, '%%')
+    .replace(/"/g, '\\"');
 }
 
 function defaultRunner(cmd, args) {
@@ -96,6 +99,14 @@ class DaemonService {
     } catch (_) { /* use embedded fallback */ }
     const host = opts.host || this.host || '127.0.0.1';
     const port = opts.port === undefined ? this.port : Number(opts.port);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new EngineError(`Invalid service port: ${opts.port}`, 'bad-unit-value');
+    }
+    for (const [key, value] of Object.entries({ APP_ROOT: appRoot, DATA_DIR: this.dataDir, NODE: opts.nodePath || this.nodePath, HOST: host })) {
+      if (/[\r\n\0]/.test(String(value))) {
+        throw new EngineError(`Invalid ${key} for service unit: control characters are not allowed.`, 'bad-unit-value');
+      }
+    }
     const values = {
       APP_ROOT: escapeUnitValue(appRoot),
       DATA_DIR: escapeUnitValue(this.dataDir),

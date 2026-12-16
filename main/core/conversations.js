@@ -45,9 +45,12 @@ class Conversations {
   }
 
   _file(id) {
-    // ids are numeric strings we generate — sanitize anyway
-    const safe = String(id).replace(/[^a-zA-Z0-9_-]/g, '');
-    return path.join(this.dir, `conv-${safe}.json`);
+    // ids are numeric strings we generate — reject anything else instead of
+    // sanitizing it into a different conversation's filename.
+    if (id === undefined || id === null) throw new Error('Invalid conversation id');
+    const raw = String(id);
+    if (!/^[A-Za-z0-9_-]+$/.test(raw)) throw new Error(`Invalid conversation id: ${raw}`);
+    return path.join(this.dir, `conv-${raw}.json`);
   }
 
   _readRaw(id) {

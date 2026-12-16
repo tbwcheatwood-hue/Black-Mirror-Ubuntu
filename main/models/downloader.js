@@ -280,7 +280,6 @@ class GgufDownloader {
   start(opts = {}) {
     if (!opts.destinationDir && !opts.destDir) throw new DownloadError('Choose a download directory first', 'no-destination');
     const destinationDir = path.resolve(String(opts.destinationDir || opts.destDir));
-    fs.mkdirSync(destinationDir, { recursive: true });
     const fileName = sanitizeGgufName(opts.fileName || opts.path || opts.filePath || opts.url);
     const destPath = path.join(destinationDir, fileName);
     const partPath = destPath + '.part';
@@ -288,10 +287,17 @@ class GgufDownloader {
     const filePath = opts.path || opts.filePath || fileName;
     const url = opts.url || opts.downloadUrl;
     if (!/^https?:\/\//i.test(String(url || ''))) throw new DownloadError('A valid download URL is required', 'bad-url');
+    // Validate the request before creating the destination directory.
+    fs.mkdirSync(destinationDir, { recursive: true });
     const id = opts.id || downloadId(repoId, filePath, destPath);
     let rec = this.store.data.downloads[id];
     if (rec && this._active.has(id)) return this._snapshot(rec);
     if (rec && rec.status === 'completed' && fs.existsSync(rec.destPath)) return this._snapshot(rec);
+    // Never overwrite an existing model file. The user may have a different
+    // model (or a previous download) at this path; refuse before any transfer.
+    if (fs.existsSync(destPath)) {
+      throw new DownloadError(`A file already exists at ${destPath}. Choose another folder or rename the existing file; it was not overwritten.`, 'dest-exists');
+    }
     if (rec && rec.status === 'paused') return this.resume(id);
     if (!rec) {
       rec = {
@@ -457,16 +463,35 @@ class GgufDownloader {
       }
       if (controller.signal.aborted) throw abortError();
 
+      // Verify the complete file size before publishing it. A truncated
+      // transfer must never become a "completed" model.
+      let actualSize = 0;
+      try { actualSize = fs.statSync(rec.partPath).size; } catch (_) { /* handled below */ }
+      const expectedSize = Number(rec.sizeBytes || rec.totalBytes || 0);
+      if (expectedSize > 0 && actualSize !== expectedSize) {
+        rec.downloadedBytes = actualSize;
+        throw new DownloadError(`Download incomplete: expected ${expectedSize} bytes, got ${actualSize}`, 'truncated');
+      }
       fs.mkdirSync(path.dirname(rec.destPath), { recursive: true });
+      const failDestExists = () => {
+        try { fs.rmSync(rec.partPath, { force: true }); } catch (_) { /* ignore */ }
+        throw new DownloadError(`Destination already exists: ${rec.destPath}. The existing file was not overwritten.`, 'dest-exists');
+      };
+      if (fs.existsSync(rec.destPath)) failDestExists();
+      // Publish without replacing a file that appeared during the transfer.
+      let linked = false;
       try {
-        fs.renameSync(rec.partPath, rec.destPath);
+        fs.linkSync(rec.partPath, rec.destPath);
+        linked = true;
       } catch (e) {
-        if (e && (e.code === 'EEXIST' || e.code === 'EPERM')) {
-          fs.rmSync(rec.destPath, { force: true });
-          fs.renameSync(rec.partPath, rec.destPath);
-        } else {
-          throw e;
-        }
+        if (e && e.code === 'EEXIST') failDestExists();
+        // Filesystems without hard links: fall through to the checked rename.
+      }
+      if (linked) {
+        fs.rmSync(rec.partPath, { force: true });
+      } else {
+        if (fs.existsSync(rec.destPath)) failDestExists();
+        fs.renameSync(rec.partPath, rec.destPath);
       }
       rec.status = 'completed';
       rec.completedAt = Date.now();

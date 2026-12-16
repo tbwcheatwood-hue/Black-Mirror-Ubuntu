@@ -15,7 +15,7 @@
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { isWindows, sleep } = require('../core/util');
 const { checkPort } = require('./ports');
 const { JsonStore } = require('../core/store');
@@ -26,9 +26,47 @@ const { detectOOM } = require('./logparse');
 
 const MAX_LOG_LINES = 800; // in-memory ring per process
 
+// PIDs spawned by this process. The exit hook kills any child still alive on
+// an abrupt app exit so a crash cannot leave detached inference servers.
+const liveChildren = new Map();
+let exitCleanupInstalled = false;
+
+function cleanupLiveChildrenSync() {
+  for (const rec of [...liveChildren.values()]) {
+    const pid = Number(rec.pid);
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+    if (isWindows()) {
+      try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }); } catch (_) { /* best effort */ }
+      continue;
+    }
+    const targets = [pid];
+    try { targets.push(...proctree.collectDescendants(pid)); } catch (_) { /* process gone */ }
+    if (rec.processGroup) { try { process.kill(-pid, 'SIGKILL'); } catch (_) { /* not a group leader */ } }
+    for (const target of targets) {
+      try { process.kill(target, 'SIGKILL'); } catch (_) { /* already gone */ }
+    }
+  }
+  liveChildren.clear();
+}
+
+function trackLiveChild(pid, processGroup) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 1) return;
+  liveChildren.set(n, { pid: n, processGroup: !!processGroup });
+  if (!exitCleanupInstalled) {
+    exitCleanupInstalled = true;
+    process.once('exit', cleanupLiveChildrenSync);
+  }
+}
+
+function untrackLiveChild(pid) {
+  if (pid !== undefined && pid !== null) liveChildren.delete(Number(pid));
+}
+
 class DuplicateProcessError extends Error {
   constructor(key, existing) {
-    super(`This model is already served by Black Mirror (process ${existing.pid}, port ${existing.port}). Stop it first or use a different port.`);
+    const what = existing && existing.pid ? `process ${existing.pid}` : 'a process that is still starting';
+    super(`This model is already served by Black Mirror (${what}, port ${existing && existing.port}). Stop it first or use a different port.`);
     this.name = 'DuplicateProcessError';
     this.code = 'duplicate';
     this.key = key;
@@ -46,6 +84,11 @@ class ServerController {
     fs.mkdirSync(this.logDir, { recursive: true });
     /** key -> {pid, proc, engineId, model, port, bind, startedAt, logs, status, logFile} */
     this.processes = new Map();
+    // Synchronous launch reservations prevent two concurrent starts from
+    // passing the duplicate/port checks before either one inserts a process.
+    this._pendingLaunches = new Map();
+    this._pendingPorts = new Map();
+    this._orphanCleanupFailed = [];
     this.onEvent = opts.onEvent || (() => {});
     this.readyTimeoutMs = opts.readyTimeoutMs || 180000;
     this.fetchImpl = opts.fetchImpl || ((...a) => fetch(...a));
@@ -72,55 +115,56 @@ class ServerController {
 
   _saveOwnership() {
     try {
-      this._ownershipStore.data.records = [...this.processes.values()]
+      const active = [...this.processes.values()]
         .filter(p => p.pid && p.status !== 'stopped')
         .map(p => ({
           id: p.id, pid: p.pid, engineId: p.engineId, model: p.model,
           modelPath: p.modelPath || null, port: p.port, bind: p.bind,
           startedAt: p.startedAt, exePath: p.exePath || null,
-          startTime: p.startTime || null
+          startTime: p.startTime || null, processGroup: p.processGroup !== false
         }));
+      this._ownershipStore.data.records = [...active, ...(this._orphanCleanupFailed || [])];
       this._ownershipStore.save();
     } catch (_) { /* non-fatal */ }
   }
 
   /**
-   * Startup recovery: classify persisted ownership records.
+   * Startup recovery: clean up stale managed processes.
    *  - process gone            → record cleared (clean outcome)
-   *  - identity VERIFIED       → adopted as owned & stoppable (status 'recovered')
+   *  - identity VERIFIED       → stopped as an orphan, then record cleared
    *  - identity CANNOT verify  → classified external, never stopped, reported
-   * Never trusts a PID alone: executable + command line + start time must match.
+   * Never trusts a PID alone: exact executable, exact model argument and
+   * matching start time are all required before terminating anything.
    */
-  recoverAtStartup() {
+  async recoverAtStartup() {
     const records = (this._ownershipStore.data.records || []).slice();
-    const adopted = [];
     const external = [];
     const cleared = [];
+    const stopped = [];
+    const cleanupFailed = [];
+    this._orphanCleanupFailed = [];
     for (const rec of records) {
       const snap = ownership.snapshotProcess(rec.pid);
       if (!snap) { cleared.push(rec); continue; }
       const verdict = ownership.verifyOwnership(rec, snap);
-      if (verdict.owned) {
-        adopted.push({ ...rec, recoveredStatus: 'running' });
-        const p = {
-          id: rec.id, pid: rec.pid, engineId: rec.engineId, model: rec.model,
-          family: null, displayName: rec.model ? path.basename(String(rec.model)) : rec.engineId,
-          port: rec.port, bind: rec.bind, params: {}, startedAt: rec.startedAt,
-          pidRecovered: true, exePath: rec.exePath, startTime: rec.startTime,
-          proc: null, logs: [], status: 'running', logFile: null,
-          readyUrl: rec.port ? `http://127.0.0.1:${rec.port}/health` : null, adapter: 'openai'
-        };
-        this.processes.set(rec.id, p);
-      } else {
+      if (!verdict.owned) {
         external.push({ ...rec, snapshot: { exe: snap.exe, cmdline: snap.cmdline.slice(0, 8) }, reason: verdict.reason });
+        continue;
+      }
+      const tree = await proctree.killOwnedTree(rec.pid, { processGroup: false });
+      if (tree.confirmedDead) {
+        stopped.push({ ...rec, descendants: tree.descendants.length });
+      } else {
+        cleanupFailed.push({ ...rec, aliveAfter: tree.aliveAfter, refused: tree.refused });
+        this._orphanCleanupFailed.push(rec);
       }
     }
     this.recoveredExternal = external;
     this._saveOwnership();
-    if (adopted.length || external.length) {
-      this.logger.info('controller', `recovery: ${adopted.length} adopted, ${external.length} external-unverified, ${cleared.length} gone`);
+    if (stopped.length || cleanupFailed.length || external.length) {
+      this.logger.info('controller', `recovery: ${stopped.length} stale cleaned, ${cleanupFailed.length} cleanup-failed, ${external.length} external-unverified, ${cleared.length} gone`);
     }
-    return { adopted, external, cleared };
+    return { adopted: [], external, cleared, stopped, cleanupFailed };
   }
 
   /** TCP liveness of the API port (true when something accepts connections). */
@@ -248,6 +292,13 @@ class ServerController {
 
   _emit(event, payload) { this.onEvent({ event, ...payload, ts: Date.now() }); }
 
+  _releaseReservation(key, port, reservation) {
+    if (!reservation) return;
+    if (this._pendingLaunches.get(key) === reservation) this._pendingLaunches.delete(key);
+    const p = Number(port);
+    if (Number.isInteger(p) && this._pendingPorts.get(p) === reservation) this._pendingPorts.delete(p);
+  }
+
   _recordOom(p, oom, line) {
     if (!p || p.oom) return;
     const params = p.params || {};
@@ -348,56 +399,82 @@ class ServerController {
     if (existing && ['starting', 'running', 'degraded'].includes(existing.status)) {
       throw new DuplicateProcessError(key, this._public(existing));
     }
+    const pending = this._pendingLaunches.get(key);
+    if (pending) throw new DuplicateProcessError(key, pending);
     // Engines that run their own server (LM Studio) are attached, not spawned:
     // no port to claim (the engine already listens there), no process to own.
-    if (d.lifecycle === 'attach') return this._startAttached(d, adapter, { ...opts, model });
+    if (d.lifecycle === 'attach') {
+      const reservation = { id: null, pid: null, port: opts.port, model, key };
+      this._pendingLaunches.set(key, reservation);
+      try { return await this._startAttached(d, adapter, { ...opts, model }); }
+      finally { this._releaseReservation(key, null, reservation); }
+    }
 
     // Another managed server may already use the same port with a different model.
+    const portNumber = Number(opts.port);
     for (const p of this.processes.values()) {
-      if (p.port === opts.port && ['starting', 'running', 'degraded'].includes(p.status)) {
+      if (Number(p.port) === portNumber && ['starting', 'running', 'degraded'].includes(p.status)) {
         throw new EngineError(`Port ${opts.port} is already used by a Black Mirror server (${p.model}). Pick another port.`, 'port-busy');
       }
     }
-    // External port occupant?
-    const portState = await checkPort(opts.port, opts.bind || '127.0.0.1');
-    if (!portState.free) {
-      throw new EngineError(`Port ${opts.port} is already in use by another application (${portState.reason}). Choose a different API port.`, 'port-busy');
+    const pendingPort = Number.isInteger(portNumber) ? this._pendingPorts.get(portNumber) : null;
+    if (pendingPort) {
+      throw new EngineError(`Port ${opts.port} is already being claimed by a Black Mirror server (${pendingPort.model}). Pick another port.`, 'port-busy');
     }
 
-    // ---- executable + args ----
-    let exe;
-    try { exe = adapter.executablePath(); }
-    catch (e) { throw e; }
-    const params = { ...(opts.params || {}) };
-    // Auto-pair multimodal models with their linked mmproj projector. An
-    // explicit params.mmprojPath always wins; library.linkedMmprojFor respects
-    // manual overrides and only falls back to a confident automatic match.
-    if (d.family === 'llama.cpp' && !params.mmprojPath && opts.modelPath && this.library && opts.autoMmproj !== false) {
-      try {
-        const profile = typeof this.library.getProfile === 'function' ? this.library.getProfile(model) : null;
-        let linked = profile && profile.mmprojPath ? profile.mmprojPath : null;
-        if (!linked && typeof this.library.linkedMmprojFor === 'function') linked = this.library.linkedMmprojFor(model);
-        if (linked) params.mmprojPath = linked;
-      } catch (_) { /* auto-pairing is best-effort and must never block launch */ }
+    // Reserve the model key and port synchronously BEFORE any await so two
+    // concurrent start() calls cannot both pass the checks above.
+    const reservation = { id: null, pid: null, port: opts.port, model, key };
+    this._pendingLaunches.set(key, reservation);
+    if (Number.isInteger(portNumber)) this._pendingPorts.set(portNumber, reservation);
+    let reservationHeld = true;
+    let exe, params, args, id, logFile, p;
+    try {
+      // External port occupant?
+      const portState = await checkPort(opts.port, opts.bind || '127.0.0.1');
+      if (!portState.free) {
+        throw new EngineError(`Port ${opts.port} is already in use by another application (${portState.reason}). Choose a different API port.`, 'port-busy');
+      }
+
+      // ---- executable + args ----
+      try { exe = adapter.executablePath(); }
+      catch (e) { throw e; }
+      params = { ...(opts.params || {}) };
+      // Auto-pair multimodal models with their linked mmproj projector. An
+      // explicit params.mmprojPath always wins; library.linkedMmprojFor respects
+      // manual overrides and only falls back to a confident automatic match.
+      if (d.family === 'llama.cpp' && !params.mmprojPath && opts.modelPath && this.library && opts.autoMmproj !== false) {
+        try {
+          const profile = typeof this.library.getProfile === 'function' ? this.library.getProfile(model) : null;
+          let linked = profile && profile.mmprojPath ? profile.mmprojPath : null;
+          if (!linked && typeof this.library.linkedMmprojFor === 'function') linked = this.library.linkedMmprojFor(model);
+          if (linked) params.mmprojPath = linked;
+        } catch (_) { /* auto-pairing is best-effort and must never block launch */ }
+      }
+      args = adapter.buildServerArgs(model, params, { port: opts.port, bind: opts.bind || '127.0.0.1' });
+
+      id = 'srv-' + (this._nextId++);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      logFile = path.join(this.logLogDirSafe(), `${id}-${d.id}-${stamp}.log`);
+
+      p = {
+        id, engineId: opts.engineId, model,
+        family: d.family,
+        displayName: opts.modelDisplayName || opts.modelName || path.basename(String(model)),
+        port: opts.port, bind: opts.bind || '127.0.0.1',
+        params, startedAt: null, pid: null,
+        idleTtlSeconds: opts.idleTtlSeconds !== undefined ? opts.idleTtlSeconds : null,
+        proc: null, logs: [], status: 'starting', logFile,
+        readyUrl: null, adapter: d.api, oom: null,
+        oomRetryAttempt: opts.oomRetryAttempt || 0
+      };
+      this.processes.set(id, p);
+      this._releaseReservation(key, opts.port, reservation);
+      reservationHeld = false;
+    } catch (e) {
+      if (reservationHeld) this._releaseReservation(key, opts.port, reservation);
+      throw e;
     }
-    const args = adapter.buildServerArgs(model, params, { port: opts.port, bind: opts.bind || '127.0.0.1' });
-
-    const id = 'srv-' + (this._nextId++);
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const logFile = path.join(this.logLogDirSafe(), `${id}-${d.id}-${stamp}.log`);
-
-    const p = {
-      id, engineId: opts.engineId, model,
-      family: d.family,
-      displayName: opts.modelDisplayName || opts.modelName || path.basename(String(model)),
-      port: opts.port, bind: opts.bind || '127.0.0.1',
-      params, startedAt: null, pid: null,
-      idleTtlSeconds: opts.idleTtlSeconds !== undefined ? opts.idleTtlSeconds : null,
-      proc: null, logs: [], status: 'starting', logFile,
-      readyUrl: null, adapter: d.api, oom: null,
-      oomRetryAttempt: opts.oomRetryAttempt || 0
-    };
-    this.processes.set(id, p);
     this._emit('server-starting', { id, engineId: opts.engineId, model, port: opts.port });
 
     let proc;
@@ -413,9 +490,10 @@ class ServerController {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: spawnEnv
     };
-    // New process group on Linux so we can signal the tree we spawned
-    // without touching any other session. Recorded so stop() knows.
-    if (!isWindows()) spawnOpts.detached = true;
+    // Keep the child in the parent's process group/session. This prevents a
+    // terminal/session signal from leaving a detached orphan, and the tree
+    // kill collects descendants through /proc.
+    p.processGroup = false;
     try {
       proc = spawn(exe, args, spawnOpts);
     } catch (e) {
@@ -424,11 +502,11 @@ class ServerController {
     }
     p.proc = proc;
     p.pid = proc.pid;
-    p.processGroup = !isWindows();
     p.startedAt = Date.now();
     p.modelPath = model;
     p.exePath = exe;
     p.startTime = ownership.snapshotProcess(proc.pid)?.startTime || null; // PID-reuse guard
+    trackLiveChild(proc.pid, p.processGroup);
     this._saveOwnership();
     this.logger.info('controller', `started pid=${proc.pid} engine=${d.id} model=${model} port=${opts.port}`, { args });
 
@@ -443,6 +521,7 @@ class ServerController {
       try { proc.stderr.destroy(); } catch (_) { /* already closed */ }
     };
     proc.on('exit', (code, signal) => {
+      untrackLiveChild(p.pid);
       const wasIntentional = p.status === 'stopping';
       p.status = wasIntentional ? 'stopped' : (code === 0 ? 'stopped' : 'crashed');
       p.exitCode = code;
@@ -457,6 +536,7 @@ class ServerController {
       if (t.unref) t.unref();
     });
     proc.on('error', err => {
+      untrackLiveChild(p.pid);
       this._appendLog(p, 'sys', `spawn error: ${err.message}`);
       p.status = 'crashed';
     });

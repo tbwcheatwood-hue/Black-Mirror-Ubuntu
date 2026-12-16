@@ -19,6 +19,7 @@ const path = require('path');
 const http = require('http');
 
 const ROOT = path.join(__dirname, '..');
+const { fakeExecutable } = require('./helpers/fakebin');
 
 /* ---------------- manifest reproducibility ---------------- */
 describe('Build manifest reproducibility', () => {
@@ -162,21 +163,20 @@ describe('Process ownership verification & recovery', () => {
     assert.equal(ownership.verifyOwnership(rec, null).owned, false);
   });
 
-  test('recoverAtStartup: dead pid cleared, live+verified adopted, live+unverified external', async () => {
+  test('recoverAtStartup: dead pid cleared, live-but-unverified classified external', async () => {
     const { ServerController } = require('../main/server/controller');
     const { Logger } = require('../main/core/log');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-recov-'));
     const logger = new Logger(path.join(dir, 'logs'));
     // hand-craft the ownership store: one dead, one live-but-foreign
     const storePath = path.join(dir, 'managed-processes.json');
-    const liveForeign = process.execPath; // a real live process: this test runner itself
     const mySnap = ownership.snapshotProcess(process.pid);
     fs.writeFileSync(storePath, JSON.stringify({ records: [
       { id: 'srv-dead', pid: 999999, engineId: 'x', model: '/m/dead.gguf', modelPath: '/m/dead.gguf', port: 1, bind: '127.0.0.1', startedAt: 1, exePath: '/nope/llama-server', startTime: '42' },
       { id: 'srv-foreign', pid: process.pid, engineId: 'x', model: '/m/live.gguf', modelPath: '/m/live.gguf', port: 2, bind: '127.0.0.1', startedAt: 2, exePath: '/definitely/not/llama-server', startTime: mySnap.startTime }
     ] }));
     const ctl = new ServerController({ descriptor: () => ({ id: 'x', family: 'llama.cpp' }) }, logger, { dataDir: dir });
-    const report = ctl.recoverAtStartup();
+    const report = await ctl.recoverAtStartup();
     assert.equal(report.cleared.length, 1, 'dead record cleared');
     assert.equal(report.external.length, 1, 'foreign live process classified external');
     assert.equal(report.external[0].pid, process.pid);
@@ -187,15 +187,15 @@ describe('Process ownership verification & recovery', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  test('recoverAtStartup adopts a verified own process as stoppable', async () => {
+  test('recoverAtStartup stops a verified stale orphan instead of adopting it', async () => {
     const { ServerController } = require('../main/server/controller');
     const { Logger } = require('../main/core/log');
     const { spawn } = require('child_process');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-recov2-'));
     const logger = new Logger(path.join(dir, 'logs'));
-    // Child whose command line contains the recorded model path (as a real
-    // engine launch would) — the identity evidence ownership requires.
-    const child = spawn(process.execPath, ['-e', 'const model="/m/own.gguf"; setInterval(()=>{},1000)'], { stdio: 'ignore' });
+    // Child whose command line has the model path as an exact argument (as a
+    // real engine launch would) — the identity evidence ownership requires.
+    const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)', '/m/own.gguf'], { stdio: 'ignore' });
     child.unref();
     await new Promise(r => setTimeout(r, 250));
     const snap = ownership.snapshotProcess(child.pid);
@@ -203,15 +203,12 @@ describe('Process ownership verification & recovery', () => {
       { id: 'srv-live', pid: child.pid, engineId: 'x', model: '/m/own.gguf', modelPath: '/m/own.gguf', port: 3, bind: '127.0.0.1', startedAt: 3, exePath: snap.exe, startTime: snap.startTime }
     ] }));
     const ctl = new ServerController({ descriptor: () => ({ id: 'x', family: 'llama.cpp' }) }, logger, { dataDir: dir });
-    const report = ctl.recoverAtStartup();
-    assert.equal(report.adopted.length, 1, 'verified process adopted');
-    assert.equal(report.adopted[0].recoveredStatus, 'running');
-    const pub = ctl.list().find(p => p.id === 'srv-live');
-    assert.ok(pub, 'adopted process is managed again');
-    assert.equal(pub.pidRecovered, true);
-    // stop the adopted process (verified termination, no proc handle)
-    const res = await ctl.stop('srv-live');
-    assert.equal(res.confirmed, true, 'recovered process can be verified-stopped');
+    const report = await ctl.recoverAtStartup();
+    assert.equal(report.stopped.length, 1, 'verified orphan cleaned');
+    assert.equal(report.cleanupFailed.length, 0);
+    assert.equal(report.adopted.length, 0, 'stale orphan is not kept running');
+    assert.equal(ownership.isAlive(child.pid), false, 'orphan process was terminated');
+    assert.equal(ctl.list().filter(p => p.mode === 'managed').length, 0);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });
@@ -235,24 +232,23 @@ describe('Engine install staging & update safety', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  test('checksum verification accepts good, rejects corrupted, explains missing source', async () => {
+  test('checksum verification accepts good, rejects corrupted, refuses missing source', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-sha-'));
-    const { installer } = makeInstaller(dir, async () => ({ ok: true, status: 200, text: async () => 'deadbeef  llama-b1-bin-win-cpu-x64.zip\ncafe0001  other.zip' }));
+    const wrong = '0'.repeat(64);
+    const { installer } = makeInstaller(dir, async () => ({ ok: true, status: 200, text: async () => `${wrong}  llama-b1-bin-win-cpu-x64.zip` }));
     const asset = { tag: 'b1', url: 'https://github.com/x/y/releases/download/b1/llama-b1-bin-win-cpu-x64.zip', via: 't' };
     const archive = path.join(dir, 'llama-b1-bin-win-cpu-x64.zip');
     fs.writeFileSync(archive, Buffer.from('dummy'));
     const desc = { id: 'x', install: { type: 'github-release-zip', checksumTemplate: 'https://example.com/SHA256SUMS-{tag}.txt' } };
     await assert.rejects(() => installer._verifyChecksum(desc, asset, archive), /Checksum mismatch/, 'corrupted archive refused');
-    // craft matching content
     const crypto = require('crypto');
     fs.writeFileSync(archive, Buffer.from('x'));
     const real = crypto.createHash('sha256').update(fs.readFileSync(archive)).digest('hex');
     const installer2 = makeInstaller(dir, async () => ({ ok: true, status: 200, text: async () => `${real}  llama-b1-bin-win-cpu-x64.zip` })).installer;
     const okRes = await installer2._verifyChecksum(desc, asset, archive);
     assert.equal(okRes.verified, true);
-    const noSrc = await installer2._verifyChecksum({ id: 'x', install: {} }, asset, archive);
-    assert.equal(noSrc.verified, false);
-    assert.match(noSrc.reason, /no official checksum/);
+    assert.equal(okRes.source, 'checksum-template');
+    await assert.rejects(() => installer2._verifyChecksum({ id: 'x', install: {} }, asset, archive), /No checksum source/);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -265,7 +261,7 @@ describe('Engine install staging & update safety', () => {
     fs.mkdirSync(subdir, { recursive: true });
     // Host-platform binary name: installer requires .exe on Windows.
     const binName = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server';
-    fs.writeFileSync(path.join(subdir, binName), process.platform === 'win32' ? 'MZ' : '#!/bin/sh\n');
+    fs.writeFileSync(path.join(subdir, binName), fakeExecutable());
     const ok = installer._validateStaged(desc, dir);
     assert.equal(ok.ok, true);
     fs.rmSync(dir, { recursive: true, force: true });

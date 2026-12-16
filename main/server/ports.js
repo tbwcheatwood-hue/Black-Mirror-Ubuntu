@@ -10,21 +10,46 @@ function checkPort(port, host = '127.0.0.1', timeoutMs = 800) {
   return new Promise(resolve => {
     const srv = net.createServer();
     let settled = false;
-    const done = r => { if (!settled) { settled = true; resolve(r); } };
-    srv.once('error', err => {
-      done(err.code === 'EADDRINUSE' || err.code === 'EACCES'
+    let timer = null;
+    const cleanupTimer = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+    };
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      cleanupTimer();
+      resolve(result);
+    };
+    srv.on('error', err => {
+      if (settled) return;
+      try { srv.close(); } catch (_) { /* already closed */ }
+      finish(err.code === 'EADDRINUSE' || err.code === 'EACCES'
         ? { free: false, reason: err.code === 'EACCES' ? 'no-permission' : 'in-use' }
         : { free: false, reason: err.code });
     });
-    srv.once('listening', () => {
-      srv.close(() => done({ free: true, reason: null }));
+    srv.on('listening', () => {
+      if (settled) {
+        try { srv.close(); } catch (_) { /* timed out earlier */ }
+        return;
+      }
+      settled = true;
+      cleanupTimer();
+      srv.close(() => resolve({ free: true, reason: null }));
     });
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      timer = null;
+      // Close the probe if listen completes after the deadline, and resolve now.
+      try { srv.close(); } catch (_) { /* not listening yet */ }
+      resolve({ free: false, reason: 'timeout' });
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
     try {
       srv.listen({ port, host, exclusive: true });
     } catch (e) {
-      done({ free: false, reason: e.code });
+      finish({ free: false, reason: e.code });
     }
-    setTimeout(() => done({ free: false, reason: 'timeout' }), timeoutMs);
   });
 }
 

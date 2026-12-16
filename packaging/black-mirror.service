@@ -6,11 +6,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=@APP_ROOT@
-Environment=BLACK_MIRROR_DATA_DIR=@DATA_DIR@
-Environment=BLACK_MIRROR_APP_ROOT=@APP_ROOT@
+WorkingDirectory="@APP_ROOT@"
+Environment="BLACK_MIRROR_DATA_DIR=@DATA_DIR@"
+Environment="BLACK_MIRROR_APP_ROOT=@APP_ROOT@"
 Environment=NODE_ENV=production
-ExecStart="@NODE@" "@APP_ROOT@/main/daemon.js" --host @HOST@ --port @PORT@
+ExecStart="@NODE@" "@APP_ROOT@/main/daemon.js" --host "@HOST@" --port @PORT@
 Restart=on-failure
 RestartSec=3
 KillMode=mixed

@@ -12,6 +12,7 @@
  * Black Mirror will never terminate it.
  */
 const fs = require('fs');
+const path = require('path');
 const { execFile } = require('child_process');
 
 function _readProc(pid, file) {
@@ -95,26 +96,47 @@ function isAlive(pid) {
  *      recorded and the command line matches the fingerprint),
  *   4. its start time matches the recorded start time (PID-reuse guard).
  */
+function _normalizePath(value) {
+  if (!value) return null;
+  let resolved = String(value);
+  try {
+    resolved = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+  } catch (_) { /* path may not exist in tests or after upgrade */ }
+  resolved = path.normalize(resolved);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function _cmdlineHasExactValue(cmdline, value) {
+  const target = String(value);
+  const normalize = s => (process.platform === 'win32' ? s.toLowerCase() : s);
+  const targetNorm = normalize(target);
+  for (const arg of cmdline || []) {
+    const text = String(arg);
+    if (normalize(text) === targetNorm) return true;
+    const flagValue = /^--?[^=]+=(.*)$/.exec(text);
+    if (flagValue && normalize(flagValue[1]) === targetNorm) return true;
+  }
+  return false;
+}
+
 function verifyOwnership(record, snapshot) {
   if (!record) return { owned: false, reason: 'no ownership record' };
   if (!snapshot) return { owned: false, reason: `pid ${record.pid} not running` };
-  if (record.startTime && snapshot.startTime && String(record.startTime) !== String(snapshot.startTime)) {
+  if (!record.startTime || !snapshot.startTime) {
+    return { owned: false, reason: 'missing start time — cannot verify identity' };
+  }
+  if (String(record.startTime) !== String(snapshot.startTime)) {
     return { owned: false, reason: 'start time mismatch — PID was likely reused by another process' };
   }
-  if (record.exePath && snapshot.exe) {
-    const a = String(record.exePath).toLowerCase();
-    const b = String(snapshot.exe).toLowerCase();
-    if (a !== b && !b.endsWith(a.split(/[\\/]/).pop())) {
-      return { owned: false, reason: `executable mismatch: expected ${record.exePath}, found ${snapshot.exe}` };
-    }
-  } else if (record.exePath && !snapshot.exe) {
-    return { owned: false, reason: 'executable path unreadable — cannot verify identity' };
+  if (!record.exePath) return { owned: false, reason: 'no executable path in ownership record' };
+  if (!snapshot.exe) return { owned: false, reason: 'executable path unreadable — cannot verify identity' };
+  if (_normalizePath(record.exePath) !== _normalizePath(snapshot.exe)) {
+    return { owned: false, reason: `executable mismatch: expected ${record.exePath}, found ${snapshot.exe}` };
   }
-  if (record.modelPath) {
-    const inCmd = snapshot.cmdline.some(c => c.includes(record.modelPath));
-    if (!inCmd) return { owned: false, reason: 'recorded model path not present in command line' };
+  if (record.modelPath && !_cmdlineHasExactValue(snapshot.cmdline, record.modelPath)) {
+    return { owned: false, reason: 'recorded model path is not an exact command-line argument' };
   }
-  return { owned: true, reason: 'executable, command line and start time match the ownership record' };
+  return { owned: true, reason: 'executable, exact model argument and start time match the ownership record' };
 }
 
 /** Async Windows helper: snapshot via Win32_Process (used when callers can await). */

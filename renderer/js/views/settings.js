@@ -172,7 +172,7 @@ const SettingsView = (() => {
     });
     panel.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
       BMUtil.el('span', { text: 'Bearer API key' }), keyInput,
-      BMUtil.el('span', { class: 'hint', text: 'Sent as Authorization: Bearer <key>. Leave unset to disable authentication. LAN/tailnet use should always set a key.' })
+      BMUtil.el('span', { class: 'hint', text: 'Sent as Authorization: Bearer <key>. Leave unset to disable authentication on loopback. LAN/tailnet binds require a key.' })
     ]));
     panel.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px' }, [keyBtn, copyBtn, clearBtn]));
 
@@ -201,7 +201,7 @@ const SettingsView = (() => {
         paintStatus(st);
         toast(enabled.checked ? 'Gateway settings saved and applied' : 'Gateway settings saved — gateway disabled', 'ok');
         if (rawBind !== '127.0.0.1' && !apiKey) {
-          toast('Warning: the gateway is reachable beyond this machine and has no API key.', 'warn', 6000);
+          toast('The gateway requires an API key to bind beyond loopback. Generate a key, then save again.', 'warn', 6000);
         }
       } catch (e) { toast(e.message, 'err', 6000); await refreshStatus(); }
     });

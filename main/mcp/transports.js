@@ -18,6 +18,7 @@ class StdioTransport extends EventEmitter {
     this.cwd = opts.cwd || undefined;
     this.env = opts.env || {};
     this.timeoutMs = opts.timeoutMs || 30000;
+    this.maxBufferBytes = Number(opts.maxBufferBytes) > 0 ? Number(opts.maxBufferBytes) : 16 * 1024 * 1024;
     this.proc = null;
     this.pending = new Map();
     this.nextId = 1;
@@ -67,8 +68,22 @@ class StdioTransport extends EventEmitter {
     this.proc.stdin.write(JSON.stringify(message) + '\n');
   }
 
+  _abortProtocol(err) {
+    this.buffer = '';
+    this.closed = true;
+    this.emit('protocol-error', err);
+    this._failPending(err);
+    try { if (this.proc && this.proc.exitCode === null) this.proc.kill('SIGKILL'); } catch (_) { /* already gone */ }
+  }
+
   _onData(chunk) {
-    this.buffer += String(chunk);
+    if (this.closed) return;
+    const text = String(chunk);
+    if (this.buffer.length + text.length > this.maxBufferBytes) {
+      this._abortProtocol(new Error(`MCP stdio message exceeds ${this.maxBufferBytes} bytes`));
+      return;
+    }
+    this.buffer += text;
     for (;;) {
       this.buffer = this.buffer.replace(/^\s+/, '');
       if (!this.buffer) return;
@@ -84,6 +99,10 @@ class StdioTransport extends EventEmitter {
           continue;
         }
         const length = parseInt(m[1], 10);
+        if (!Number.isSafeInteger(length) || length < 0 || length > this.maxBufferBytes) {
+          this._abortProtocol(new Error(`MCP stdio message exceeds ${this.maxBufferBytes} bytes`));
+          return;
+        }
         const bodyStart = headerEnd + 4;
         if (this.buffer.length < bodyStart + length) return;
         const body = this.buffer.slice(bodyStart, bodyStart + length);
@@ -194,6 +213,7 @@ class HttpTransport extends EventEmitter {
     this.url = opts.url;
     this.headers = opts.headers || {};
     this.timeoutMs = opts.timeoutMs || 30000;
+    this.maxResponseBytes = Number(opts.maxResponseBytes) > 0 ? Number(opts.maxResponseBytes) : 16 * 1024 * 1024;
     this.fetchImpl = opts.fetchImpl || ((...a) => fetch(...a));
     this.sessionId = opts.sessionId || null;
     this.protocolVersion = opts.protocolVersion || null;
@@ -244,6 +264,50 @@ class HttpTransport extends EventEmitter {
     return null;
   }
 
+  async _readText(res) {
+    const headers = res && res.headers;
+    const declared = headers && typeof headers.get === 'function' ? Number(headers.get('content-length')) : NaN;
+    if (Number.isFinite(declared) && declared > this.maxResponseBytes) {
+      throw new Error(`MCP HTTP response exceeds ${this.maxResponseBytes} bytes`);
+    }
+    if (res && res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const buf = Buffer.from(value);
+          total += buf.length;
+          if (total > this.maxResponseBytes) {
+            try { await reader.cancel(); } catch (_) { /* ignore */ }
+            throw new Error(`MCP HTTP response exceeds ${this.maxResponseBytes} bytes`);
+          }
+          chunks.push(buf);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch (_) { /* ignore */ }
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    }
+    if (res && typeof res.text === 'function') {
+      const text = await res.text();
+      if (Buffer.byteLength(text, 'utf8') > this.maxResponseBytes) {
+        throw new Error(`MCP HTTP response exceeds ${this.maxResponseBytes} bytes`);
+      }
+      return text;
+    }
+    if (res && typeof res.json === 'function') {
+      const text = JSON.stringify(await res.json());
+      if (Buffer.byteLength(text, 'utf8') > this.maxResponseBytes) {
+        throw new Error(`MCP HTTP response exceeds ${this.maxResponseBytes} bytes`);
+      }
+      return text;
+    }
+    return '';
+  }
+
   async request(method, params) {
     const id = this.nextId++;
     const message = { jsonrpc: '2.0', id, method };
@@ -254,7 +318,7 @@ class HttpTransport extends EventEmitter {
     this._rememberSession(res);
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
-      try { detail += ' — ' + (await res.text()).slice(0, 300); } catch (_) { /* ignore */ }
+      try { detail += ' — ' + (await this._readText(res)).slice(0, 300); } catch (_) { /* ignore */ }
       throw new Error(`MCP HTTP request failed: ${detail}`);
     }
     let contentType = '';
@@ -265,14 +329,10 @@ class HttpTransport extends EventEmitter {
     } catch (_) { /* ignore */ }
     let msg;
     if (/text\/event-stream/i.test(contentType)) {
-      msg = this._parseSse(await res.text(), id);
-    } else if (typeof res.text === 'function' && /application\/json/i.test(contentType || 'application/json')) {
-      const text = await res.text();
-      const parsed = text ? JSON.parse(text) : null;
-      if (Array.isArray(parsed)) msg = parsed.find(m => m && String(m.id) === String(id)) || parsed[0];
-      else msg = parsed;
+      msg = this._parseSse(await this._readText(res), id);
     } else {
-      const parsed = await res.json();
+      const text = await this._readText(res);
+      const parsed = text ? JSON.parse(text) : null;
       if (Array.isArray(parsed)) msg = parsed.find(m => m && String(m.id) === String(id)) || parsed[0];
       else msg = parsed;
     }
@@ -295,7 +355,7 @@ class HttpTransport extends EventEmitter {
     this._rememberSession(res);
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
-      try { detail += ' — ' + (await res.text()).slice(0, 200); } catch (_) { /* ignore */ }
+      try { detail += ' — ' + (await this._readText(res)).slice(0, 200); } catch (_) { /* ignore */ }
       throw new Error(`MCP HTTP notification failed: ${detail}`);
     }
   }
@@ -310,6 +370,7 @@ function createTransport(config = {}) {
       url: config.url,
       headers: config.headers,
       timeoutMs: config.timeoutMs,
+      maxResponseBytes: config.maxResponseBytes,
       fetchImpl: config.fetchImpl,
       sessionId: config.sessionId
     });
@@ -320,7 +381,8 @@ function createTransport(config = {}) {
     args: config.args,
     env: config.env,
     cwd: config.cwd,
-    timeoutMs: config.timeoutMs
+    timeoutMs: config.timeoutMs,
+    maxBufferBytes: config.maxBufferBytes
   });
 }
 

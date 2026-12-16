@@ -15,6 +15,9 @@ const { createBackend } = require('./core/backend');
 const { dispatch } = require('./core/rpc-dispatch');
 const { DaemonClient } = require('./daemon-client');
 const { CompatibilityLab } = require('./compatlab/lab');
+const { attachNavigationGuards, isTrustedIpcEvent } = require('./core/security');
+
+const APP_ENTRY_FILE = path.join(__dirname, '..', 'renderer', 'index.html');
 
 // Prevent a second app instance (duplicate managed inference processes).
 const gotLock = app.requestSingleInstanceLock();
@@ -96,16 +99,17 @@ function createWindow() {
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.webContents.once('did-finish-load', () => flushPendingEvents());
   win.once('ready-to-show', () => win.show());
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url); // links open in the default browser
-    return { action: 'deny' };
-  });
+  attachNavigationGuards(win.webContents, shell, APP_ENTRY_FILE);
   win.on('closed', () => { win = null; });
 }
 
 /** RPC surface exposed to the renderer. */
 function registerIpc() {
   const handle = (channel, fn) => ipcMain.handle(channel, async (event, ...args) => {
+    if (!isTrustedIpcEvent(event, APP_ENTRY_FILE)) {
+      logger.warn('ipc', `${channel} rejected: untrusted sender`);
+      return { ok: false, error: 'Untrusted IPC sender', code: 'untrusted-sender' };
+    }
     try {
       return { ok: true, data: await fn(...args) };
     } catch (e) {
@@ -230,7 +234,11 @@ function registerIpc() {
   handle('bench:runSweep', cfg => rpc('bench:runSweep', [cfg]));
   handle('bench:csv', ids => rpc('bench:csv', [ids]));
   handle('bench:remove', id => rpc('bench:remove', [id]));
-  ipcMain.on('bench:track-pid', (_e, pid) => {
+  ipcMain.on('bench:track-pid', (event, pid) => {
+    if (!isTrustedIpcEvent(event, APP_ENTRY_FILE)) {
+      logger.warn('ipc', 'bench:track-pid rejected: untrusted sender');
+      return;
+    }
     if (daemonClient) daemonClient.call('bench:trackPid', [pid]).catch(() => {});
     else if (backend && backend.bus) backend.bus.emit('bench:pid', pid);
   });

@@ -5,6 +5,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 class JsonStore {
   /**
@@ -64,10 +65,17 @@ class JsonStore {
   save() {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
-    // Atomic write: temp file in the same directory, then rename.
-    const tmp = path.join(dir, '.' + path.basename(this.filePath) + '.tmp');
-    fs.writeFileSync(tmp, JSON.stringify(this._data, null, 2), 'utf8');
-    fs.renameSync(tmp, this.filePath);
+    // Atomic write: a unique temp file in the same directory, then rename.
+    // A fixed temp name could collide with another writer; a failed save must
+    // not leave a stale temp file behind.
+    const tmp = path.join(dir, `.${path.basename(this.filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(this._data, null, 2), 'utf8');
+      fs.renameSync(tmp, this.filePath);
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch (_) { /* ignore cleanup failure */ }
+      throw e;
+    }
     return true;
   }
 }

@@ -10,6 +10,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const { createBackend, dataDirFromEnv } = require('./core/backend');
 const { createRpcResponder } = require('./web/rpc');
@@ -27,7 +28,11 @@ function parseArgs(argv) {
     if (a === '--help' || a === '-h') args.help = true;
     else if (a === '--version' || a === '-v') args.version = true;
     else if (a === '--no-monitor') args.monitor = false;
-    else if (a === '--service') args.service = argv[++i];
+    else if (a === '--service') {
+      const value = argv[++i];
+      if (value === undefined || value.startsWith('-')) throw new Error('--service needs an action');
+      args.service = value;
+    }
     else if (a.startsWith('--service=')) args.service = a.slice('--service='.length);
     else if (a === '--port') args.port = Number(argv[++i]);
     else if (a.startsWith('--port=')) args.port = Number(a.slice('--port='.length));
@@ -40,6 +45,7 @@ function parseArgs(argv) {
   if (args.port !== undefined && (!Number.isInteger(args.port) || args.port < 0 || args.port > 65535)) {
     throw new Error(`Invalid --port: ${args.port}`);
   }
+  if (args.service !== undefined && !args.service) throw new Error('--service needs an action');
   return args;
 }
 
@@ -65,9 +71,33 @@ function discoveryPath(dataDir) {
 function writeDiscovery(dataDir, info) {
   const file = discoveryPath(dataDir);
   const tmp = `${file}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(info, null, 2), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(info, null, 2), { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch (_) { /* best effort on platforms without POSIX modes */ }
   fs.renameSync(tmp, file);
   return file;
+}
+
+function createToken() {
+  return crypto.randomBytes(32).toString('base64url');
+}
+
+function isLocalAddress(addr) {
+  const s = String(addr || '').toLowerCase();
+  return s === '127.0.0.1' || s === '::1' || s === '::ffff:127.0.0.1';
+}
+
+function bearerToken(req) {
+  const header = req && req.headers && req.headers.authorization;
+  if (typeof header !== 'string') return '';
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  return match ? match[1].trim() : '';
+}
+
+function tokensMatch(supplied, expected) {
+  if (typeof supplied !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(supplied, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function removeDiscovery(dataDir, info) {
@@ -110,6 +140,7 @@ async function startDaemon(opts = {}) {
   const port = opts.port !== undefined ? Number(opts.port) : Number(cfgDaemon.port || 8788);
   const startedAt = Date.now();
   const startedMs = startedAt;
+  const rpcToken = (typeof opts.token === 'string' && opts.token) ? opts.token : createToken();
 
   let daemonInfo = null;
   const responder = createRpcResponder({
@@ -125,22 +156,31 @@ async function startDaemon(opts = {}) {
 
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/daemon/health')) {
       const actualPort = server.address() ? server.address().port : port;
-      sendJson(res, 200, {
+      const health = {
         ok: true,
         service: 'black-mirror',
         pid: process.pid,
         version: backend.appVersion || PKG_VERSION,
-        dataDir: backend.dd,
         host,
         port: actualPort,
         rpcPath: RPC_PATH,
         startedAt,
         uptimeSec: Math.floor((Date.now() - startedMs) / 1000)
-      });
+      };
+      // The data directory is a local path. Do not disclose it to a remote
+      // health check when the daemon is bound beyond loopback.
+      if (isLocalAddress(req.socket && req.socket.remoteAddress)) health.dataDir = backend.dd;
+      sendJson(res, 200, health);
       return;
     }
 
     if (req.method === 'POST' && url.pathname === RPC_PATH) {
+      if (!tokensMatch(bearerToken(req), rpcToken)) {
+        res.setHeader('www-authenticate', 'Bearer');
+        sendJson(res, 401, { ok: false, error: 'Unauthorized: missing or invalid daemon token', code: 'unauthorized' });
+        req.resume();
+        return;
+      }
       let raw = '';
       let size = 0;
       let tooLarge = false;
@@ -204,7 +244,7 @@ async function startDaemon(opts = {}) {
   backend.daemonInfo = daemonInfo;
   const discoveryFile = discoveryPath(backend.dd);
   if (opts.writeDiscovery !== false) {
-    try { writeDiscovery(backend.dd, daemonInfo); }
+    try { writeDiscovery(backend.dd, { ...daemonInfo, token: rpcToken }); }
     catch (e) { backend.logger.warn('daemon', `could not write discovery file: ${e.message}`); }
   }
 
@@ -312,4 +352,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { startDaemon, parseArgs, usage, main, createServiceManager, discoveryPath };
+module.exports = { startDaemon, parseArgs, usage, main, createServiceManager, discoveryPath, bearerToken, tokensMatch, isLocalAddress };

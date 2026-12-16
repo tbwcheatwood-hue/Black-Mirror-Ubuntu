@@ -7,6 +7,7 @@ const path = require('path');
 const { EngineRegistry } = require('../main/engines/registry');
 const { LlamaCppAdapter, OllamaAdapter, LemonadeAdapter, PARAM_SCHEMA, EngineError, createAdapter } = require('../main/engines/adapters');
 const { EngineInstaller } = require('../main/engines/installer');
+const { fakeExecutable } = require('./helpers/fakebin');
 
 function tmpdir(name) {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bm-eng-' + name + '-'));
@@ -206,8 +207,8 @@ describe('Engine installer (mock network)', () => {
     // name matching the host platform (llama-server on POSIX, .exe on Windows).
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-zip-'));
     const exe = path.join(tmp, 'llama-server.exe');
-    fs.writeFileSync(exe, 'MZfakebinary');
-    fs.writeFileSync(path.join(tmp, 'llama-server'), '#!/bin/sh\nMZfakebinary');
+    fs.writeFileSync(exe, fakeExecutable({ platform: 'win32' }));
+    fs.writeFileSync(path.join(tmp, 'llama-server'), fakeExecutable({ platform: 'linux' }));
     const zip = path.join(tmp, 'fake.zip');
     const { spawnSync, execSync } = require('child_process');
     if (process.platform === 'win32') {
@@ -239,6 +240,7 @@ describe('Engine installer (mock network)', () => {
         type: 'github-release-zip',
         repo: 'ggml-org/llama.cpp',
         assetTemplate: 'llama-{tag}-bin-win-vulkan-x64.zip',
+        checksumTemplate: 'http://local/SHA256SUMS-{tag}.txt',
         stableTagPointer: 'http://local/nightly-tag.txt'
       },
       versionProbe: { type: 'cli', args: ['--version'], regex: 'version:\\s*(\\d+)' },
@@ -247,7 +249,14 @@ describe('Engine installer (mock network)', () => {
     fs.writeFileSync(path.join(descDir, 'test-vulkan.json'), JSON.stringify(descriptor));
 
     let tagFetches = 0;
-    const fetchImpl = async (url) => {
+    const crypto = require('crypto');
+    const zipDigest = crypto.createHash('sha256').update(fs.readFileSync(zip)).digest('hex');
+    const fetchImpl = async (url, init = {}) => {
+      if (url.includes('SHA256SUMS-')) {
+        const tag = (url.match(/SHA256SUMS-(.*)\.txt/) || [])[1] || 'b12359';
+        return { ok: true, status: 200, text: async () => `${zipDigest}  llama-${tag}-bin-win-vulkan-x64.zip\n` };
+      }
+      if (init && (init.method === 'HEAD' || init.method === 'head')) return { ok: true, status: 200 };
       if (url.includes('nightly-tag.txt')) {
         tagFetches++;
         return { ok: true, text: async () => 'b12359\n' };

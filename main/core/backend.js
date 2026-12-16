@@ -160,7 +160,7 @@ function createBackend(opts = {}) {
     startPromise = (async () => {
       if (started) return recovery;
       started = true;
-      try { recovery = controller.recoverAtStartup(); } catch (e) { logger.warn('backend', `recovery failed: ${e.message}`); }
+      try { recovery = await controller.recoverAtStartup(); } catch (e) { logger.warn('backend', `recovery failed: ${e.message}`); }
       send('recovery-report', recovery);
       if (startOpts.monitor !== false) monitor.start();
       if (startOpts.refreshLibrary !== false) {
