@@ -211,6 +211,7 @@ class ServerController {
       port: p.port, bind: p.bind, startedAt: p.startedAt,
       status: p.status, mode: p.mode || 'managed',
       family: p.family || null,
+      idleTtlSeconds: p.idleTtlSeconds !== undefined ? p.idleTtlSeconds : null,
       pidRecovered: !!p.pidRecovered,
       exePath: p.exePath || null,
       baseUrl: `http://${p.bind === '0.0.0.0' ? '127.0.0.1' : p.bind}:${p.port}`,
@@ -286,6 +287,7 @@ class ServerController {
       displayName: opts.modelDisplayName || opts.modelName || path.basename(String(model)),
       port: opts.port, bind: opts.bind || '127.0.0.1',
       params: opts.params || {}, startedAt: null, pid: null,
+      idleTtlSeconds: opts.idleTtlSeconds !== undefined ? opts.idleTtlSeconds : null,
       proc: null, logs: [], status: 'starting', logFile,
       readyUrl: null, adapter: d.api
     };
@@ -384,6 +386,7 @@ class ServerController {
       displayName: opts.model, // the model key is the API identity
       port: opts.port, bind: opts.bind || '127.0.0.1',
       params: opts.params || {}, startedAt: Date.now(), pid: null,
+      idleTtlSeconds: opts.idleTtlSeconds !== undefined ? opts.idleTtlSeconds : null,
       proc: null, logs: [], status: 'running', mode: 'attached', logFile: null,
       readyUrl: base + '/v1/models', adapter: d.api
     };

@@ -2,18 +2,31 @@
 /* Servers view: launch form, lifecycle controls, live logs, external processes. */
 const ServersView = (() => {
   const $ = id => document.getElementById(id);
-  const state = { servers: [], paramSchema: [], config: null, selectedId: null, logTimer: null };
+  const state = { servers: [], gateway: null, paramSchema: [], config: null, selectedId: null, logTimer: null };
 
   async function init() {
     state.config = await window.Bridge.getConfig();
     state.paramSchema = await window.Bridge.engines.paramSchema();
+    if (window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function') {
+      try { state.gateway = await window.Bridge.gateway.status(); } catch (_) { /* gateway optional in previews */ }
+    }
     $('btn-new-server').addEventListener('click', showLaunchForm);
     $('btn-connect-remote').addEventListener('click', showRemoteForm);
     await reload();
     window.Bridge.on('server-state', onServerState);
     window.Bridge.on('server-event', onServerEvent);
     window.Bridge.on('server-log', onServerLog);
+    if (window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function') {
+      window.Bridge.on('gateway-event', onGatewayEvent);
+    }
     onServerState(await window.Bridge.servers.list());
+  }
+
+  async function onGatewayEvent() {
+    try {
+      if (window.Bridge.gateway && window.Bridge.gateway.status) state.gateway = await window.Bridge.gateway.status();
+    } catch (_) { /* keep last known state */ }
+    render();
   }
 
   /* ---------- remote endpoint connect (never owned) ---------- */
@@ -66,7 +79,12 @@ const ServersView = (() => {
   }
 
   async function reload() {
-    state.servers = await window.Bridge.servers.list();
+    const gwPromise = window.Bridge.gateway && typeof window.Bridge.gateway.status === 'function'
+      ? window.Bridge.gateway.status().catch(() => state.gateway)
+      : Promise.resolve(state.gateway);
+    const [servers, gateway] = await Promise.all([window.Bridge.servers.list(), gwPromise]);
+    state.servers = servers;
+    if (gateway) state.gateway = gateway;
     render();
     renderExternal();
   }
@@ -74,10 +92,57 @@ const ServersView = (() => {
   function render() {
     const grid = $('servers-grid');
     grid.innerHTML = '';
+    if (state.gateway) grid.appendChild(gatewayCard());
     if (!state.servers.length) {
       grid.appendChild(BMUtil.el('div', { class: 'dim', text: 'No servers. Use “Launch model server” to load a model from your library.' }));
     }
     for (const s of state.servers) grid.appendChild(card(s));
+  }
+
+  function gatewayCard() {
+    const g = state.gateway || {};
+    const running = !!g.running;
+    const c = BMUtil.el('div', { class: 'server-card glass gateway-card' });
+    const head = BMUtil.el('div', { class: 'server-head' }, [
+      BMUtil.el('span', { class: 'server-name', text: 'Unified OpenAI gateway' }),
+      BMUtil.el('span', { class: `badge ${running ? 'badge-on' : g.error ? 'badge-err' : ''}`, text: running ? 'running' : 'stopped' }),
+      BMUtil.el('span', { class: 'badge', text: g.authEnabled ? 'Bearer auth on' : 'auth off' }),
+      BMUtil.el('span', { class: 'badge', text: g.autoLoad ? 'auto-load on' : 'auto-load off' }),
+      running ? BMUtil.el('span', {
+        class: 'server-addr mono', text: g.baseUrl, title: 'Copy API base URL',
+        onclick: () => {
+          if (navigator.clipboard) navigator.clipboard.writeText(g.baseUrl).catch(() => {});
+          toast('Gateway URL copied', 'ok');
+        }
+      }) : null
+    ]);
+    c.appendChild(head);
+    c.appendChild(BMUtil.el('div', {
+      class: 'dim small',
+      text: running
+        ? `Routes /v1/models, /v1/chat/completions, /v1/completions and /v1/embeddings by model ID · idle unload ${g.idleTtlSeconds || 0}s · load timeout ${Math.round((g.requestTimeoutMs || 0) / 1000)}s`
+        : (g.error || 'Gateway is stopped. Start it here or configure it in Settings → Unified OpenAI gateway.')
+    }));
+    if (g.error && running) c.appendChild(BMUtil.el('div', { class: 'model-err small', text: g.error }));
+    const actions = BMUtil.el('div', { class: 'server-actions' });
+    const act = (label, fn, cls = 'btn-ghost') => {
+      const b = BMUtil.el('button', { class: `btn ${cls} btn-sm`, text: label, onclick: fn });
+      actions.appendChild(b);
+    };
+    if (running) {
+      act('■ Stop gateway', async () => {
+        try { await window.Bridge.gateway.stop(); toast('Gateway stopped', 'ok'); await reload(); }
+        catch (e) { toast(e.message, 'err'); }
+      }, 'btn-danger');
+    } else {
+      act('▶ Start gateway', async () => {
+        try { await window.Bridge.gateway.start(); toast('Gateway started', 'ok'); await reload(); }
+        catch (e) { toast(e.message, 'err'); }
+      }, 'btn-primary');
+    }
+    act('⚙ Gateway settings', () => { location.hash = 'settings'; });
+    c.appendChild(actions);
+    return c;
   }
 
   function card(s) {
@@ -257,8 +322,12 @@ const ServersView = (() => {
         BMUtil.el('option', { value: '127.0.0.1', text: '127.0.0.1 — this machine only (recommended)' }),
         BMUtil.el('option', { value: '0.0.0.0', text: '0.0.0.0 — expose to LAN (no auth!)' })
       ]);
+      const idleDefault = state.config.gateway && state.config.gateway.idleTtlSeconds !== undefined
+        ? state.config.gateway.idleTtlSeconds : 600;
+      const idleInput = BMUtil.el('input', { type: 'number', min: 0, step: 1, value: idleDefault });
       netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'API port' }), portInput]));
       netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Network binding' }), bindSel]));
+      netGrid.appendChild(BMUtil.el('label', {}, [BMUtil.el('span', { text: 'Idle unload after (s, 0 = never)' }), idleInput]));
 
       // assessment box
       const assessBox = BMUtil.el('div', { class: 'assess-box assess-ok' });
@@ -307,6 +376,7 @@ const ServersView = (() => {
             port: Number(portInput.value),
             bind: bindSel.value,
             params,
+            idleTtlSeconds: Math.max(0, Number(idleInput.value) || 0),
             modelDisplayName: model ? model.split(/[\\/]/).pop().replace(/\.gguf$/, '') : 'engine-managed'
           });
           closeModal();
