@@ -2,7 +2,7 @@
 /* Servers view: launch form, lifecycle controls, live logs, external processes. */
 const ServersView = (() => {
   const $ = id => document.getElementById(id);
-  const state = { servers: [], paramSchema: [], config: null, selectedId: null, logTimer: null };
+  const state = { servers: [], paramSchema: [], config: null, selectedId: null, logTimer: null, logTail: null };
 
   async function init() {
     state.config = await window.Bridge.getConfig();
@@ -138,15 +138,27 @@ const ServersView = (() => {
     $('log-server-title').textContent = `${s.displayName || s.model} (${s.id})`;
     render();
     window.Bridge.servers.logs(s.id).then(lines => {
-      $('server-log').textContent = lines.join('\n') || '(no log lines yet)';
-      $('server-log').scrollTop = $('server-log').scrollHeight;
+      ensureLogTail().setLines(lines);
     });
   }
 
+  function ensureLogTail() {
+    if (!state.logTail) {
+      state.logTail = new LogTail({
+        limit: 2000,
+        render: lines => {
+          const pre = $('server-log');
+          if (!pre) return;
+          pre.textContent = lines.join('\n') || '(no log lines yet)';
+          pre.scrollTop = pre.scrollHeight;
+        }
+      });
+    }
+    return state.logTail;
+  }
+
   function appendLog(line) {
-    const pre = $('server-log');
-    pre.textContent += (pre.textContent ? '\n' : '') + line;
-    pre.scrollTop = pre.scrollHeight;
+    ensureLogTail().push(line);
   }
 
   async function renderExternal() {
@@ -322,5 +334,17 @@ const ServersView = (() => {
     wrap.appendChild(form);
   }
 
-  return { init, reload };
+  return {
+    init,
+    reload,
+    openLaunchForm: showLaunchForm,
+    focusServer: id => {
+      const s = state.servers.find(x => x.id === id);
+      if (!s) return false;
+      selectServer(s);
+      const card = Array.from($('servers-grid').children).find(el => el.textContent.includes(s.displayName || s.model || s.id));
+      if (card && card.scrollIntoView) card.scrollIntoView({ block: 'center' });
+      return true;
+    }
+  };
 })();

@@ -8,7 +8,7 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert');
 const http = require('http');
-const { StreamClient } = require('../renderer/js/streamclient');
+const { StreamClient, StreamBatcher } = require('../renderer/js/streamclient');
 
 function sseServer(handler) {
   return new Promise(resolve => {
@@ -104,5 +104,105 @@ describe('StreamClient (SSE parsing)', () => {
     assert.equal(j.choices[0].message.content, 'pong');
     srv.close();
     await new Promise(r => srv.on('close', r));
+  });
+});
+
+describe('StreamBatcher (RAF batching)', () => {
+  function fakeScheduler() {
+    let now = 0;
+    let nextId = 1;
+    let queue = [];
+    return {
+      now: () => now,
+      advance: ms => { now += ms; },
+      requestFrame: cb => { const id = nextId++; queue.push({ id, cb }); return id; },
+      cancelFrame: id => { queue = queue.filter(x => x.id !== id); },
+      tick: () => { const q = queue; queue = []; for (const x of q) x.cb(now); },
+      pending: () => queue.length
+    };
+  }
+
+  test('coalesces many deltas into one frame flush', () => {
+    const sched = fakeScheduler();
+    const flushes = [];
+    const b = new StreamBatcher({
+      onFlush: text => flushes.push(text),
+      now: sched.now,
+      requestFrame: sched.requestFrame,
+      cancelFrame: sched.cancelFrame
+    });
+    b.push('Hel');
+    b.push('lo');
+    assert.deepEqual(flushes, []);
+    sched.tick();
+    assert.deepEqual(flushes, ['Hello']);
+    assert.equal(b.pending, '');
+    b.dispose();
+  });
+
+  test('caps flushes to the minimum frame interval', () => {
+    const sched = fakeScheduler();
+    const flushes = [];
+    const b = new StreamBatcher({
+      onFlush: text => flushes.push(text),
+      minIntervalMs: 33,
+      now: sched.now,
+      requestFrame: sched.requestFrame,
+      cancelFrame: sched.cancelFrame
+    });
+    b.push('a');
+    sched.tick();
+    assert.deepEqual(flushes, ['a']);
+    sched.advance(10);
+    b.push('b');
+    sched.tick();
+    assert.deepEqual(flushes, ['a'], 'too soon to render again');
+    sched.advance(30);
+    sched.tick();
+    assert.deepEqual(flushes, ['a', 'b']);
+    b.dispose();
+  });
+
+  test('max delay flushes even when the frame interval is long', () => {
+    const sched = fakeScheduler();
+    const flushes = [];
+    const b = new StreamBatcher({
+      onFlush: text => flushes.push(text),
+      minIntervalMs: 1000,
+      maxDelayMs: 100,
+      now: sched.now,
+      requestFrame: sched.requestFrame,
+      cancelFrame: sched.cancelFrame
+    });
+    b.push('a');
+    sched.tick();
+    assert.deepEqual(flushes, ['a']);
+    sched.advance(10);
+    b.push('b');
+    sched.tick();
+    assert.deepEqual(flushes, ['a']);
+    sched.advance(100);
+    sched.tick();
+    assert.deepEqual(flushes, ['a', 'b']);
+    b.dispose();
+  });
+
+  test('flushNow renders pending text and cancels the frame', () => {
+    const sched = fakeScheduler();
+    const flushes = [];
+    const b = new StreamBatcher({
+      onFlush: text => flushes.push(text),
+      now: sched.now,
+      requestFrame: sched.requestFrame,
+      cancelFrame: sched.cancelFrame
+    });
+    b.push('tail');
+    assert.equal(sched.pending(), 1);
+    b.flushNow();
+    assert.deepEqual(flushes, ['tail']);
+    assert.equal(sched.pending(), 0);
+    sched.tick();
+    assert.deepEqual(flushes, ['tail']);
+    b.dispose();
   });
 });

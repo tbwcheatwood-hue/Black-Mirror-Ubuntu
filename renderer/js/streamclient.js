@@ -214,6 +214,101 @@ function normalizeUsage(u) {
   return out;
 }
 
+/**
+ * Frame scheduler used by streaming and log-tail renderers. Browser builds
+ * use requestAnimationFrame; Node tests can inject a deterministic scheduler.
+ */
+function createFrameScheduler(opts = {}) {
+  const request = opts.requestFrame || (typeof requestAnimationFrame === 'function'
+    ? cb => requestAnimationFrame(cb)
+    : cb => setTimeout(() => cb(Date.now()), 16));
+  const cancel = opts.cancelFrame || (typeof cancelAnimationFrame === 'function'
+    ? id => cancelAnimationFrame(id)
+    : id => clearTimeout(id));
+  return { request, cancel };
+}
+
+/**
+ * Coalesces high-frequency token deltas into at most one render per frame.
+ * The minimum interval keeps a 100+ tok/s stream near 30 fps instead of
+ * forcing a Markdown parse for every token. A max delay guarantees visible
+ * progress even when frames are scarce.
+ */
+class StreamBatcher {
+  constructor(opts = {}) {
+    this.onFlush = opts.onFlush || (() => {});
+    this.minIntervalMs = opts.minIntervalMs == null ? 33 : opts.minIntervalMs;
+    this.maxDelayMs = opts.maxDelayMs == null ? 100 : opts.maxDelayMs;
+    this._now = opts.now || (() => Date.now());
+    const scheduler = createFrameScheduler(opts);
+    this._requestFrame = scheduler.request;
+    this._cancelFrame = scheduler.cancel;
+    this._buffer = '';
+    this._frame = null;
+    this._lastFlush = -Infinity;
+    this._firstPendingAt = null;
+    this._disposed = false;
+  }
+
+  push(text) {
+    if (text == null || text === '' || this._disposed) return;
+    this._buffer += String(text);
+    if (this._firstPendingAt === null) this._firstPendingAt = this._now();
+    this._schedule();
+  }
+
+  _schedule() {
+    if (this._frame !== null || this._disposed) return;
+    this._frame = this._requestFrame(() => {
+      this._frame = null;
+      this._tick();
+    });
+  }
+
+  _tick() {
+    if (this._disposed) return;
+    if (!this._buffer) return;
+    const now = this._now();
+    const sinceFlush = now - this._lastFlush;
+    const pendingFor = this._firstPendingAt === null ? 0 : now - this._firstPendingAt;
+    if (sinceFlush >= this.minIntervalMs || pendingFor >= this.maxDelayMs) {
+      this.flush();
+      return;
+    }
+    this._schedule();
+  }
+
+  flush() {
+    if (!this._buffer) return '';
+    const text = this._buffer;
+    this._buffer = '';
+    this._firstPendingAt = null;
+    this._lastFlush = this._now();
+    this.onFlush(text);
+    return text;
+  }
+
+  flushNow() {
+    if (this._frame !== null) {
+      this._cancelFrame(this._frame);
+      this._frame = null;
+    }
+    return this.flush();
+  }
+
+  get pending() { return this._buffer; }
+
+  dispose() {
+    this._disposed = true;
+    if (this._frame !== null) {
+      this._cancelFrame(this._frame);
+      this._frame = null;
+    }
+    this._buffer = '';
+    this._firstPendingAt = null;
+  }
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { StreamClient, normalizeUsage, buildSampling };
+  module.exports = { StreamClient, normalizeUsage, buildSampling, StreamBatcher, createFrameScheduler };
 }
