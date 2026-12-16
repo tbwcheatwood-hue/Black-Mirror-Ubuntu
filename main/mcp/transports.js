@@ -33,7 +33,8 @@ class StdioTransport extends EventEmitter {
       cwd: this.cwd,
       env: { ...process.env, ...this.env },
       stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true
+      windowsHide: true,
+      shell: false
     });
     this.proc = proc;
     this.closed = false;

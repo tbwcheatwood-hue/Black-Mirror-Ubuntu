@@ -142,7 +142,12 @@ class EngineInstaller {
     if (total > this.maxZipBytes) throw new EngineError('Download exceeds size cap', 'size');
     if (!res.body) throw new EngineError(`Download failed (empty body) for ${url}`, 'network');
     let received = 0;
-    const out = fs.createWriteStream(destFile);
+    // Download to a sibling .part file and rename only after a complete write.
+    // A failed/aborted/truncated transfer must never leave a temp file behind
+    // or clobber a previous archive at destFile.
+    const partFile = `${destFile}.part`;
+    try { fs.rmSync(partFile, { force: true }); } catch (_) { /* ignore */ }
+    const out = fs.createWriteStream(partFile);
     let outError = null;
     out.on('error', err => { outError = err; });
     const writeChunk = async value => {
@@ -178,11 +183,26 @@ class EngineInstaller {
         throw new EngineError(`Download incomplete: expected ${total} bytes, got ${received}`, 'network');
       }
       await new Promise((resolve, reject) => {
-        out.once('error', reject);
-        out.end(resolve);
+        let settled = false;
+        const ok = () => { if (!settled) { settled = true; resolve(); } };
+        const fail = err => { if (!settled) { settled = true; reject(err); } };
+        out.once('close', ok);
+        out.once('error', fail);
+        out.end();
       });
+      await fs.promises.rename(partFile, destFile);
     } catch (e) {
       try { out.destroy(); } catch (_) { /* ignore */ }
+      await new Promise(resolve => {
+        if (out.closed) return resolve();
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        out.once('close', finish);
+        out.once('error', finish);
+        const timer = setTimeout(finish, 250);
+        if (timer.unref) timer.unref();
+      });
+      try { fs.rmSync(partFile, { force: true }); } catch (_) { /* ignore */ }
       throw e;
     }
     return { bytes: received };
@@ -202,16 +222,16 @@ class EngineInstaller {
         const p = spawn('powershell.exe', [
           '-NoProfile', '-NonInteractive', '-Command',
           `Expand-Archive -LiteralPath '${archiveFile.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`
-        ], { windowsHide: true });
-        p.on('exit', c => c === 0 ? resolve() : reject(new EngineError(`Expand-Archive exited ${c}`, 'extract')));
+        ], { windowsHide: true, shell: false });
+        p.on('close', (c, signal) => c === 0 ? resolve() : reject(new EngineError(`Expand-Archive exited ${c}${signal ? ' (' + signal + ')' : ''}`, 'extract')));
         p.on('error', reject);
       });
     } else if (isTarGz) {
-      const r = spawnSync('tar', ['--no-same-owner', '-xzf', archiveFile, '-C', destDir], { timeout: 15 * 60 * 1000 });
-      if (r.status !== 0) throw new EngineError(`tar extraction failed: ${r.stderr}`, 'extract');
+      const r = spawnSync('tar', ['--no-same-owner', '-xzf', archiveFile, '-C', destDir], { timeout: 15 * 60 * 1000, encoding: 'utf8', windowsHide: true, shell: false });
+      if (r.status !== 0) throw new EngineError(`tar extraction failed: ${r.stderr || r.error?.message || 'unknown error'}`, 'extract');
     } else {
-      const r = spawnSync('unzip', ['-q', '-o', archiveFile, '-d', destDir], { timeout: 10 * 60 * 1000 });
-      if (r.status !== 0) throw new EngineError(`unzip failed: ${r.stderr}`, 'extract');
+      const r = spawnSync('unzip', ['-q', '-o', archiveFile, '-d', destDir], { timeout: 10 * 60 * 1000, encoding: 'utf8', windowsHide: true, shell: false });
+      if (r.status !== 0) throw new EngineError(`unzip failed: ${r.stderr || r.error?.message || 'unknown error'}`, 'extract');
     }
     return destDir;
   }
@@ -286,16 +306,25 @@ class EngineInstaller {
       const url = d.install.url;
       const tmp = path.join(engineDir, 'installer.exe');
       this.onProgress({ engineId, stage: 'downloading', url });
-      await this.download(url, tmp);
-      if (d.install.checksumTemplate || d.install.repo) {
-        await this._verifyChecksum(d, { tag: resolvedTag, url }, tmp);
-      } else if (this.logger) {
-        this.logger.warn('installer', `no checksum source declared for ${d.id} installer — download was not hash-verified`);
+      try {
+        await this.download(url, tmp);
+        if (d.install.checksumTemplate || d.install.repo) {
+          await this._verifyChecksum(d, { tag: resolvedTag, url }, tmp);
+        } else if (this.logger) {
+          this.logger.warn('installer', `no checksum source declared for ${d.id} installer — download was not hash-verified`);
+        }
+      } catch (e) {
+        try { fs.rmSync(tmp, { force: true }); } catch (_) { /* ignore */ }
+        throw e;
       }
       if (isWindows()) {
         this.onProgress({ engineId, stage: 'launching-installer' });
         const { spawn: sp } = require('child_process');
-        sp(tmp, [], { detached: true, stdio: 'ignore' }).unref();
+        const child = sp(tmp, [], { detached: true, stdio: 'ignore', shell: false });
+        child.on('error', err => {
+          if (this.logger) this.logger.warn('installer', `could not launch installer: ${err.message}`);
+        });
+        child.unref();
         this.registry.registerVersion(engineId, 'system', dir, { activate: false, label: 'installer launched' });
         return { tag: resolvedTag, dir: tmp, launchedInstaller: true };
       }

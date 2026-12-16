@@ -48,6 +48,7 @@ function parseZipCentralDirectory(cd, entriesTotal, opts) {
   const maxBytes = opts.maxExtractBytes || DEFAULT_MAX_EXTRACT_BYTES;
   let offset = 0;
   let total = 0;
+  const localEntries = [];
   for (let i = 0; i < entriesTotal; i++) {
     if (offset + 46 > cd.length || cd.readUInt32LE(offset) !== 0x02014b50) {
       throw invalid('corrupt zip central directory');
@@ -58,11 +59,14 @@ function parseZipCentralDirectory(cd, entriesTotal, opts) {
     const extraLen = cd.readUInt16LE(offset + 30);
     const commentLen = cd.readUInt16LE(offset + 32);
     const externalAttrs = cd.readUInt32LE(offset + 38);
-    if (uncompressed === 0xffffffff) throw invalid('ZIP64 entries are not supported');
+    const localOffset = cd.readUInt32LE(offset + 42);
+    if (uncompressed === 0xffffffff || localOffset === 0xffffffff) throw invalid('ZIP64 entries are not supported');
     const nameEnd = offset + 46 + nameLen;
     if (nameEnd > cd.length) throw invalid('truncated zip entry name');
     const name = cd.toString('utf8', offset + 46, nameEnd);
-    safeEntryPath(name);
+    const cleanName = safeEntryPath(name);
+    const nextOffset = nameEnd + extraLen + commentLen;
+    if (nextOffset > cd.length) throw invalid('truncated zip central directory entry');
     const host = (madeBy >> 8) & 0xff;
     if (host === 3 || host === 19) { // Unix / macOS
       const mode = (externalAttrs >>> 16) & 0xffff;
@@ -74,9 +78,39 @@ function parseZipCentralDirectory(cd, entriesTotal, opts) {
     }
     total += uncompressed;
     if (total > maxBytes) throw invalid(`extracted size exceeds the ${maxBytes} byte cap`);
-    offset = nameEnd + extraLen + commentLen;
+    localEntries.push({ name: cleanName, localOffset });
+    offset = nextOffset;
   }
-  return { kind: 'zip', entries: entriesTotal, totalUncompressed: total };
+  return { kind: 'zip', entries: entriesTotal, totalUncompressed: total, localEntries };
+}
+
+/**
+ * Validate each local file header against the central directory. A zip can
+ * contain a safe central name and a traversal name in the local header; some
+ * extractors read the local header. Reject any mismatch or out-of-bounds one.
+ */
+function validateZipLocalHeaders(fd, stat, localEntries) {
+  for (const entry of localEntries) {
+    const off = entry.localOffset;
+    if (!Number.isSafeInteger(off) || off < 0 || off + 30 > stat.size) {
+      throw invalid(`local header for "${entry.name}" is outside the archive`);
+    }
+    const header = readExact(fd, 30, off);
+    if (header.readUInt32LE(0) !== 0x04034b50) {
+      throw invalid(`invalid local header signature for "${entry.name}"`);
+    }
+    const nameLen = header.readUInt16LE(26);
+    const extraLen = header.readUInt16LE(28);
+    const nameStart = off + 30;
+    if (nameStart + nameLen + extraLen > stat.size) {
+      throw invalid(`truncated local header for "${entry.name}"`);
+    }
+    const localRaw = readExact(fd, nameLen, nameStart).toString('utf8');
+    const localName = safeEntryPath(localRaw);
+    if (localName !== entry.name) {
+      throw invalid(`local header name "${localRaw}" does not match central directory "${entry.name}"`);
+    }
+  }
 }
 
 function inspectZip(file, opts = {}) {
@@ -112,7 +146,9 @@ function inspectZip(file, opts = {}) {
     if (cdSize > MAX_CENTRAL_DIRECTORY_BYTES) throw invalid('zip central directory is too large');
     if (cdOffset + cdSize > stat.size) throw invalid('zip central directory is outside the file');
     const cd = readExact(fd, cdSize, cdOffset);
-    return parseZipCentralDirectory(cd, entriesTotal, opts);
+    const { localEntries, ...summary } = parseZipCentralDirectory(cd, entriesTotal, opts);
+    validateZipLocalHeaders(fd, stat, localEntries);
+    return summary;
   } finally {
     fs.closeSync(fd);
   }

@@ -389,6 +389,21 @@ describe('MCP bridge client', () => {
     assert.equal(ok.toolCount, 2);
   });
 
+  test('clears a dead connection when a tool call loses its transport', async () => {
+    const opts = {};
+    const { client, ClientClass } = makeBridge(opts);
+    await client.connect();
+    opts.callError = new Error('Connection closed');
+    await assert.rejects(() => client.callTool('read_file', {}), /MCP bridge connection lost: Connection closed/);
+    assert.equal(client.getStatus().connected, false);
+    assert.match(client.getStatus().lastError, /Connection closed/);
+    opts.callError = null;
+    const out = await client.callTool('read_file', {});
+    assert.equal(out.text, 'result:read_file');
+    assert.equal(client.getStatus().connected, true);
+    assert.equal(ClientClass.instances.length, 2, 'the next call reconnects with a fresh client');
+  });
+
   test('reconnects when the configured bridge URL changes', async () => {
     const { client, StreamableTransportClass } = makeBridge();
     await client.connect();

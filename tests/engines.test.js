@@ -228,6 +228,20 @@ describe('Tool-calling flags and Agent Mode prompt', () => {
     assert.ok(args.includes('--unrelated'));
   });
 
+  test('quoted extra args keep spaces and speculative flags with quoted paths are removed', () => {
+    const a = new LlamaCppAdapter(d, {}, caps(true));
+    const args = a.buildServerArgs('/m/My Model.gguf', {
+      contextLength: 4096,
+      extraArgs: '--chat-template "/tmp/my template.jinja" --draft-model "/tmp/draft model.gguf" --spec-default --keep value'
+    }, { port: 1, bind: '127.0.0.1' });
+    assert.ok(args.includes('/m/My Model.gguf'), 'model path with spaces stays one argument');
+    assert.ok(args.includes('/tmp/my template.jinja'), 'quoted extra arg keeps its space');
+    assert.ok(!args.includes('"--chat-template"') && !args.includes('"my'));
+    assert.ok(!args.some(x => /^--(?:spec|draft)/i.test(x)), 'speculative flags are removed');
+    assert.ok(!args.includes('/tmp/draft model.gguf'), 'quoted draft path is removed with its flag');
+    assert.ok(args.includes('--keep') && args.includes('value'), 'unrelated extra args remain');
+  });
+
   test('Agentic Coding preset enforces context, temperature and tool calling and serializes to llama-server flags', () => {
     const preset = agenticCodingPreset({
       model: { ctxTrain: 40960 },
