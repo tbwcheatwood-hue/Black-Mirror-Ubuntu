@@ -196,6 +196,17 @@ contextBridge.exposeInMainWorld('blackMirror', {
     callTool: (name, args) => invoke('workspace:callTool', name, args)
   },
 
+  // agent skills (SKILL.md progressive disclosure)
+  skills: {
+    list: (opts) => invoke('skills:list', opts),
+    get: (name) => invoke('skills:get', name),
+    readRef: (name, ref) => invoke('skills:readRef', name, ref),
+    toggle: (name, enabled) => invoke('skills:toggle', name, enabled),
+    saveUserSkill: (skill) => invoke('skills:saveUserSkill', skill),
+    deleteUserSkill: (name) => invoke('skills:deleteUserSkill', name),
+    loadWorkspaceAgentsMd: (opts) => invoke('skills:loadWorkspaceAgentsMd', opts)
+  },
+
   // benchmark
   bench: {
     results: () => invoke('bench:results'),

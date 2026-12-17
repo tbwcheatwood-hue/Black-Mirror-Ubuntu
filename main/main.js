@@ -20,6 +20,7 @@ const { attachNavigationGuards, isTrustedIpcEvent, validateIpcArgs, openExternal
 const { McpBridgeClient } = require('./mcp/client');
 const { oauthConnect } = require('./mcp/oauth');
 const { WorkspaceTools } = require('./workspace/tools');
+const { SkillRegistry, WorkspaceAgentsLoader, McpSkillsClient } = require('./skills/registry');
 const BMAgentTools = require('../renderer/js/agenttools');
 
 const APP_ENTRY_FILE = path.join(__dirname, '..', 'renderer', 'index.html');
@@ -36,6 +37,8 @@ let daemonClient = null;
 let daemonEventsStop = null;
 let bridgeMcp = null;
 let localTools = null;
+let skillsRegistry = null;
+let agentsMdLoader = null;
 let oauthConnectPromise = null;
 let logger = null;
 let rendererReady = false;
@@ -386,6 +389,36 @@ function registerIpc() {
     return localTools.execute(name, args);
   });
 
+  // ---- agent skills (SKILL.md progressive disclosure) ----
+  handle('skills:list', opts => {
+    if (!skillsRegistry) throw new Error('Skills registry is not initialized');
+    return skillsRegistry.list(opts && typeof opts === 'object' && !Array.isArray(opts) ? opts : {});
+  });
+  handle('skills:get', name => {
+    if (!skillsRegistry) throw new Error('Skills registry is not initialized');
+    return skillsRegistry.getSkill(name);
+  });
+  handle('skills:readRef', (name, ref) => {
+    if (!skillsRegistry) throw new Error('Skills registry is not initialized');
+    return skillsRegistry.readRef(name, ref);
+  });
+  handle('skills:toggle', (name, enabled) => {
+    if (!skillsRegistry) throw new Error('Skills registry is not initialized');
+    return skillsRegistry.toggle(name, enabled);
+  });
+  handle('skills:saveUserSkill', skill => {
+    if (!skillsRegistry) throw new Error('Skills registry is not initialized');
+    return skillsRegistry.saveUserSkill(skill);
+  });
+  handle('skills:deleteUserSkill', name => {
+    if (!skillsRegistry) throw new Error('Skills registry is not initialized');
+    return skillsRegistry.deleteUserSkill(name);
+  });
+  handle('skills:loadWorkspaceAgentsMd', opts => {
+    if (!agentsMdLoader) throw new Error('Workspace AGENTS.md loader is not initialized');
+    return agentsMdLoader.load(opts && typeof opts === 'object' && !Array.isArray(opts) ? opts : {});
+  });
+
   // ---- benchmark ----
   rpcHandle('bench:results', 'bench:results');
   handle('bench:run', cfg => rpc('bench:run', [cfg]));
@@ -478,6 +511,17 @@ function registerAppLifecycle() {
       logger,
       workspaceRoot: () => localTools.root(),
       onEvent: event => send('mcp-event', event)
+    });
+    skillsRegistry = new SkillRegistry({
+      config: bridgeConfig,
+      logger,
+      builtinDir: path.join(__dirname, '..', 'skills'),
+      mcpSkills: McpSkillsClient.fromBridge(bridgeMcp, { serverName: 'tim-mcp-bridge', logger })
+    });
+    agentsMdLoader = new WorkspaceAgentsLoader({
+      bridge: bridgeMcp,
+      config: bridgeConfig,
+      logger
     });
 
     registerIpc();
