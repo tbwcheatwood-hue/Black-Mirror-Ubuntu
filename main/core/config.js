@@ -63,6 +63,10 @@ const DEFAULTS = {
   workspace: {
     root: null              // active project directory; null uses <dataDir>/sandbox
   },
+  skills: {
+    disabled: [],           // skill keys (source:name) the user turned off
+    userDir: null           // custom user skills directory; null uses ~/.config/black-mirror/skills
+  },
   daemon: {
     host: '127.0.0.1',      // loopback only by default
     port: 8788              // headless daemon RPC/API port
@@ -147,6 +151,33 @@ class Config {
       this.store.data.workspace.root = null;
       changed = true;
     }
+    // Ensure the skills section exists for older configs.
+    if (!this.store.data.skills || typeof this.store.data.skills !== 'object' || Array.isArray(this.store.data.skills)) {
+      this.store.data.skills = structuredClone(DEFAULTS.skills);
+      changed = true;
+    } else {
+      const skills = this.store.data.skills;
+      if (!Array.isArray(skills.disabled)) {
+        skills.disabled = [];
+        changed = true;
+      } else {
+        const cleaned = [...new Set(skills.disabled.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim()))].sort();
+        if (JSON.stringify(cleaned) !== JSON.stringify(skills.disabled)) {
+          skills.disabled = cleaned;
+          changed = true;
+        }
+      }
+      if (skills.userDir === undefined) {
+        skills.userDir = null;
+        changed = true;
+      } else if (skills.userDir !== null && typeof skills.userDir !== 'string') {
+        skills.userDir = null;
+        changed = true;
+      } else if (typeof skills.userDir === 'string' && !skills.userDir.trim()) {
+        skills.userDir = null;
+        changed = true;
+      }
+    }
     // Ensure the daemon section exists for older configs.
     if (this.store.data.daemon === undefined || this.store.data.daemon === null) {
       this.store.data.daemon = { ...DEFAULTS.daemon };
@@ -229,6 +260,7 @@ class Config {
   gateway() { return { ...DEFAULTS.gateway, ...(this.store.data.gateway || {}) }; }
   mcp() { return { ...DEFAULTS.mcp, ...(this.store.data.mcp || {}) }; }
   workspace() { return { ...DEFAULTS.workspace, ...(this.store.data.workspace || {}) }; }
+  skills() { return { ...DEFAULTS.skills, ...(this.store.data.skills || {}) }; }
   daemon() { return { ...DEFAULTS.daemon, ...(this.store.data.daemon || {}) }; }
   cluster() { return { ...DEFAULTS.cluster, ...(this.store.data.cluster || {}) }; }
   voice() { return normalizeVoiceConfig(this.store.data.voice); }
