@@ -96,9 +96,107 @@ async function saveVoiceSettings(bridge, input = {}) {
   return settings;
 }
 
+/* ---------- Agent Skill manager helpers (pure, also exported for Node tests) ---------- */
+const SKILL_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const SKILL_TOOL_ITEM_RE = /^[A-Za-z0-9_.*?\-/:]+$/;
+
+function parseAllowedTools(input) {
+  const raw = Array.isArray(input) ? input.join(',') : String(input == null ? '' : input);
+  return raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+}
+
+function normalizeSkillForm(input = {}) {
+  const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const name = String(src.name == null ? '' : src.name).trim().toLowerCase();
+  const command = String(src.command == null ? '' : src.command).trim().replace(/^\/+/, '').toLowerCase();
+  const description = String(src.description == null ? '' : src.description).trim();
+  const allowedTools = parseAllowedTools(src.allowedTools);
+  const readOnly = src.readOnly === true || src.readOnly === 'true' || src.readOnly === 'on';
+  return {
+    name,
+    command,
+    description,
+    allowedTools,
+    allowedToolsText: allowedTools.join(', '),
+    readOnly,
+    body: String(src.body == null ? '' : src.body).replace(/\r\n/g, '\n').trim()
+  };
+}
+
+function validateSkillForm(input = {}) {
+  const form = normalizeSkillForm(input);
+  const errors = {};
+  if (!form.name) errors.name = 'Name is required';
+  else if (!SKILL_NAME_RE.test(form.name)) errors.name = 'Use lowercase letters, digits and hyphens (max 64 chars)';
+  if (form.command && !SKILL_NAME_RE.test(form.command)) errors.command = 'Command must be lowercase letters, digits and hyphens';
+  if (!form.description) errors.description = 'Description is required';
+  else if (form.description.length > 1024) errors.description = 'Description must be 1024 characters or fewer';
+  const badTools = form.allowedTools.filter(t => !SKILL_TOOL_ITEM_RE.test(t));
+  if (badTools.length) errors.allowedTools = `Invalid tool pattern: ${badTools.join(', ')}`;
+  const ok = Object.keys(errors).length === 0;
+  return { ok, errors, error: ok ? null : Object.values(errors).join('; '), form };
+}
+
+function yamlScalar(value) {
+  const s = String(value == null ? '' : value);
+  if (!s) return "''";
+  if (/^[A-Za-z0-9 _./()*?-]+$/.test(s) && !/^[\s*&!|>%@`#-]/.test(s) && !/:\s|\s#/.test(s)) return s;
+  return JSON.stringify(s);
+}
+
+function buildSkillMarkdown(input = {}) {
+  const v = validateSkillForm(input);
+  if (!v.ok) throw new Error(v.error);
+  const form = v.form;
+  const lines = ['---', `name: ${yamlScalar(form.name)}`, `description: ${yamlScalar(form.description)}`];
+  if (form.command) lines.push(`command: ${yamlScalar('/' + form.command)}`);
+  if (form.readOnly) lines.push('readOnly: true');
+  if (form.allowedTools.length) {
+    lines.push('allowed-tools:');
+    for (const tool of form.allowedTools) lines.push(`  - ${yamlScalar(tool)}`);
+  }
+  lines.push('---', '', form.body || '');
+  return lines.join('\n').replace(/\s+$/, '') + '\n';
+}
+
+function normalizeSkillsList(payload) {
+  const errors = [];
+  let rawList = [];
+  let mcpSupported = false;
+  if (Array.isArray(payload)) {
+    rawList = payload;
+  } else if (payload && typeof payload === 'object') {
+    if (Array.isArray(payload.skills)) rawList = payload.skills;
+    if (Array.isArray(payload.errors)) errors.push(...payload.errors.map(e => String(e)));
+    mcpSupported = !!payload.mcpSupported;
+  }
+  const skills = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name == null ? '' : item.name).trim();
+    if (!name) continue;
+    const source = String(item.source == null ? '' : item.source).trim();
+    let origin = String(item.origin == null ? '' : item.origin).trim().toLowerCase();
+    if (!origin) origin = source.startsWith('mcp:') ? 'mcp' : (source === 'user' ? 'user' : 'builtin');
+    if (origin.startsWith('mcp')) origin = 'mcp';
+    skills.push({
+      ...item,
+      name,
+      command: String(item.command == null ? '' : item.command).trim().replace(/^\/+/, ''),
+      description: String(item.description == null ? '' : item.description).trim(),
+      allowedTools: Array.isArray(item.allowedTools) ? item.allowedTools.map(v => String(v)) : parseAllowedTools(item.allowedTools),
+      readOnly: item.readOnly === true,
+      source: source || origin,
+      origin,
+      enabled: item.enabled === undefined ? true : item.enabled !== false
+    });
+  }
+  return { skills, errors, mcpSupported };
+}
+
 const SettingsView = (() => {
   const $ = id => document.getElementById(id);
-  const state = { config: null, schema: [], mcpServers: [] };
+  const state = { config: null, schema: [], mcpServers: [], skills: [], skillsStatus: { errors: [], mcpSupported: false } };
 
   async function init() {
     state.config = await window.Bridge.getConfig();
@@ -109,6 +207,7 @@ const SettingsView = (() => {
     renderChat();
     renderVoice();
     renderMcp();
+    await renderSkills();
     renderDiag();
     await renderDaemon();
   }
@@ -894,11 +993,248 @@ const SettingsView = (() => {
     }
   }
 
+  /* ---------- Agent Skills manager ---------- */
+  function skillsBridge() {
+    return window.Bridge && window.Bridge.skills ? window.Bridge.skills : null;
+  }
+
+  async function loadSkills(opts = {}) {
+    const sb = skillsBridge();
+    if (!sb || typeof sb.list !== 'function') {
+      state.skills = [];
+      state.skillsStatus = { errors: ['Skill backend is not available in this bridge.'], mcpSupported: false };
+      return;
+    }
+    try {
+      const norm = normalizeSkillsList(await sb.list(opts));
+      state.skills = norm.skills;
+      state.skillsStatus = { errors: norm.errors, mcpSupported: norm.mcpSupported };
+    } catch (e) {
+      state.skills = [];
+      state.skillsStatus = { errors: [e && e.message ? e.message : String(e)], mcpSupported: false };
+    }
+  }
+
+  function skillOriginLabel(skill) {
+    const origin = skill && skill.origin ? String(skill.origin).toLowerCase() : '';
+    if (origin === 'user') return 'User';
+    if (origin.startsWith('mcp')) return 'MCP';
+    if (origin === 'builtin') return 'Built-in';
+    return 'Unknown';
+  }
+
+  async function renderSkills(opts = {}) {
+    const box = $('settings-skills');
+    if (!box) return;
+    await loadSkills(opts);
+    box.innerHTML = '';
+    const sb = skillsBridge();
+    box.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:0 0 8px' }, [
+      BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: '＋ New user skill', onclick: () => openSkillEditor(null) }),
+      BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '⟳ Refresh MCP skills', onclick: async () => {
+        try {
+          await renderSkills({ refreshMcp: true });
+          toast('Skills refreshed', 'ok');
+        } catch (e) { toast(e.message, 'err'); }
+      } })
+    ]));
+    if (!state.skills.length) {
+      box.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No skills found. Create a user skill or add a SKILL.md under ~/.config/black-mirror/skills/.' }));
+    } else {
+      const list = BMUtil.el('div', { class: 'skills-list' });
+      for (const skill of state.skills) {
+        const toggle = BMUtil.el('input', { type: 'checkbox', 'aria-label': `Enable ${skill.name}` });
+        toggle.checked = skill.enabled !== false;
+        toggle.addEventListener('change', async () => {
+          if (!sb || typeof sb.toggle !== 'function') {
+            toggle.checked = !toggle.checked;
+            toast('Skill toggling is not available in this bridge', 'warn');
+            return;
+          }
+          try {
+            await sb.toggle(skill.name, toggle.checked);
+            await renderSkills();
+          } catch (e) {
+            toggle.checked = !toggle.checked;
+            toast('Could not update skill: ' + e.message, 'err');
+          }
+        });
+        const badges = BMUtil.el('span', { class: 'skill-row-badges' }, [
+          BMUtil.el('span', { class: `skill-badge skill-badge-${skill.origin}`, text: skillOriginLabel(skill) }),
+          BMUtil.el('span', { class: 'skill-badge ' + (skill.readOnly ? 'skill-badge-readonly' : 'skill-badge-readwrite'), text: skill.readOnly ? 'Read-Only' : 'Read/Write' })
+        ]);
+        const actions = BMUtil.el('div', { class: 'skill-row-actions' }, [
+          BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'View', title: 'Inspect SKILL.md', onclick: () => viewSkill(skill) })
+        ]);
+        if (skill.origin === 'user') {
+          actions.appendChild(BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Edit', onclick: () => openSkillEditor(skill) }));
+          actions.appendChild(BMUtil.el('button', { class: 'btn btn-danger btn-sm', text: 'Delete', onclick: () => deleteSkill(skill) }));
+        }
+        const title = skill.command ? `/${skill.command} · ${skill.name}` : skill.name;
+        const toolsText = Array.isArray(skill.allowedTools) && skill.allowedTools.length
+          ? 'tools: ' + skill.allowedTools.join(', ')
+          : 'tools: default';
+        list.appendChild(BMUtil.el('div', { class: 'skill-row' + (skill.enabled === false ? ' disabled' : '') }, [
+          BMUtil.el('label', { class: 'check skill-row-toggle' }, [toggle]),
+          BMUtil.el('div', { class: 'skill-row-main' }, [
+            BMUtil.el('div', { class: 'skill-row-title' }, [
+              BMUtil.el('span', { class: 'mono', text: title }),
+              badges
+            ]),
+            BMUtil.el('div', { class: 'skill-row-desc', text: skill.description || 'No description' }),
+            BMUtil.el('div', { class: 'hint mono', text: toolsText })
+          ]),
+          actions
+        ]));
+      }
+      box.appendChild(list);
+    }
+    const statusLine = state.skillsStatus.mcpSupported
+      ? 'Remote MCP skills (SEP-2640): available.'
+      : 'Remote MCP skills: no connected server advertises the skills extension.';
+    box.appendChild(BMUtil.el('p', { class: 'hint', style: 'margin:8px 0 0', text: statusLine }));
+    if (state.skillsStatus.errors.length) {
+      box.appendChild(BMUtil.el('div', { class: 'hint', style: 'color:var(--warn)', text: state.skillsStatus.errors.join('; ') }));
+    }
+  }
+
+  async function viewSkill(skill) {
+    const sb = skillsBridge();
+    if (!sb || typeof sb.get !== 'function') {
+      toast('Skill details are not available in this bridge', 'warn');
+      return;
+    }
+    try {
+      const full = await sb.get(skill.name);
+      if (!full) {
+        toast('Skill not found', 'warn');
+        return;
+      }
+      const m = modal(`SKILL.md — ${full.name || skill.name}`);
+      m.appendChild(BMUtil.el('pre', { class: 'skill-view-raw mono', text: full.raw || full.body || '' }));
+      m.appendChild(BMUtil.el('div', { style: 'display:flex;justify-content:flex-end;margin-top:10px' }, [
+        BMUtil.el('button', { class: 'btn btn-ghost', text: 'Close', onclick: () => closeModal() })
+      ]));
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  async function deleteSkill(skill) {
+    const sb = skillsBridge();
+    if (!sb || typeof sb.deleteUserSkill !== 'function') {
+      toast('Skill deletion is not available in this bridge', 'warn');
+      return;
+    }
+    const ok = await uiConfirm('Delete skill', `Delete user skill "${skill.name}"? This removes ~/.config/black-mirror/skills/${skill.name}.`, { danger: true, confirmLabel: 'Delete' });
+    if (!ok) return;
+    try {
+      await sb.deleteUserSkill(skill.name);
+      toast(`Deleted skill ${skill.name}`, 'ok');
+      await renderSkills();
+    } catch (e) { toast(e.message, 'err'); }
+  }
+
+  async function openSkillEditor(existing) {
+    const sb = skillsBridge();
+    let source = existing || null;
+    if (existing && sb && typeof sb.get === 'function') {
+      try {
+        const full = await sb.get(existing.name);
+        if (full) source = { ...existing, ...full };
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    const initial = normalizeSkillForm(source || {});
+    const m = modal(existing ? `Edit skill ${existing.name}` : 'New user skill');
+    const editor = BMUtil.el('div', { class: 'skill-editor' });
+    const nameInput = BMUtil.el('input', { type: 'text', placeholder: 'my-skill' });
+    nameInput.value = initial.name;
+    if (existing) nameInput.readOnly = true;
+    const cmdInput = BMUtil.el('input', { type: 'text', placeholder: 'build' });
+    cmdInput.value = initial.command;
+    const descInput = BMUtil.el('textarea', { rows: '2', placeholder: 'What this skill does and when to use it' });
+    descInput.value = initial.description;
+    const toolsInput = BMUtil.el('input', { type: 'text', placeholder: 'read_*, list_*, edit_*' });
+    toolsInput.value = initial.allowedToolsText;
+    const readOnlyCheck = BMUtil.el('input', { type: 'checkbox' });
+    readOnlyCheck.checked = initial.readOnly;
+    const bodyInput = BMUtil.el('textarea', { rows: '10', class: 'skill-editor-body mono', placeholder: '# Instructions' });
+    bodyInput.value = initial.body;
+    const validation = BMUtil.el('div', { class: 'skill-editor-validation' });
+    const saveBtn = BMUtil.el('button', { class: 'btn btn-primary', text: 'Save skill' });
+    const readForm = () => ({
+      name: nameInput.value,
+      command: cmdInput.value,
+      description: descInput.value,
+      allowedTools: parseAllowedTools(toolsInput.value),
+      readOnly: readOnlyCheck.checked,
+      body: bodyInput.value
+    });
+    const refreshValidation = () => {
+      const v = validateSkillForm(readForm());
+      validation.textContent = v.ok ? 'Valid SKILL.md' : v.error;
+      validation.className = 'skill-editor-validation ' + (v.ok ? 'valid' : 'invalid');
+      saveBtn.disabled = !v.ok || !sb || typeof sb.saveUserSkill !== 'function';
+    };
+    for (const el of [nameInput, cmdInput, descInput, toolsInput, bodyInput]) el.addEventListener('input', refreshValidation);
+    readOnlyCheck.addEventListener('change', refreshValidation);
+    saveBtn.addEventListener('click', async () => {
+      const v = validateSkillForm(readForm());
+      if (!v.ok) { refreshValidation(); return; }
+      if (!sb || typeof sb.saveUserSkill !== 'function') {
+        toast('Skill saving is not available in this bridge', 'warn');
+        return;
+      }
+      try {
+        await sb.saveUserSkill({
+          name: v.form.name,
+          command: v.form.command || null,
+          description: v.form.description,
+          allowedTools: v.form.allowedTools,
+          readOnly: v.form.readOnly,
+          body: v.form.body
+        });
+        closeModal();
+        toast(`Saved skill ${v.form.name}`, 'ok');
+        await renderSkills();
+      } catch (e) { toast('Could not save skill: ' + e.message, 'err'); }
+    });
+    editor.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Name (folder)' }), nameInput,
+      BMUtil.el('span', { class: 'hint', text: 'Lowercase letters, digits and hyphens; saved under ~/.config/black-mirror/skills/' })
+    ]));
+    editor.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Slash command (optional)' }), cmdInput,
+      BMUtil.el('span', { class: 'hint', text: 'Without the leading slash. Example: build shows as /build in the chat picker.' })
+    ]));
+    editor.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Description' }), descInput
+    ]));
+    editor.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Allowed tools (optional)' }), toolsInput,
+      BMUtil.el('span', { class: 'hint', text: 'Comma or space separated tool names or globs. Leave empty for the default tool set.' })
+    ]));
+    editor.appendChild(BMUtil.el('label', { class: 'check', style: 'margin-bottom:12px' }, [readOnlyCheck, BMUtil.el('span', { text: 'Read-only skill (block write and command tools)' })]));
+    editor.appendChild(BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Instructions (Markdown body)' }), bodyInput
+    ]));
+    editor.appendChild(validation);
+    editor.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;justify-content:flex-end;margin-top:6px' }, [
+      BMUtil.el('button', { class: 'btn btn-ghost', text: 'Cancel', onclick: () => closeModal() }),
+      saveBtn
+    ]));
+    m.appendChild(editor);
+    refreshValidation();
+    setTimeout(() => nameInput.focus(), 50);
+  }
+
   return { init };
 })();
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { SettingsView, normalizeBridgeSettings, saveBridgeSettings, normalizeVoiceSettings, saveVoiceSettings, DEFAULT_BRIDGE_URL, DEFAULT_MAX_AGENT_STEPS, DEFAULT_VOICE_SETTINGS };
+  module.exports = {
+    SettingsView, normalizeBridgeSettings, saveBridgeSettings, normalizeVoiceSettings, saveVoiceSettings,
+    DEFAULT_BRIDGE_URL, DEFAULT_MAX_AGENT_STEPS, DEFAULT_VOICE_SETTINGS,
+    parseAllowedTools, normalizeSkillForm, validateSkillForm, buildSkillMarkdown, normalizeSkillsList
+  };
 }
 
 /* ---------- shared toast & modal ---------- */

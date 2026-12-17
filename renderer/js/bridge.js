@@ -162,9 +162,59 @@ function ensureWorkspaceBridge(bridge) {
   return bridge;
 }
 
+/**
+ * Uniform skills surface across Electron, HTTP live preview and the mock.
+ * Electron provides window.blackMirror.skills from preload.cjs; the HTTP
+ * bridge forwards the same IPC channels; offline preview returns an empty list.
+ */
+function ensureSkillsBridge(bridge) {
+  if (!bridge) return bridge;
+  if (!bridge.skills || typeof bridge.skills !== 'object') {
+    try { bridge.skills = {}; } catch (_) { return bridge; }
+  }
+  const skills = bridge.skills;
+  const isHttp = typeof HttpBridge !== 'undefined' && bridge instanceof HttpBridge;
+  const isMock = typeof MockBridge !== 'undefined' && bridge instanceof MockBridge;
+  const emptyList = () => ({ skills: [], errors: [], mcpSupported: false });
+  const add = (name, fn) => {
+    if (typeof skills[name] === 'function') return;
+    try { skills[name] = fn; } catch (_) { /* frozen bridge already has the method */ }
+  };
+  add('list', async (opts) => {
+    if (isHttp) return bridge._rpc('skills:list', [opts]);
+    return emptyList();
+  });
+  add('get', async (name) => {
+    if (isHttp) return bridge._rpc('skills:get', [name]);
+    throw new Error(isMock ? 'Skills are not available in preview mode' : 'Skills are not available in this bridge');
+  });
+  add('readRef', async (name, ref) => {
+    if (isHttp) return bridge._rpc('skills:readRef', [name, ref]);
+    throw new Error(isMock ? 'Skill references are not available in preview mode' : 'Skill references are not available in this bridge');
+  });
+  add('toggle', async (name, enabled) => {
+    if (isHttp) return bridge._rpc('skills:toggle', [name, enabled]);
+    throw new Error(isMock ? 'Skills are not available in preview mode' : 'Skills are not available in this bridge');
+  });
+  add('saveUserSkill', async (skill) => {
+    if (isHttp) return bridge._rpc('skills:saveUserSkill', [skill]);
+    throw new Error(isMock ? 'Skills are not available in preview mode' : 'Skills are not available in this bridge');
+  });
+  add('deleteUserSkill', async (name) => {
+    if (isHttp) return bridge._rpc('skills:deleteUserSkill', [name]);
+    throw new Error(isMock ? 'Skills are not available in preview mode' : 'Skills are not available in this bridge');
+  });
+  add('loadWorkspaceAgentsMd', async (opts) => {
+    if (isHttp) return bridge._rpc('skills:loadWorkspaceAgentsMd', [opts]);
+    return { found: false, content: null, cached: false, workspaceRoot: null, source: 'unavailable' };
+  });
+  return bridge;
+}
+
 ensureMcpBridge(window.Bridge);
 ensureWorkspaceBridge(window.Bridge);
 ensureVoiceBridge(window.Bridge);
+ensureSkillsBridge(window.Bridge);
 
 /**
  * Uniform RPC cluster surface across Electron, live HTTP and mock bridges.
@@ -237,3 +287,7 @@ window.api.mcpStatus = () => window.Bridge.mcp.status();
 window.api.workspaceCallTool = (name, args) => window.Bridge.workspace.callTool(name, args);
 window.api.workspaceTools = () => window.Bridge.workspace.tools();
 window.api.workspaceStatus = () => window.Bridge.workspace.status();
+window.api.skillsList = opts => window.Bridge.skills.list(opts);
+window.api.skillsGet = name => window.Bridge.skills.get(name);
+window.api.skillsReadRef = (name, ref) => window.Bridge.skills.readRef(name, ref);
+window.api.skillsLoadWorkspaceAgentsMd = opts => window.Bridge.skills.loadWorkspaceAgentsMd(opts);

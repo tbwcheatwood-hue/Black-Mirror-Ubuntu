@@ -100,7 +100,9 @@ class Conversations {
     for (const k of [
       'thinkingMs', 'toolCalls', 'toolTrace', 'editedAt', 'error',
       // OpenAI-style tool-calling messages (assistant tool_calls + role:"tool" results).
-      'tool_calls', 'tool_call_id', 'name', 'function_call', 'structured'
+      'tool_calls', 'tool_call_id', 'name', 'function_call', 'structured',
+      // Agent skill metadata attached to a turn (activated skill / command).
+      'skill', 'activeSkill'
     ]) {
       if (m && m[k] !== undefined) node[k] = m[k];
     }
@@ -538,6 +540,8 @@ class Conversations {
     if (msg && msg.name != null) m.name = msg.name;
     if (msg && msg.function_call) m.function_call = msg.function_call;
     if (msg && msg.structured) m.structured = msg.structured;
+    if (msg && msg.skill !== undefined) m.skill = msg.skill;
+    if (msg && msg.activeSkill !== undefined) m.activeSkill = msg.activeSkill;
     if (msg && msg.editedAt != null) m.editedAt = msg.editedAt;
 
     if (parentId) {
