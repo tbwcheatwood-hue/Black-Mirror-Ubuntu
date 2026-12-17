@@ -104,6 +104,10 @@ const BMAgentLoop = (() => {
     return { ok: false, args: {}, error: 'arguments are not valid JSON' };
   }
 
+  function isPlainToolObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+  }
+
   function normalizeDecision(decision, autoApprove) {
     if (decision === false) return 'deny';
     const value = String(decision == null ? '' : decision).toLowerCase();
@@ -173,13 +177,35 @@ const BMAgentLoop = (() => {
       toolKinds = null,
       activeSkill = null,
       allowedTools = null,
-      readOnly = false
+      readOnly = false,
+      loadSkill = null
     } = opts;
     if (typeof requestFn !== 'function') throw new Error('runAgentLoop requires requestFn');
     // Resolve the active skill's tool policy. `allowedTools` and `readOnly`
     // options narrow the policy further when supplied directly.
     let skillPolicy = null;
     if (activeSkill && typeof activeSkill === 'object') skillPolicy = { ...activeSkill };
+    const baseTools = Array.isArray(tools) ? tools : [];
+    const toolNameOf = (tool) => {
+      if (!tool || typeof tool !== 'object') return '';
+      if (isPlainToolObject(tool.function)) return tool.function.name || '';
+      return tool.name || '';
+    };
+    const toolByName = (name) => {
+      const wanted = String(name || '').toLowerCase();
+      return baseTools.find(t => toolNameOf(t).toLowerCase() === wanted) || null;
+    };
+    const loadSkillToolName = BMSkillRuntimeRef && BMSkillRuntimeRef.LOAD_SKILL_TOOL_NAME
+      ? BMSkillRuntimeRef.LOAD_SKILL_TOOL_NAME : 'load_skill';
+    let canLoadSkill = typeof loadSkill === 'function'
+      && !skillPolicy
+      && baseTools.some(t => toolNameOf(t).toLowerCase() === loadSkillToolName);
+    let effectiveTools = (BMSkillRuntimeRef && skillPolicy)
+      ? BMSkillRuntimeRef.filterToolsForSkill(baseTools, skillPolicy)
+      : baseTools;
+    if (skillPolicy && BMSkillRuntimeRef) {
+      effectiveTools = effectiveTools.filter(t => toolNameOf(t).toLowerCase() !== loadSkillToolName);
+    }
     const extraAllowed = Array.isArray(allowedTools) ? allowedTools.filter(v => typeof v === 'string' && v.trim()) : null;
     if (extraAllowed || readOnly === true) {
       if (skillPolicy) {
@@ -197,9 +223,6 @@ const BMAgentLoop = (() => {
         skillPolicy = { name: 'session', allowedTools: extraAllowed || null, readOnly: readOnly === true };
       }
     }
-    const effectiveTools = (BMSkillRuntimeRef && skillPolicy)
-      ? BMSkillRuntimeRef.filterToolsForSkill(tools, skillPolicy)
-      : tools;
     if (BMAgentToolsRef && !(skillPolicy && skillPolicy.readOnly) && (requireWritable === true || BMAgentToolsRef.isWritableSession(sessionKind))) {
       BMAgentToolsRef.requireWritableTools(effectiveTools, {
         sessionKind,
@@ -280,12 +303,71 @@ const BMAgentLoop = (() => {
           continue;
         }
         const args = parsed.args;
+        // Model-driven skill activation: `load_skill` is a read-only meta tool.
+        // It is rejected once a skill is already active (user-pinned skills
+        // always win), and the newly loaded skill narrows tools for later rounds.
+        if (String(name || '').toLowerCase() === loadSkillToolName) {
+          const reject = async (message) => {
+            const text = `Tool error: ${message}`;
+            working.push({ role: 'tool', tool_call_id: id, name, content: text });
+            const item = { id, name, args, approved: true, decision: 'blocked', blocked: true, error: message, result: text, isError: true };
+            trace.push(item);
+            if (typeof onToolResult === 'function') {
+              try { await onToolResult(item); } catch (_) { /* UI error */ }
+            }
+          };
+          if (!canLoadSkill) {
+            await reject(skillPolicy ? `a skill is already active (${skillPolicy.name || 'skill'}); use its instructions or ask the user to change skills` : 'skill loading is not enabled for this session');
+            continue;
+          }
+          const rawWanted = args && args.name !== undefined ? args.name
+            : (args && args.command !== undefined ? args.command
+              : (args && args.skill !== undefined ? args.skill : ''));
+          const wanted = String(rawWanted == null ? '' : rawWanted).trim();
+          if (!wanted) {
+            await reject('load_skill requires a skill name or /command');
+            continue;
+          }
+          let loaded = null;
+          try {
+            loaded = await loadSkill(wanted);
+          } catch (e) {
+            await reject(e && e.message ? e.message : String(e));
+            continue;
+          }
+          if (!loaded || typeof loaded !== 'object') {
+            await reject(`skill "${wanted}" was not found or is disabled`);
+            continue;
+          }
+          const activated = BMSkillRuntimeRef ? BMSkillRuntimeRef.normalizeSkillMeta(loaded) : { ...loaded };
+          const hasBody = typeof activated.body === 'string' && activated.body.trim().length > 0;
+          if (activated.enabled === false || !hasBody) {
+            await reject(`skill "${wanted}" is disabled or has no instructions`);
+            continue;
+          }
+          skillPolicy = activated;
+          canLoadSkill = false;
+          effectiveTools = BMSkillRuntimeRef
+            ? BMSkillRuntimeRef.filterToolsForSkill(baseTools, skillPolicy).filter(t => toolNameOf(t).toLowerCase() !== loadSkillToolName)
+            : baseTools.filter(t => toolNameOf(t).toLowerCase() !== loadSkillToolName);
+          const section = BMSkillRuntimeRef ? BMSkillRuntimeRef.buildSkillBodySection(activated) : String(activated.body || '');
+          const text = `Skill loaded. Follow these instructions for the rest of this task. Tools are now limited to this skill.\n\n${section}`;
+          working.push({ role: 'tool', tool_call_id: id, name, content: text });
+          const item = { id, name, args, approved: true, decision: 'once', result: text };
+          trace.push(item);
+          if (typeof onToolResult === 'function') {
+            try { await onToolResult(item); } catch (_) { /* UI error */ }
+          }
+          continue;
+        }
         // Hard skill allowlist enforcement BEFORE approval or execution: a
         // read-only skill can never run a write/exec tool, even if the model
-        // hallucinates the call.
+        // hallucinates the call. Pass the registered tool object so its
+        // description and annotations are part of the classification.
         if (BMSkillRuntimeRef && skillPolicy) {
           try {
-            BMSkillRuntimeRef.assertToolAllowedForSkill(name, skillPolicy);
+            const registeredTool = toolByName(name);
+            BMSkillRuntimeRef.assertToolAllowedForSkill(name, skillPolicy, registeredTool || '');
           } catch (e) {
             const text = `Tool error: ${e.message}`;
             working.push({ role: 'tool', tool_call_id: id, name, content: text });
@@ -319,7 +401,7 @@ const BMAgentLoop = (() => {
         }
         try {
           if (typeof callTool !== 'function') throw new Error('No tool executor configured');
-          const out = await callTool(name, args);
+          const out = await callTool(name, args, skillPolicy);
           const text = normalizeToolResult(out);
           working.push({ role: 'tool', tool_call_id: id, name, content: text });
           const item = {

@@ -18,11 +18,13 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const loader = require('./loader');
+const archive = require('./archive');
 const BMAgentTools = require('../../renderer/js/agenttools');
 const { McpSkillsClient } = require('./mcp-skills');
 
 const PREFERRED_READ_TOOLS = ['ide_read_file', 'read_file'];
 const MAX_AGENTS_MD_BYTES = 64 * 1024;
+const MAX_IMPORT_REFS = 100;
 
 function isPlainObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -254,7 +256,9 @@ class SkillRegistry {
 
   /** Metadata list for the prompt index and UI. Full bodies are not read. */
   async list(opts = {}) {
-    if (opts && opts.refreshMcp && this.mcpSkills) await this.refreshRemote();
+    // Remote skills refresh automatically unless the caller explicitly skips it;
+    // non-supporting or disconnected servers return cleanly without an error.
+    if (this.mcpSkills && (!opts || opts.refreshMcp !== false)) await this.refreshRemote();
     const collected = this._collect();
     return {
       skills: collected.entries.map(e => ({ ...e.meta })),
@@ -342,6 +346,377 @@ class SkillRegistry {
     else next.add(entry.key);
     configSet(this.config, 'skills.disabled', [...next].sort());
     return { name: entry.meta.name, enabled };
+  }
+
+  _readImportReferencesFromDir(sourceDir, maxRefBytes, maxRefs) {
+    const refs = [];
+    const root = path.resolve(sourceDir);
+    let refsDir = path.join(root, 'references');
+    let stat;
+    try { stat = fs.lstatSync(refsDir); } catch (error) {
+      if (error && error.code === 'ENOENT') return refs;
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      const err = new Error('Imported references directory must not be a symbolic link');
+      err.code = 'PATH_TRAVERSAL';
+      throw err;
+    }
+    if (!stat.isDirectory()) {
+      const err = new Error('Imported references path is not a directory');
+      err.code = 'INVALID_IMPORT';
+      throw err;
+    }
+    const walk = (absDir, relPrefix, depth) => {
+      if (depth > 4) return;
+      const entries = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        if (!ent.name || ent.name.startsWith('.') || ent.name.includes('\u0000')) continue;
+        const abs = path.join(absDir, ent.name);
+        const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        let st;
+        try { st = fs.lstatSync(abs); } catch (_) { continue; }
+        if (st.isSymbolicLink()) {
+          const err = new Error(`Imported reference must not be a symbolic link: references/${rel}`);
+          err.code = 'PATH_TRAVERSAL';
+          throw err;
+        }
+        if (st.isDirectory()) { walk(abs, rel, depth + 1); continue; }
+        if (!st.isFile()) continue;
+        if (refs.length >= (maxRefs || MAX_IMPORT_REFS)) {
+          const err = new Error('Imported skill has too many reference files');
+          err.code = 'INVALID_IMPORT';
+          throw err;
+        }
+        if (st.size > (maxRefBytes || loader.MAX_REF_BYTES)) {
+          const err = new Error(`Imported reference is too large: references/${rel}`);
+          err.code = 'INVALID_IMPORT';
+          throw err;
+        }
+        const safeRel = loader.validateReferencePath(rel);
+        refs.push({ ref: safeRel, data: fs.readFileSync(abs) });
+      }
+    };
+    walk(refsDir, '', 0);
+    return refs;
+  }
+
+  _readImportFromFolder(sourceDir) {
+    const dir = path.resolve(String(sourceDir || ''));
+    let dirStat;
+    try { dirStat = fs.lstatSync(dir); } catch (_) {
+      const err = new Error(`Skill folder not found: ${sourceDir}`);
+      err.code = 'SKILL_NOT_FOUND';
+      throw err;
+    }
+    if (dirStat.isSymbolicLink()) {
+      const err = new Error('Skill import folder must not be a symbolic link');
+      err.code = 'PATH_TRAVERSAL';
+      throw err;
+    }
+    if (!dirStat.isDirectory()) {
+      const err = new Error('Skill import path must be a folder containing SKILL.md');
+      err.code = 'INVALID_IMPORT';
+      throw err;
+    }
+    const file = path.join(dir, 'SKILL.md');
+    let fileStat;
+    try { fileStat = fs.lstatSync(file); } catch (_) {
+      const err = new Error('Skill folder must contain SKILL.md');
+      err.code = 'INVALID_IMPORT';
+      throw err;
+    }
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      const err = new Error('SKILL.md must be a regular file, not a symbolic link');
+      err.code = 'PATH_TRAVERSAL';
+      throw err;
+    }
+    if (fileStat.size > loader.MAX_SKILL_BYTES) {
+      const err = new Error('SKILL.md is too large');
+      err.code = 'INVALID_IMPORT';
+      throw err;
+    }
+    const raw = fs.readFileSync(file, 'utf8');
+    const refs = this._readImportReferencesFromDir(dir, loader.MAX_REF_BYTES, MAX_IMPORT_REFS);
+    return { raw, refs };
+  }
+
+  _readImportFromZip(zipPath) {
+    let buffer;
+    try {
+      const st = fs.lstatSync(zipPath);
+      if (st.isSymbolicLink()) {
+        const err = new Error('Skill ZIP must not be a symbolic link');
+        err.code = 'PATH_TRAVERSAL';
+        throw err;
+      }
+      if (!st.isFile()) {
+        const err = new Error('Skill ZIP path is not a file');
+        err.code = 'INVALID_IMPORT';
+        throw err;
+      }
+      if (st.size > 8 * 1024 * 1024) {
+        const err = new Error('Skill ZIP is too large');
+        err.code = 'INVALID_IMPORT';
+        throw err;
+      }
+      buffer = fs.readFileSync(zipPath);
+    } catch (error) {
+      if (error && ['PATH_TRAVERSAL', 'INVALID_IMPORT'].includes(error.code)) throw error;
+      const err = new Error(`Cannot read skill ZIP: ${error.message}`);
+      err.code = 'INVALID_IMPORT';
+      throw err;
+    }
+    let entries;
+    try { entries = archive.readZip(buffer); } catch (error) {
+      const err = new Error(`Invalid skill ZIP: ${error.message}`);
+      err.code = error && error.code ? error.code : 'INVALID_ZIP';
+      throw err;
+    }
+    const files = [];
+    for (const entry of entries) {
+      let name = String(entry.name || '').replace(/^\.\//, '');
+      if (!name) continue;
+      if (name.includes('\\') || name.includes('\u0000') || name.startsWith('/') || /^[A-Za-z]:/.test(name)) {
+        const err = new Error(`Unsafe ZIP entry path: ${entry.name}`);
+        err.code = 'PATH_TRAVERSAL';
+        throw err;
+      }
+      const isDir = name.endsWith('/');
+      if (isDir) continue;
+      const segments = name.split('/');
+      if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
+        const err = new Error(`Unsafe ZIP entry path: ${entry.name}`);
+        err.code = 'PATH_TRAVERSAL';
+        throw err;
+      }
+      files.push({ name, data: entry.data });
+    }
+    let rootPrefix = '';
+    const topSkill = files.find(f => f.name === 'SKILL.md');
+    if (topSkill) {
+      rootPrefix = '';
+    } else {
+      const candidates = files.filter(f => /^[^/]+\/SKILL\.md$/.test(f.name));
+      const tops = [...new Set(candidates.map(f => f.name.split('/')[0]))];
+      if (tops.length !== 1) {
+        const err = new Error('Skill ZIP must contain SKILL.md at the root or inside one top-level folder');
+        err.code = 'INVALID_IMPORT';
+        throw err;
+      }
+      rootPrefix = `${tops[0]}/`;
+    }
+    let raw = null;
+    const refs = [];
+    for (const f of files) {
+      if (rootPrefix && !f.name.startsWith(rootPrefix)) {
+        const err = new Error(`ZIP entry is outside the skill folder: ${f.name}`);
+        err.code = 'PATH_TRAVERSAL';
+        throw err;
+      }
+      const rel = rootPrefix ? f.name.slice(rootPrefix.length) : f.name;
+      if (rel === 'SKILL.md') {
+        if (raw !== null) {
+          const err = new Error('Skill ZIP contains duplicate SKILL.md entries');
+          err.code = 'INVALID_IMPORT';
+          throw err;
+        }
+        if (f.data.length > loader.MAX_SKILL_BYTES) {
+          const err = new Error('SKILL.md is too large');
+          err.code = 'INVALID_IMPORT';
+          throw err;
+        }
+        raw = f.data.toString('utf8');
+        continue;
+      }
+      if (rel.startsWith('references/')) {
+        const refRel = rel.slice('references/'.length);
+        if (refs.length >= MAX_IMPORT_REFS) {
+          const err = new Error('Imported skill has too many reference files');
+          err.code = 'INVALID_IMPORT';
+          throw err;
+        }
+        if (f.data.length > loader.MAX_REF_BYTES) {
+          const err = new Error(`Imported reference is too large: references/${refRel}`);
+          err.code = 'INVALID_IMPORT';
+          throw err;
+        }
+        const safeRel = loader.validateReferencePath(refRel);
+        refs.push({ ref: safeRel, data: f.data });
+      }
+    }
+    if (raw === null) {
+      const err = new Error('Skill ZIP does not contain SKILL.md');
+      err.code = 'INVALID_IMPORT';
+      throw err;
+    }
+    return { raw, refs };
+  }
+
+  /** Import a user skill from a folder or .zip containing SKILL.md (+ references/). */
+  importSkill(input) {
+    const opts = isPlainObject(input) ? input : { path: input };
+    const sourcePath = typeof opts.path === 'string' ? opts.path.trim() : '';
+    if (!sourcePath) {
+      const err = new Error('An import path is required');
+      err.code = 'INVALID_IMPORT';
+      throw err;
+    }
+    let source;
+    try { source = fs.statSync(sourcePath); } catch (_) {
+      const err = new Error(`Import path not found: ${sourcePath}`);
+      err.code = 'SKILL_NOT_FOUND';
+      throw err;
+    }
+    const { raw, refs } = source.isDirectory()
+      ? this._readImportFromFolder(sourcePath)
+      : this._readImportFromZip(sourcePath);
+    const parsed = loader.parseSkillText(raw, { folderName: null });
+    if (!parsed.ok) {
+      const err = new Error(`Invalid SKILL.md: ${parsed.errors.join('; ')}`);
+      err.code = 'INVALID_USER_SKILL';
+      throw err;
+    }
+    const name = parsed.value.name;
+    const recheck = loader.parseSkillText(raw, { folderName: name });
+    if (!recheck.ok) {
+      const err = new Error(`Invalid SKILL.md: ${recheck.errors.join('; ')}`);
+      err.code = 'INVALID_USER_SKILL';
+      throw err;
+    }
+    const userDir = path.resolve(this.userDir);
+    const targetDir = path.resolve(userDir, name);
+    if (!isSubPath(userDir, targetDir) || path.basename(targetDir) !== name) {
+      const err = new Error('Skill path escapes the user skills directory');
+      err.code = 'PATH_TRAVERSAL';
+      throw err;
+    }
+    let targetExists = false;
+    try {
+      const st = fs.lstatSync(targetDir);
+      if (st.isSymbolicLink()) {
+        const err = new Error('Refusing to import into a symbolic link in the user skills directory');
+        err.code = 'PATH_TRAVERSAL';
+        throw err;
+      }
+      targetExists = true;
+    } catch (error) {
+      if (error && error.code === 'PATH_TRAVERSAL') throw error;
+      if (!error || error.code !== 'ENOENT') throw error;
+    }
+    if (targetExists && opts.overwrite !== true) {
+      const err = new Error(`Skill "${name}" already exists; delete it first or overwrite it`);
+      err.code = 'SKILL_EXISTS';
+      throw err;
+    }
+    fs.mkdirSync(userDir, { recursive: true });
+    const tmpDir = path.join(userDir, `.import-${name}-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+    try {
+      fs.mkdirSync(tmpDir, { recursive: true });
+      fs.writeFileSync(path.join(tmpDir, 'SKILL.md'), raw.replace(/\r\n?/g, '\n'), 'utf8');
+      for (const item of refs) {
+        const dest = path.resolve(tmpDir, 'references', item.ref);
+        if (!isSubPath(path.join(tmpDir, 'references'), dest)) {
+          const err = new Error('Imported reference path escapes references directory');
+          err.code = 'PATH_TRAVERSAL';
+          throw err;
+        }
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, item.data);
+      }
+      const check = loader.loadSkillMetadata(tmpDir, { origin: 'user', source: 'user', folderName: name });
+      if (!check.ok) {
+        const err = new Error(`Imported skill failed validation: ${(check.errors || []).join('; ')}`);
+        err.code = 'INVALID_USER_SKILL';
+        throw err;
+      }
+      if (targetExists) fs.rmSync(targetDir, { recursive: true, force: true });
+      fs.renameSync(tmpDir, targetDir);
+    } catch (error) {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+      throw error;
+    }
+    const loaded = loader.loadSkillMetadata(targetDir, { origin: 'user', source: 'user', folderName: name });
+    const key = `user:${name}`;
+    return {
+      ...loaded.meta,
+      key,
+      enabled: this._isEnabled(key),
+      path: path.join(targetDir, 'SKILL.md'),
+      importedReferences: refs.map(r => r.ref).sort()
+    };
+  }
+
+  /** Build a portable `<skill>.zip` containing SKILL.md and references/. */
+  async exportSkill(nameOrKey) {
+    const collected = this._collect();
+    const entry = this._resolve(collected.entries, nameOrKey);
+    if (!entry) {
+      const err = new Error(`Skill not found: ${nameOrKey}`);
+      err.code = 'SKILL_NOT_FOUND';
+      throw err;
+    }
+    const name = entry.meta.name;
+    let raw;
+    const refs = [];
+    if (entry.remote) {
+      if (!this.mcpSkills) {
+        const err = new Error('MCP skills are not available');
+        err.code = 'MCP_SKILLS_UNSUPPORTED';
+        throw err;
+      }
+      const full = await this.getSkill(entry.key);
+      raw = typeof full.raw === 'string' && full.raw.trim()
+        ? full.raw
+        : loader.serializeSkillMd({
+          name: full.name,
+          command: full.command,
+          description: full.description,
+          allowedTools: full.allowedTools,
+          readOnly: full.readOnly === true,
+          body: full.body || full.content || ''
+        });
+      for (const ref of Array.isArray(full.references) ? full.references : []) {
+        const safeRel = loader.validateReferencePath(ref);
+        const out = await this.readRef(entry.key, safeRel);
+        refs.push({ ref: safeRel, data: Buffer.from(String(out && out.content != null ? out.content : ''), 'utf8') });
+      }
+    } else {
+      const loaded = loader.loadSkillFull(entry.dir, {
+        origin: entry.meta.origin,
+        source: entry.meta.source,
+        folderName: name,
+        enabled: entry.meta.enabled
+      });
+      if (!loaded.ok) {
+        const err = new Error(`Invalid skill "${name}": ${(loaded.errors || []).join('; ')}`);
+        err.code = 'INVALID_SKILL';
+        throw err;
+      }
+      raw = loaded.skill.raw;
+      const file = path.join(entry.dir, 'SKILL.md');
+      const st = fs.lstatSync(file);
+      if (st.isSymbolicLink()) {
+        const err = new Error('SKILL.md must not be a symbolic link');
+        err.code = 'PATH_TRAVERSAL';
+        throw err;
+      }
+      raw = fs.readFileSync(file, 'utf8');
+      for (const ref of loader.listReferences(entry.dir)) {
+        const safeRel = loader.validateReferencePath(ref);
+        const out = loader.readReference(entry.dir, safeRel);
+        refs.push({ ref: safeRel, data: Buffer.from(out.content, 'utf8') });
+      }
+    }
+    const zipEntries = [{ name: `${name}/SKILL.md`, data: Buffer.from(raw, 'utf8') }];
+    for (const ref of refs) zipEntries.push({ name: `${name}/references/${ref.ref}`, data: ref.data });
+    let buffer;
+    try { buffer = archive.writeZip(zipEntries); } catch (error) {
+      const err = new Error(`Could not build skill ZIP: ${error.message}`);
+      err.code = 'EXPORT_FAILED';
+      throw err;
+    }
+    return { name, filename: `${name}.zip`, buffer, references: refs.map(r => r.ref).sort() };
   }
 
   /** Create or replace a user skill in ~/.config/black-mirror/skills/<name>/SKILL.md. */

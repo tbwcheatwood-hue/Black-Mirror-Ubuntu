@@ -140,4 +140,39 @@ describe('Built-in SKILL.md pack', () => {
       assert.match(body, /Use only (the )?(read, list and search )?tools/, `${item.folder} must instruct to use only session tools`);
     }
   });
+
+  test('bundled skills include safe on-demand reference files that their bodies mention', () => {
+    const required = [
+      { folder: 'repo-auditor', ref: 'references/review-checklist.md' },
+      { folder: 'safe-refactor', ref: 'references/refactor-checklist.md' }
+    ];
+    for (const item of required) {
+      const dir = path.join(SKILLS_DIR, item.folder);
+      const refPath = path.join(dir, item.ref);
+      assert.ok(fs.existsSync(refPath), `missing ${item.ref} in ${item.folder}`);
+      const stat = fs.lstatSync(refPath);
+      assert.ok(stat.isFile() && !stat.isSymbolicLink(), `${item.ref} must be a regular file`);
+      assert.ok(stat.size > 100, `${item.ref} must contain a useful checklist`);
+      assert.ok(stat.size <= 512 * 1024, `${item.ref} must stay within the reference size limit`);
+      const { body } = readSkill(item.folder);
+      assert.ok(body.includes(item.ref), `${item.folder} body must mention ${item.ref}`);
+    }
+    for (const folder of fs.readdirSync(SKILLS_DIR, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name)) {
+      const refsDir = path.join(SKILLS_DIR, folder, 'references');
+      if (!fs.existsSync(refsDir)) continue;
+      const stat = fs.lstatSync(refsDir);
+      assert.ok(stat.isDirectory() && !stat.isSymbolicLink(), `${folder}/references must be a real directory`);
+      const walk = (abs, rel) => {
+        for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+          const childAbs = path.join(abs, ent.name);
+          const childRel = rel ? `${rel}/${ent.name}` : ent.name;
+          assert.ok(!ent.name.startsWith('.') && !childRel.includes('..') && !childRel.includes('\\'), `unsafe reference path ${folder}/references/${childRel}`);
+          assert.ok(!fs.lstatSync(childAbs).isSymbolicLink(), `symlink reference ${folder}/references/${childRel}`);
+          if (ent.isDirectory()) walk(childAbs, childRel);
+          else assert.ok(fs.lstatSync(childAbs).isFile(), `reference must be a file: ${folder}/references/${childRel}`);
+        }
+      };
+      walk(refsDir, '');
+    }
+  });
 });

@@ -1031,6 +1031,8 @@ const SettingsView = (() => {
     const sb = skillsBridge();
     box.appendChild(BMUtil.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:0 0 8px' }, [
       BMUtil.el('button', { class: 'btn btn-primary btn-sm', text: '＋ New user skill', onclick: () => openSkillEditor(null) }),
+      BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Import folder', title: 'Import a skill folder that contains SKILL.md', onclick: () => importUserSkill('folder') }),
+      BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Import .zip', title: 'Import a skill ZIP with SKILL.md and references/', onclick: () => importUserSkill('zip') }),
       BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: '⟳ Refresh MCP skills', onclick: async () => {
         try {
           await renderSkills({ refreshMcp: true });
@@ -1064,7 +1066,8 @@ const SettingsView = (() => {
           BMUtil.el('span', { class: 'skill-badge ' + (skill.readOnly ? 'skill-badge-readonly' : 'skill-badge-readwrite'), text: skill.readOnly ? 'Read-Only' : 'Read/Write' })
         ]);
         const actions = BMUtil.el('div', { class: 'skill-row-actions' }, [
-          BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'View', title: 'Inspect SKILL.md', onclick: () => viewSkill(skill) })
+          BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'View', title: 'Inspect SKILL.md', onclick: () => viewSkill(skill) }),
+          BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Export', title: 'Export this skill as a ZIP with SKILL.md and references/', onclick: () => exportUserSkill(skill) })
         ]);
         if (skill.origin === 'user') {
           actions.appendChild(BMUtil.el('button', { class: 'btn btn-ghost btn-sm', text: 'Edit', onclick: () => openSkillEditor(skill) }));
@@ -1116,6 +1119,37 @@ const SettingsView = (() => {
         BMUtil.el('button', { class: 'btn btn-ghost', text: 'Close', onclick: () => closeModal() })
       ]));
     } catch (e) { toast(e.message, 'err'); }
+  }
+
+  async function importUserSkill(kind) {
+    const sb = skillsBridge();
+    if (!sb || typeof sb.importSkill !== 'function') {
+      toast('Skill import is only available in the desktop app', 'warn');
+      return;
+    }
+    try {
+      const res = await sb.importSkill({ kind: kind === 'zip' ? 'zip' : 'folder' });
+      if (!res || res.canceled) return;
+      toast(`Imported skill ${res.name || ''}`.trim(), 'ok');
+      await renderSkills();
+    } catch (e) {
+      toast('Could not import skill: ' + (e && e.message ? e.message : e), 'err', 6000);
+    }
+  }
+
+  async function exportUserSkill(skill) {
+    const sb = skillsBridge();
+    if (!sb || typeof sb.exportSkill !== 'function') {
+      toast('Skill export is only available in the desktop app', 'warn');
+      return;
+    }
+    try {
+      const res = await sb.exportSkill(skill.name);
+      if (!res || res.canceled) return;
+      toast(`Exported ${res.name || skill.name} to ${res.path || 'ZIP file'}`, 'ok', 5000);
+    } catch (e) {
+      toast('Could not export skill: ' + (e && e.message ? e.message : e), 'err', 6000);
+    }
   }
 
   async function deleteSkill(skill) {

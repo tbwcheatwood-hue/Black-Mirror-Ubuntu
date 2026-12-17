@@ -670,3 +670,149 @@ describe('SEP-2640 MCP skills client (mocked transport)', () => {
     assert.equal((await client.getSkill('bridge-skill')).body, body);
   });
 });
+
+describe('Skill import/export and automatic MCP refresh', () => {
+  const archive = require('../main/skills/archive');
+
+  test('registry.list refreshes remote MCP skills automatically', async () => {
+    const { registry } = makeRegistry();
+    const body = '# Auto remote skill\n\nBody.';
+    const calls = [];
+    const client = new McpSkillsClient({
+      serverName: 'auto-server',
+      capabilities: { extensions: { [SKILLS_EXTENSION]: {} } },
+      request: async (method) => {
+        calls.push(method);
+        if (method === 'skills/list') {
+          return {
+            skills: [{
+              name: 'auto-one',
+              description: 'Auto remote',
+              manifest: { sha256: sha256(body), bytes: Buffer.byteLength(body, 'utf8') }
+            }]
+          };
+        }
+        const err = new Error('Method not found');
+        err.code = -32601;
+        throw err;
+      }
+    });
+    registry.mcpSkills = client;
+    const listed = await registry.list();
+    assert.equal(listed.mcpSupported, true);
+    assert.deepEqual(calls, ['skills/list']);
+    const remoteMeta = listed.skills.find(s => s.name === 'auto-one');
+    assert.ok(remoteMeta, 'remote skill appears without passing refreshMcp');
+    assert.equal(remoteMeta.source, 'mcp:auto-server');
+  });
+
+  test('imports a skill folder with nested references and enforces duplicate/overwrite rules', async () => {
+    const { registry, userDir } = makeRegistry();
+    const srcRoot = tmpdir('import-src');
+    const source = path.join(srcRoot, 'downloaded-folder');
+    fs.mkdirSync(path.join(source, 'references', 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(source, 'SKILL.md'), skillDoc({
+      name: 'imported-one',
+      command: '/imported',
+      description: 'Imported folder skill',
+      allowedTools: ['read_*'],
+      body: '# Imported\n\nDo the imported work.'
+    }), 'utf8');
+    fs.writeFileSync(path.join(source, 'references', 'checklist.md'), 'CHECKLIST_CONTENT', 'utf8');
+    fs.writeFileSync(path.join(source, 'references', 'nested', 'notes.md'), 'NESTED_NOTES', 'utf8');
+    fs.writeFileSync(path.join(source, 'README.md'), 'ignored extra file', 'utf8');
+
+    const imported = registry.importSkill({ path: source });
+    assert.equal(imported.name, 'imported-one');
+    assert.equal(imported.origin, 'user');
+    assert.equal(imported.command, 'imported');
+    assert.deepEqual(imported.importedReferences, ['checklist.md', 'nested/notes.md']);
+    assert.ok(imported.path.startsWith(userDir));
+    assert.equal((await registry.getSkill('imported-one')).body.trim(), '# Imported\n\nDo the imported work.');
+    assert.equal((await registry.readRef('imported-one', 'checklist.md')).content, 'CHECKLIST_CONTENT');
+    assert.equal((await registry.readRef('imported-one', 'nested/notes.md')).content, 'NESTED_NOTES');
+
+    assert.throws(() => registry.importSkill({ path: source }), err => err.code === 'SKILL_EXISTS');
+    fs.writeFileSync(path.join(source, 'SKILL.md'), skillDoc({
+      name: 'imported-one', description: 'Updated import', body: '# Updated body'
+    }), 'utf8');
+    const replaced = registry.importSkill({ path: source, overwrite: true });
+    assert.equal(replaced.name, 'imported-one');
+    assert.equal((await registry.getSkill('imported-one')).body.trim(), '# Updated body');
+  });
+
+  test('imports a skill ZIP, exports a portable ZIP, and round-trips it', async () => {
+    const { registry } = makeRegistry();
+    const zipRoot = tmpdir('zip-src');
+    const zipFile = path.join(zipRoot, 'zip-skill.zip');
+    fs.writeFileSync(zipFile, archive.writeZip([
+      { name: 'zip-skill/SKILL.md', data: Buffer.from(skillDoc({
+        name: 'zip-skill', command: '/zipped', description: 'Zipped skill', body: '# Zipped\n\nZIP_BODY'
+      }), 'utf8') },
+      { name: 'zip-skill/references/notes/a.md', data: Buffer.from('ZIP_REF_A', 'utf8') }
+    ]));
+    const imported = registry.importSkill({ path: zipFile });
+    assert.equal(imported.name, 'zip-skill');
+    assert.deepEqual(imported.importedReferences, ['notes/a.md']);
+    assert.equal((await registry.readRef('zip-skill', 'notes/a.md')).content, 'ZIP_REF_A');
+
+    const exported = await registry.exportSkill('zip-skill');
+    assert.equal(exported.filename, 'zip-skill.zip');
+    const entries = archive.readZip(exported.buffer);
+    const names = entries.map(e => e.name);
+    assert.ok(names.includes('zip-skill/SKILL.md'));
+    assert.ok(names.includes('zip-skill/references/notes/a.md'));
+    assert.equal(entries.find(e => e.name === 'zip-skill/SKILL.md').data.toString('utf8').includes('ZIP_BODY'), true);
+
+    const fresh = makeRegistry();
+    const outZip = path.join(tmpdir('zip-out'), 'zip-skill.zip');
+    fs.writeFileSync(outZip, exported.buffer);
+    const reimported = fresh.registry.importSkill({ path: outZip });
+    assert.equal(reimported.name, 'zip-skill');
+    assert.equal((await fresh.registry.getSkill('zip-skill')).body.trim(), '# Zipped\n\nZIP_BODY');
+    assert.equal((await fresh.registry.readRef('zip-skill', 'notes/a.md')).content, 'ZIP_REF_A');
+  });
+
+  test('rejects unsafe ZIP paths, missing SKILL.md and symlinked references', () => {
+    const { registry } = makeRegistry();
+    const root = tmpdir('unsafe-zip');
+    const traversal = path.join(root, 'traversal.zip');
+    fs.writeFileSync(traversal, archive.writeZip([
+      { name: 'zip-skill/SKILL.md', data: Buffer.from(skillDoc({ name: 'zip-skill', description: 'Bad zip' }), 'utf8') },
+      { name: 'zip-skill/references/../escape.md', data: Buffer.from('escape', 'utf8') }
+    ]));
+    assert.throws(() => registry.importSkill({ path: traversal }), err => err.code === 'PATH_TRAVERSAL');
+    assert.equal(fs.existsSync(path.join(registry.userDir, 'zip-skill')), false);
+
+    const noSkill = path.join(root, 'no-skill.zip');
+    fs.writeFileSync(noSkill, archive.writeZip([{ name: 'folder/readme.md', data: Buffer.from('hi') }]));
+    assert.throws(() => registry.importSkill({ path: noSkill }), err => err.code === 'INVALID_IMPORT');
+
+    const linkedSource = path.join(root, 'linked-source');
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(linkedSource, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'secret.md'), 'SECRET');
+    fs.writeFileSync(path.join(linkedSource, 'SKILL.md'), skillDoc({ name: 'linked-skill', description: 'Linked refs' }), 'utf8');
+    fs.symlinkSync(outside, path.join(linkedSource, 'references'));
+    assert.throws(() => registry.importSkill({ path: linkedSource }), err => err.code === 'PATH_TRAVERSAL');
+    assert.equal(fs.existsSync(path.join(registry.userDir, 'linked-skill')), false);
+  });
+
+  test('exports a built-in skill with its on-demand reference files', async () => {
+    const root = tmpdir('export-builtin');
+    const registry = new SkillRegistry({
+      builtinDir: path.join(__dirname, '..', 'skills'),
+      userDir: path.join(root, 'user'),
+      config: { skills: { disabled: [], userDir: null } }
+    });
+    const exported = await registry.exportSkill('repo-auditor');
+    assert.deepEqual(exported.references, ['review-checklist.md']);
+    const names = archive.readZip(exported.buffer).map(e => e.name);
+    assert.ok(names.includes('repo-auditor/SKILL.md'));
+    assert.ok(names.includes('repo-auditor/references/review-checklist.md'));
+    const listed = await registry.list();
+    const meta = listed.skills.find(s => s.name === 'repo-auditor');
+    assert.deepEqual(meta.references, ['review-checklist.md']);
+  });
+});

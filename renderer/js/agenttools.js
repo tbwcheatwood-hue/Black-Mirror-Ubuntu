@@ -512,7 +512,7 @@ const BMAgentTools = (() => {
       skillsIndex = lines.join('\n');
     }
     if (skillsIndex.trim()) {
-      parts.push(`Available agent skills (compact index only; invoke with /command or select a skill to load its full body):\n${skillsIndex.trim()}`);
+      parts.push(`Available agent skills (compact index only; invoke with /command, select a skill, or call load_skill when it is available to load the full body):\n${skillsIndex.trim()}`);
     }
     const agentsRaw = typeof opts.agentsMd === 'string'
       ? opts.agentsMd

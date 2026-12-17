@@ -204,6 +204,14 @@ function ensureSkillsBridge(bridge) {
     if (isHttp) return bridge._rpc('skills:deleteUserSkill', [name]);
     throw new Error(isMock ? 'Skills are not available in preview mode' : 'Skills are not available in this bridge');
   });
+  add('importSkill', async (opts) => {
+    if (isHttp) return bridge._rpc('skills:importSkill', [opts]);
+    throw new Error(isMock ? 'Skills are not available in preview mode' : 'Skills are not available in this bridge');
+  });
+  add('exportSkill', async (name, opts) => {
+    if (isHttp) return bridge._rpc('skills:exportSkill', [name, opts]);
+    throw new Error(isMock ? 'Skills are not available in preview mode' : 'Skills are not available in this bridge');
+  });
   add('loadWorkspaceAgentsMd', async (opts) => {
     if (isHttp) return bridge._rpc('skills:loadWorkspaceAgentsMd', [opts]);
     return { found: false, content: null, cached: false, workspaceRoot: null, source: 'unavailable' };

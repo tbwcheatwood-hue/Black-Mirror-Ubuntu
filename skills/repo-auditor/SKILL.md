@@ -32,7 +32,7 @@ Use only the read, list and search tools in the current session tool list.
 1. Read `AGENTS.md` and top-level documentation to learn the project layout and conventions.
 2. List the repository structure and identify entry points, core modules, tests, and configuration.
 3. Read the main execution paths and their callers. Trace data from untrusted input to side effects.
-4. Check for:
+4. Load `references/review-checklist.md` on demand when you need the detailed checklist, then check for:
    - Correctness bugs and unhandled edge cases.
    - Race conditions, missing awaits, and lifecycle/shutdown leaks.
    - Security flaws: path traversal, unsafe shell use, credential exposure, IPC trust boundaries, validation gaps.

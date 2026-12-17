@@ -152,14 +152,17 @@ const BMSkillRuntime = (() => {
 
   function toolKindOf(toolName, toolOrDescription) {
     let description = '';
+    let annotations = {};
     if (typeof toolOrDescription === 'string') description = toolOrDescription;
     else if (isPlainObject(toolOrDescription)) {
       description = typeof toolOrDescription.description === 'string'
         ? toolOrDescription.description
         : (isPlainObject(toolOrDescription.function) && typeof toolOrDescription.function.description === 'string'
           ? toolOrDescription.function.description : '');
+      if (isPlainObject(toolOrDescription.annotations)) annotations = toolOrDescription.annotations;
+      else if (isPlainObject(toolOrDescription.function) && isPlainObject(toolOrDescription.function.annotations)) annotations = toolOrDescription.function.annotations;
     }
-    if (BM && typeof BM.toolKind === 'function') return BM.toolKind(toolName, description);
+    if (BM && typeof BM.toolKind === 'function') return BM.toolKind(toolName, description, annotations);
     return 'write';
   }
 
@@ -195,8 +198,7 @@ const BMSkillRuntime = (() => {
       if (!tool || typeof tool !== 'object') return false;
       const fn = isPlainObject(tool.function) ? tool.function : tool;
       const name = fn.name || tool.name || '';
-      const description = fn.description || tool.description || '';
-      return toolAllowedBySkill(name, skill, description);
+      return toolAllowedBySkill(name, skill, tool);
     });
   }
 
@@ -267,6 +269,27 @@ const BMSkillRuntime = (() => {
       throw fail('SKILL_REF_INVALID', 'Skill reference contains a control character.');
     }
     return { ref: `references/${parts.join('/')}`, file: parts.join('/'), name: skill && skill.name ? skill.name : null };
+  }
+
+  const LOAD_SKILL_TOOL_NAME = 'load_skill';
+
+  /** Synthetic read-only meta tool: lets the model load an enabled skill body. */
+  function buildLoadSkillTool() {
+    return {
+      type: 'function',
+      function: {
+        name: LOAD_SKILL_TOOL_NAME,
+        description: 'Load the full instructions for an enabled agent skill by its name or /command. Call this when the task matches a skill description before doing the work.',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Skill name or /command, for example tdd-builder or /build' }
+          },
+          required: ['name'],
+          additionalProperties: false
+        }
+      }
+    };
   }
 
   function buildSkillBodySection(skill) {
@@ -350,6 +373,8 @@ const BMSkillRuntime = (() => {
     skillBlockedError,
     assertToolAllowedForSkill,
     resolveReferenceRequest,
+    LOAD_SKILL_TOOL_NAME,
+    buildLoadSkillTool,
     buildSkillBodySection,
     buildProgressivePrompt
   };

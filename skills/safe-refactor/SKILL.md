@@ -34,7 +34,7 @@ Use only tools that appear in the current session tool list.
 
 ## Steps
 
-1. Read `AGENTS.md` and the project test instructions.
+1. Read `AGENTS.md` and the project test instructions. Load `references/refactor-checklist.md` on demand for the safety checklist.
 2. Identify the exact modules and public contracts involved.
 3. Run the relevant test suite first and record the passing baseline. If tests already fail, stop and use `/debug`.
 4. Make one small, mechanical change at a time (rename, extract, move, or remove duplication).

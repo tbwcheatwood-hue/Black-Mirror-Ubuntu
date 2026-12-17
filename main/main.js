@@ -414,6 +414,50 @@ function registerIpc() {
     if (!skillsRegistry) throw new Error('Skills registry is not initialized');
     return skillsRegistry.deleteUserSkill(name);
   });
+  handle('skills:importSkill', async opts => {
+    if (!skillsRegistry) throw new Error('Skills registry is not initialized');
+    const o = opts && typeof opts === 'object' && !Array.isArray(opts) ? opts : {};
+    let sourcePath = typeof o.path === 'string' && o.path.trim() ? o.path.trim() : null;
+    const kind = o.kind === 'zip' ? 'zip' : 'folder';
+    if (!sourcePath) {
+      if (!win || !dialog || typeof dialog.showOpenDialog !== 'function') {
+        throw new Error('A file dialog is unavailable; pass an import path');
+      }
+      const picked = kind === 'zip'
+        ? await dialog.showOpenDialog(win, {
+          title: 'Import skill ZIP',
+          properties: ['openFile'],
+          filters: [{ name: 'Skill ZIP', extensions: ['zip'] }]
+        })
+        : await dialog.showOpenDialog(win, {
+          title: 'Import skill folder',
+          properties: ['openDirectory']
+        });
+      if (picked.canceled || !picked.filePaths || !picked.filePaths.length) return { canceled: true };
+      sourcePath = picked.filePaths[0];
+    }
+    return skillsRegistry.importSkill({ path: sourcePath, overwrite: o.overwrite === true });
+  });
+  handle('skills:exportSkill', async (name, opts) => {
+    if (!skillsRegistry) throw new Error('Skills registry is not initialized');
+    const o = opts && typeof opts === 'object' && !Array.isArray(opts) ? opts : {};
+    const result = await skillsRegistry.exportSkill(name);
+    let dest = typeof o.path === 'string' && o.path.trim() ? o.path.trim() : null;
+    if (!dest) {
+      if (!win || !dialog || typeof dialog.showSaveDialog !== 'function') {
+        throw new Error('A save dialog is unavailable; pass an export path');
+      }
+      const picked = await dialog.showSaveDialog(win, {
+        title: 'Export skill',
+        defaultPath: result.filename,
+        filters: [{ name: 'Skill ZIP', extensions: ['zip'] }]
+      });
+      if (picked.canceled || !picked.filePath) return { canceled: true };
+      dest = picked.filePath;
+    }
+    fs.writeFileSync(dest, result.buffer);
+    return { saved: true, path: dest, name: result.name, references: result.references };
+  });
   handle('skills:loadWorkspaceAgentsMd', opts => {
     if (!agentsMdLoader) throw new Error('Workspace AGENTS.md loader is not initialized');
     return agentsMdLoader.load(opts && typeof opts === 'object' && !Array.isArray(opts) ? opts : {});

@@ -77,6 +77,15 @@ describe('SkillUI payload normalization and badges', () => {
 
     const empty = SkillUI.normalizeSkillsPayload(null);
     assert.deepEqual(empty, { skills: [], errors: [], mcpSupported: false });
+
+    const objectErrors = SkillUI.normalizeSkillsPayload({
+      skills: [],
+      errors: [
+        { type: 'shadowed', message: 'Skill "demo" is shadowed' },
+        { folder: 'bad', errors: ['SKILL.md not found'] }
+      ]
+    });
+    assert.deepEqual(objectErrors.errors, ['Skill "demo" is shadowed', 'SKILL.md not found']);
   });
 
   test('derives origin from source and normalizes command aliases', () => {
@@ -151,17 +160,17 @@ describe('Chat "/" skill picker filtering', () => {
 });
 
 describe('Active skill pills and slash command parsing', () => {
-  test('attaches pills without duplicates and removes them by name', () => {
+  test('keeps one active skill pill: attaching replaces, remove clears by name', () => {
     let pills = [];
     pills = SkillUI.attachSkillPill(pills, SKILLS[0]);
+    assert.deepEqual(pills.map(p => p.name), ['tdd-builder']);
     pills = SkillUI.attachSkillPill(pills, SKILLS[0]);
     assert.equal(pills.length, 1);
-    assert.equal(pills[0].name, 'tdd-builder');
     pills = SkillUI.attachSkillPill(pills, SKILLS[1]);
-    assert.deepEqual(pills.map(p => p.name), ['tdd-builder', 'repo-auditor']);
-    pills = SkillUI.removeSkillPill(pills, 'tdd-builder');
-    assert.deepEqual(pills.map(p => p.name), ['repo-auditor']);
-    assert.deepEqual(SkillUI.removeSkillPill(pills, 'missing'), pills);
+    assert.deepEqual(pills.map(p => p.name), ['repo-auditor'], 'attaching a skill replaces the previous pill');
+    pills = SkillUI.removeSkillPill(pills, 'repo-auditor');
+    assert.deepEqual(pills, []);
+    assert.deepEqual(SkillUI.removeSkillPill([], 'missing'), []);
   });
 
   test('resolveSlashCommand strips the prefix and matches alias or name', () => {

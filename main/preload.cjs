@@ -204,6 +204,8 @@ contextBridge.exposeInMainWorld('blackMirror', {
     toggle: (name, enabled) => invoke('skills:toggle', name, enabled),
     saveUserSkill: (skill) => invoke('skills:saveUserSkill', skill),
     deleteUserSkill: (name) => invoke('skills:deleteUserSkill', name),
+    importSkill: (opts) => invoke('skills:importSkill', opts),
+    exportSkill: (name, opts) => invoke('skills:exportSkill', name, opts),
     loadWorkspaceAgentsMd: (opts) => invoke('skills:loadWorkspaceAgentsMd', opts)
   },
 

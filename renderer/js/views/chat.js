@@ -436,11 +436,19 @@ const SkillUI = (() => {
     const errors = [];
     let list = [];
     let mcpSupported = false;
+    const errorText = (e) => {
+      if (e && typeof e === 'object') {
+        if (typeof e.message === 'string' && e.message.trim()) return e.message.trim();
+        if (Array.isArray(e.errors)) return e.errors.join('; ');
+        try { return JSON.stringify(e); } catch (_) { return String(e); }
+      }
+      return String(e);
+    };
     if (Array.isArray(payload)) {
       list = payload;
     } else if (payload && typeof payload === 'object') {
       if (Array.isArray(payload.skills)) list = payload.skills;
-      if (Array.isArray(payload.errors)) errors.push(...payload.errors.map(e => String(e)));
+      if (Array.isArray(payload.errors)) errors.push(...payload.errors.map(errorText).filter(Boolean));
       mcpSupported = !!payload.mcpSupported;
     }
     const skills = list.map(normalizeSkill).filter(Boolean);
@@ -521,12 +529,11 @@ const SkillUI = (() => {
     return { ...state, activeIndex: next };
   }
 
+  /** One active skill at a time: attaching replaces any previous pill. */
   function attachSkillPill(pills, skill) {
-    const list = Array.isArray(pills) ? pills.slice() : [];
     const meta = normalizeSkill(skill);
-    if (!meta) return list;
-    if (!list.some(p => p.name === meta.name)) list.push(meta);
-    return list;
+    if (!meta) return Array.isArray(pills) ? pills.slice() : [];
+    return [meta];
   }
 
   function removeSkillPill(pills, name) {
@@ -958,6 +965,7 @@ const ChatView = (() => {
     skills: [],
     skillsLoaded: false,
     skillsMeta: { errors: [], mcpSupported: false },
+    skillsErrorNotice: '',
     skillPills: [],
     skillPicker: { open: false, query: '', items: [], activeIndex: 0 },
     activeSkill: null,
@@ -1008,7 +1016,12 @@ const ChatView = (() => {
     await refreshSkills();
     await reloadConvs();
     window.Bridge.on('server-state', onServerState);
-    try { window.Bridge.on('mcp-event', () => { refreshMcpBridge().catch(() => {}); }); } catch (_) { /* bridge without events */ }
+    try {
+      window.Bridge.on('mcp-event', () => {
+        refreshMcpBridge().catch(() => {});
+        refreshSkills({ refreshMcp: true }).catch(() => {});
+      });
+    } catch (_) { /* bridge without events */ }
     onServerState(await window.Bridge.servers.list());
     try {
       window.addEventListener('focus', () => { refreshChatTargets().catch(() => {}); });
@@ -1680,6 +1693,13 @@ const ChatView = (() => {
       const payload = SkillUI.normalizeSkillsPayload(await sb.list(opts));
       state.skills = payload.skills;
       state.skillsMeta = { errors: payload.errors, mcpSupported: payload.mcpSupported };
+      const notice = payload.errors.length ? payload.errors.join('; ') : '';
+      if (notice && notice !== state.skillsErrorNotice) {
+        state.skillsErrorNotice = notice;
+        toast('Some skills could not be loaded: ' + notice, 'warn', 7000);
+      } else if (!notice) {
+        state.skillsErrorNotice = '';
+      }
     } catch (e) {
       state.skills = [];
       state.skillsMeta = { errors: [e && e.message ? e.message : String(e)], mcpSupported: false };
@@ -2564,7 +2584,10 @@ const ChatView = (() => {
     try {
       await mcp.connect();
       const st = await refreshMcpBridge();
-      if (st.connected) toast(`tim-mcp-bridge connected · ${st.toolCount || 0} tools`, 'ok');
+      if (st.connected) {
+        toast(`tim-mcp-bridge connected · ${st.toolCount || 0} tools`, 'ok');
+        refreshSkills({ refreshMcp: true }).catch(() => {});
+      }
       else toast(st.lastError || 'tim-mcp-bridge is not reachable', 'err', 6000);
       return !!st.connected;
     } catch (e) {
@@ -2978,12 +3001,17 @@ const ChatView = (() => {
     let tools = [];
     let toolSession = null;
     let toolLoadError = null;
+    let skillReadOnly = !!(activeSkill && ChatSkillRuntime && ChatSkillRuntime.skillIsReadOnly(activeSkill));
+    let autoSkillLoading = false;
     if (state.agentMode) {
       try {
         toolSession = await loadAgentTools({ includeMcp: !!state.mcpBridge.connected });
         tools = toolSession.openAI;
         if (activeSkill && ChatSkillRuntime) {
           tools = ChatSkillRuntime.filterToolsForSkill(tools, activeSkill);
+        } else if (!activeSkill && ChatSkillRuntime && typeof ChatSkillRuntime.buildLoadSkillTool === 'function') {
+          tools = tools.concat([ChatSkillRuntime.buildLoadSkillTool()]);
+          autoSkillLoading = true;
         }
         state.agentSession = toolSession;
         state.agentTools = tools;
@@ -2995,7 +3023,6 @@ const ChatView = (() => {
         state.agentTools = [];
         state.mcp.openAITools = [];
       }
-      const skillReadOnly = !!(activeSkill && ChatSkillRuntime && ChatSkillRuntime.skillIsReadOnly(activeSkill));
       try {
         if (!skillReadOnly) {
           ChatAgentTools.requireWritableTools(tools, {
@@ -3037,7 +3064,7 @@ const ChatView = (() => {
       ? BMAgentLoop.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', promptOpts)
       : AgentUI.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', promptOpts);
     const withAgentPrompt = (baseMessages, toolList) => {
-      if (!state.agentMode) return baseMessages.slice();
+      if (!state.agentMode && !activeSkill) return baseMessages.slice();
       const out = baseMessages.slice();
       const sysIdx = out.findIndex(m => m.role === 'system');
       const prompt = buildAgentPrompt(toolList);
@@ -3045,7 +3072,7 @@ const ChatView = (() => {
       else out.unshift({ role: 'system', content: prompt });
       return out;
     };
-    if (state.agentMode) {
+    if (state.agentMode || activeSkill) {
       messages = withAgentPrompt(messages, tools);
     }
 
@@ -3238,14 +3265,19 @@ const ChatView = (() => {
             messages,
             tools,
             requestFn,
-            callTool: async (name, args) => {
-              if (activeSkill && ChatSkillRuntime) {
-                ChatSkillRuntime.assertToolAllowedForSkill(name, activeSkill);
-                const refCall = resolveSkillReferenceCall(name, args, activeSkill);
+            callTool: async (name, args, runtimeSkill) => {
+              const skillForCall = (runtimeSkill && typeof runtimeSkill === 'object') ? runtimeSkill : activeSkill;
+              if (skillForCall && ChatSkillRuntime) {
+                const registered = tools.find(t => {
+                  const fn = t && t.function ? t.function : t;
+                  return fn && String(fn.name || '').toLowerCase() === String(name || '').toLowerCase();
+                });
+                ChatSkillRuntime.assertToolAllowedForSkill(name, skillForCall, registered || '');
+                const refCall = resolveSkillReferenceCall(name, args, skillForCall);
                 if (refCall) {
                   const sk = window.Bridge && window.Bridge.skills;
                   if (!sk || typeof sk.readRef !== 'function') throw new Error('Skill reference loading is not available in this bridge');
-                  const out = await sk.readRef(activeSkill.name, refCall.ref);
+                  const out = await sk.readRef(skillForCall.name, refCall.ref);
                   return out && typeof out === 'object' && out.content != null ? String(out.content) : String(out == null ? '' : out);
                 }
               }
@@ -3253,6 +3285,27 @@ const ChatView = (() => {
                 ? window.api.mcpCallTool(name, args)
                 : window.Bridge.mcp.callTool(name, args);
             },
+            loadSkill: (state.agentMode && autoSkillLoading) ? async (requested) => {
+              if (!state.skillsLoaded) await loadSkills().catch(() => {});
+              const wanted = String(requested == null ? '' : requested).trim().replace(/^\/+/, '').toLowerCase();
+              if (!wanted) throw new Error('A skill name or /command is required');
+              const meta = state.skills.find(s => s && s.enabled !== false
+                && (String(s.command || '').toLowerCase() === wanted || String(s.name || '').toLowerCase() === wanted));
+              if (!meta) throw new Error(`Unknown or disabled skill: ${requested}`);
+              const full = await activateSkill(meta);
+              const body = full && (typeof full.body === 'string' ? full.body
+                : (typeof full.content === 'string' ? full.content : (typeof full.raw === 'string' ? full.raw : '')));
+              if (!body || !body.trim()) throw new Error(`Skill "${meta.name}" has no instructions`);
+              return {
+                ...full,
+                name: meta.name,
+                command: meta.command || (full && full.command) || null,
+                readOnly: full.readOnly === true || meta.readOnly === true,
+                allowedTools: Array.isArray(full.allowedTools) ? full.allowedTools : meta.allowedTools,
+                references: Array.isArray(full.references) ? full.references : meta.references,
+                enabled: true
+              };
+            } : null,
             approve,
             maxSteps: state.agentMode ? maxSteps : 6,
             maxRounds: state.agentMode ? maxSteps : 6,
