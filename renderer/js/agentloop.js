@@ -11,6 +11,9 @@
 const BMAgentToolsRef = (typeof BMAgentTools !== 'undefined')
   ? BMAgentTools
   : (typeof require === 'function' ? require('./agenttools') : null);
+const BMSkillRuntimeRef = (typeof BMSkillRuntime !== 'undefined')
+  ? BMSkillRuntime
+  : (typeof require === 'function' ? (() => { try { return require('./skillruntime'); } catch (_) { return null; } })() : null);
 
 const BMAgentLoop = (() => {
   const AGENT_ACCESS_SENTENCE = 'Use only the tools registered for this session. Never call a tool that is not in the registered list.';
@@ -167,11 +170,38 @@ const BMAgentLoop = (() => {
       requireWritable = false,
       sessionKind = null,
       blockedTools = [],
-      toolKinds = null
+      toolKinds = null,
+      activeSkill = null,
+      allowedTools = null,
+      readOnly = false
     } = opts;
     if (typeof requestFn !== 'function') throw new Error('runAgentLoop requires requestFn');
-    if (BMAgentToolsRef && (requireWritable === true || BMAgentToolsRef.isWritableSession(sessionKind))) {
-      BMAgentToolsRef.requireWritableTools(tools, {
+    // Resolve the active skill's tool policy. `allowedTools` and `readOnly`
+    // options narrow the policy further when supplied directly.
+    let skillPolicy = null;
+    if (activeSkill && typeof activeSkill === 'object') skillPolicy = { ...activeSkill };
+    const extraAllowed = Array.isArray(allowedTools) ? allowedTools.filter(v => typeof v === 'string' && v.trim()) : null;
+    if (extraAllowed || readOnly === true) {
+      if (skillPolicy) {
+        if (extraAllowed) {
+          const base = Array.isArray(skillPolicy.allowedTools) ? skillPolicy.allowedTools : extraAllowed;
+          if (Array.isArray(skillPolicy.allowedTools)) {
+            const narrowed = skillPolicy.allowedTools.filter(p => extraAllowed.some(a => String(p).toLowerCase() === String(a).toLowerCase()));
+            skillPolicy.allowedTools = narrowed;
+          } else {
+            skillPolicy.allowedTools = base;
+          }
+        }
+        if (readOnly === true) skillPolicy.readOnly = true;
+      } else {
+        skillPolicy = { name: 'session', allowedTools: extraAllowed || null, readOnly: readOnly === true };
+      }
+    }
+    const effectiveTools = (BMSkillRuntimeRef && skillPolicy)
+      ? BMSkillRuntimeRef.filterToolsForSkill(tools, skillPolicy)
+      : tools;
+    if (BMAgentToolsRef && !(skillPolicy && skillPolicy.readOnly) && (requireWritable === true || BMAgentToolsRef.isWritableSession(sessionKind))) {
+      BMAgentToolsRef.requireWritableTools(effectiveTools, {
         sessionKind,
         blockedTools,
         cause: opts.cause || null,
@@ -208,7 +238,7 @@ const BMAgentLoop = (() => {
 
     for (let step = 1; step <= cap; step++) {
       if (signal && signal.aborted) throw abortError();
-      const res = await requestFn(working, tools);
+      const res = await requestFn(working, effectiveTools);
       lastResult = res || {};
       if (lastResult.usage) usage = lastResult.usage;
       if (lastResult.tps != null) tps = lastResult.tps;
@@ -250,6 +280,26 @@ const BMAgentLoop = (() => {
           continue;
         }
         const args = parsed.args;
+        // Hard skill allowlist enforcement BEFORE approval or execution: a
+        // read-only skill can never run a write/exec tool, even if the model
+        // hallucinates the call.
+        if (BMSkillRuntimeRef && skillPolicy) {
+          try {
+            BMSkillRuntimeRef.assertToolAllowedForSkill(name, skillPolicy);
+          } catch (e) {
+            const text = `Tool error: ${e.message}`;
+            working.push({ role: 'tool', tool_call_id: id, name, content: text });
+            const item = {
+              id, name, args, approved: false, decision: 'blocked', blocked: true,
+              error: e.message, result: text, isError: true
+            };
+            trace.push(item);
+            if (typeof onToolResult === 'function') {
+              try { await onToolResult(item); } catch (_) { /* UI error */ }
+            }
+            continue;
+          }
+        }
         let decision = normalizeDecision('once', autoApprove);
         if (typeof approve === 'function') {
           decision = normalizeDecision(await approve({ id, name, args, toolCall: tc }), autoApprove);
