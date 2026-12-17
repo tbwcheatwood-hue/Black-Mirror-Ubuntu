@@ -19,7 +19,8 @@ const { CompatibilityLab } = require('./compatlab/lab');
 const { attachNavigationGuards, isTrustedIpcEvent, validateIpcArgs, openExternalSafely, APP_CSP } = require('./core/security');
 const { McpBridgeClient } = require('./mcp/client');
 const { oauthConnect } = require('./mcp/oauth');
-const { translateTools } = require('./mcp/schema');
+const { WorkspaceTools } = require('./workspace/tools');
+const BMAgentTools = require('../renderer/js/agenttools');
 
 const APP_ENTRY_FILE = path.join(__dirname, '..', 'renderer', 'index.html');
 
@@ -34,6 +35,7 @@ let backend = null;
 let daemonClient = null;
 let daemonEventsStop = null;
 let bridgeMcp = null;
+let localTools = null;
 let oauthConnectPromise = null;
 let logger = null;
 let rendererReady = false;
@@ -307,12 +309,52 @@ function registerIpc() {
   });
   handle('mcp:disconnect', () => bridgeMcp.disconnect());
   handle('mcp:listTools', async () => {
-    const tools = await bridgeMcp.listTools();
-    return { tools, openAITools: translateTools(tools), status: bridgeMcp.getStatus() };
+    const local = localTools ? localTools.tools() : [];
+    const workspaceRoot = localTools ? localTools.root() : null;
+    let mcpTools = [];
+    let mcpError = null;
+    let status = null;
+    try {
+      mcpTools = await bridgeMcp.listTools();
+      status = bridgeMcp.getStatus();
+    } catch (e) {
+      mcpError = e && e.message ? e.message : String(e);
+      status = bridgeMcp.getStatus();
+    }
+    const policy = bridgeMcp.getPolicy();
+    const merge = BMAgentTools.mergeSessionTools({
+      localTools: local,
+      mcpTools,
+      policy,
+      workspaceRoot,
+      requireWritable: false,
+      cause: mcpError ? `MCP tool discovery failed: ${mcpError}` : null
+    });
+    const blocked = bridgeMcp.getBlockedTools ? bridgeMcp.getBlockedTools() : [];
+    for (const item of merge.blockedTools) {
+      if (!blocked.some(b => b.name === item.name)) blocked.push(item);
+    }
+    return {
+      tools: mcpTools,
+      openAITools: merge.tools,
+      localTools: local,
+      localNames: merge.localNames,
+      mcpNames: merge.mcpNames,
+      blockedTools: blocked,
+      policy: merge.policy,
+      toolKinds: merge.toolKinds,
+      kinds: merge.kinds,
+      writableCount: merge.writableCount,
+      writesBlocked: !!merge.writesBlocked || !!(status && status.writesBlocked),
+      workspaceRoot,
+      status,
+      mcpError
+    };
   });
   handle('mcp:callTool', async (name, args, opts) => {
-    // Bridge tools use their own names; legacy configured servers keep the
-    // existing `server__tool` namespace and are still served by McpManager.
+    // Local workspace tools win for local file operations. Bridge tools use
+    // their own names; legacy configured servers keep `server__tool`.
+    if (localTools && localTools.owns(name)) return localTools.execute(name, args);
     if (bridgeMcp.hasTool(name)) return bridgeMcp.callTool(name, args, opts || {});
     try {
       return await rpc('mcp:callTool', [name, args]);
@@ -328,6 +370,21 @@ function registerIpc() {
   });
   handle('mcp:setServers', servers => rpc('mcp:setServers', [servers]));
   handle('mcp:setApproval', (name, allowed) => rpc('mcp:setApproval', [name, allowed]));
+
+  // ---- local workspace coding tools ----
+  handle('workspace:status', () => {
+    if (!localTools) throw new Error('Local workspace tools are not initialized');
+    return localTools.status();
+  });
+  handle('workspace:tools', () => {
+    if (!localTools) throw new Error('Local workspace tools are not initialized');
+    return localTools.tools();
+  });
+  handle('workspace:callTool', async (name, args) => {
+    if (!localTools) throw new Error('Local workspace tools are not initialized');
+    if (!localTools.owns(name)) throw new Error(`Unknown local workspace tool: ${name}`);
+    return localTools.execute(name, args);
+  });
 
   // ---- benchmark ----
   rpcHandle('bench:results', 'bench:results');
@@ -413,9 +470,13 @@ function registerAppLifecycle() {
     // The bridge is an external service. This client only connects to it; it
     // never spawns or stops the tim-mcp-bridge process.
     const bridgeConfig = backend ? backend.config : new Config(dd);
+    localTools = backend && backend.workspaceTools
+      ? backend.workspaceTools
+      : new WorkspaceTools({ dataDir: dd, config: bridgeConfig });
     bridgeMcp = new McpBridgeClient({
       config: bridgeConfig,
       logger,
+      workspaceRoot: () => localTools.root(),
       onEvent: event => send('mcp-event', event)
     });
 

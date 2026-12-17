@@ -49,6 +49,7 @@ const NO_ARG_IPC_CHANNELS = new Set([
   'voice:status',
   'mcp:list', 'mcp:refresh', 'mcp:tools', 'mcp:status', 'mcp:oauthConnect',
   'mcp:disconnect', 'mcp:listTools',
+  'workspace:status', 'workspace:tools',
   'bench:results'
 ]);
 
@@ -253,7 +254,8 @@ function validateIpcArgs(channel, args) {
       }
       break;
     }
-    case 'mcp:callTool': {
+    case 'mcp:callTool':
+    case 'workspace:callTool': {
       if (args.length < 1 || args.length > 3) return { ok: false, error: 'Invalid tool call arguments' };
       if (!isNonEmptyString(args[0], 256)) return { ok: false, error: 'Invalid tool name' };
       if (args[1] !== undefined && args[1] !== null && typeof args[1] !== 'string' && !isPlainObject(args[1])) {

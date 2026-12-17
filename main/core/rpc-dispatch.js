@@ -9,6 +9,7 @@ const { recommendAll, GOALS, saveOptimalProfile } = require('../profiles');
 const { PARAM_SCHEMA } = require('../engines/adapters');
 const { parseRpcWorkerList } = require('../cluster/rpc');
 const voiceAudio = require('../voice/audio');
+const BMAgentTools = require('../../renderer/js/agenttools');
 
 const PROMPT_GENERATOR = (n) => `the quick brown fox jumps over the lazy dog `.repeat(Math.ceil(n / 9)).slice(0, n * 5);
 
@@ -359,7 +360,79 @@ async function dispatch(c, method, args = []) {
     case 'mcp:list': return c.mcp.list();
     case 'mcp:refresh': return c.mcp.refresh();
     case 'mcp:tools': return c.mcp.openAITools();
-    case 'mcp:callTool': return c.mcp.callTool(args[0], args[1]);
+    case 'mcp:callTool': {
+      const wt = c.workspaceTools || null;
+      if (wt && wt.owns(args[0])) return wt.execute(args[0], args[1]);
+      return c.mcp.callTool(args[0], args[1]);
+    }
+    case 'mcp:status': {
+      const st = c.mcp && typeof c.mcp.statusSync === 'function' ? c.mcp.statusSync() : { servers: [], tools: [], openAITools: [], error: null };
+      const servers = Array.isArray(st.servers) ? st.servers : [];
+      const connected = servers.some(s => s.status === 'connected');
+      const blockedTools = servers.flatMap(s => Array.isArray(s.blockedTools) ? s.blockedTools : []);
+      const writesBlocked = servers.some(s => s.writesBlocked);
+      const url = c.config && typeof c.config.get === 'function' ? c.config.get('mcp.bridgeUrl', 'http://127.0.0.1:8790/mcp') : 'http://127.0.0.1:8790/mcp';
+      return {
+        connected,
+        connecting: false,
+        url,
+        toolCount: Array.isArray(st.tools) ? st.tools.length : 0,
+        serverName: servers.length ? servers.map(s => s.id || s.label).join(', ') : null,
+        tokenConfigured: false,
+        refreshTokenConfigured: false,
+        lastError: st.error || (servers.find(s => s.error) || {}).error || null,
+        writesBlocked,
+        blockedTools,
+        policy: null
+      };
+    }
+    case 'mcp:listTools': {
+      const st = await c.mcp.list();
+      const wt = c.workspaceTools || null;
+      const local = wt ? wt.tools() : [];
+      const workspaceRoot = wt ? wt.root() : null;
+      const mcpTools = (st && Array.isArray(st.openAITools)) ? st.openAITools : [];
+      const servers = (st && Array.isArray(st.servers)) ? st.servers : [];
+      const blocked = servers.flatMap(s => Array.isArray(s.blockedTools) ? s.blockedTools : []);
+      const merge = BMAgentTools.mergeSessionTools({
+        localTools: local,
+        mcpTools,
+        policy: null,
+        workspaceRoot,
+        requireWritable: false,
+        cause: st && st.error ? `MCP tool discovery failed: ${st.error}` : null
+      });
+      const status = await dispatch(c, 'mcp:status', []);
+      return {
+        tools: (st && Array.isArray(st.tools)) ? st.tools : [],
+        openAITools: merge.tools,
+        localTools: local,
+        localNames: merge.localNames,
+        mcpNames: merge.mcpNames,
+        blockedTools: blocked,
+        policy: null,
+        toolKinds: merge.toolKinds,
+        kinds: merge.kinds,
+        writableCount: merge.writableCount,
+        writesBlocked: servers.some(s => s.writesBlocked) || blocked.length > 0,
+        workspaceRoot,
+        status,
+        mcpError: st && st.error ? String(st.error) : null
+      };
+    }
+    case 'workspace:status': {
+      if (!c.workspaceTools) throw new Error('Local workspace tools are not initialized');
+      return c.workspaceTools.status();
+    }
+    case 'workspace:tools': {
+      if (!c.workspaceTools) throw new Error('Local workspace tools are not initialized');
+      return c.workspaceTools.tools();
+    }
+    case 'workspace:callTool': {
+      if (!c.workspaceTools) throw new Error('Local workspace tools are not initialized');
+      if (!c.workspaceTools.owns(args[0])) throw new Error(`Unknown local workspace tool: ${args[0]}`);
+      return c.workspaceTools.execute(args[0], args[1]);
+    }
     case 'mcp:setServers': return c.mcp.setServers(args[0]);
     case 'mcp:setApproval': return c.mcp.setApproval(args[0], args[1]);
 

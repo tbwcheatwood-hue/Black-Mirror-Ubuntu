@@ -16,6 +16,7 @@ const {
   SSEClientTransport
 } = require('@modelcontextprotocol/client');
 const { sanitizeToolName, translateTools } = require('./schema');
+const BMAgentTools = require('../../renderer/js/agenttools');
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790/mcp';
 const DEFAULT_TIMEOUT_MS = 15000;
@@ -145,10 +146,115 @@ class McpBridgeClient {
     this._clientSecret = '';
     this._tokenExpiresAt = 0;
     this._refreshPromise = null;
+    this.workspaceRoot = opts.workspaceRoot || null;
     this._tools = [];
+    this._exposedTools = [];
+    this._blockedTools = [];
+    this._blockedNameSet = new Set();
+    this._blockedInfo = new Map();
+    this._policy = null;
+    this._writesBlocked = false;
+    this._blockReason = null;
     this._toolNameMap = new Map();
     this._serverName = null;
     this._lastError = null;
+  }
+
+  _currentWorkspaceRoot() {
+    if (typeof this.workspaceRoot === 'function') {
+      try {
+        const value = this.workspaceRoot();
+        return typeof value === 'string' && value.trim() ? value.trim() : null;
+      } catch (_) { return null; }
+    }
+    if (typeof this.workspaceRoot === 'string' && this.workspaceRoot.trim()) return this.workspaceRoot.trim();
+    const configured = this._configGet('workspace.root', null);
+    return typeof configured === 'string' && configured.trim() ? configured.trim() : null;
+  }
+
+  _configuredPolicyRaw() {
+    const raw = this._configGet('mcp.bridgePolicy', null);
+    if (isPlainObject(raw)) return raw;
+    const readOnly = this._configGet('mcp.bridgeReadOnly', undefined);
+    const writeAllow = this._configGet('mcp.bridgeWriteAllow', undefined);
+    if (readOnly !== undefined || writeAllow !== undefined) {
+      return { read_only_mode: readOnly, write_allow: writeAllow };
+    }
+    return null;
+  }
+
+  async _discoverPolicy(tools) {
+    let discovered = null;
+    const hasCapabilities = Array.isArray(tools) && tools.some(t => t && t.name === 'bridge_capabilities');
+    if (hasCapabilities && this._client && typeof this._client.callTool === 'function') {
+      try {
+        const raw = await withTimeout(
+          this._client.callTool({ name: 'bridge_capabilities', arguments: {} }, { timeout: this.timeoutMs }),
+          this.timeoutMs,
+          'MCP bridge_capabilities'
+        );
+        const text = resultToText(raw);
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch (_) { parsed = null; }
+        if (isPlainObject(parsed)) {
+          discovered = isPlainObject(parsed.capabilities) ? { ...parsed, ...parsed.capabilities } : parsed;
+        }
+      } catch (error) {
+        this._emit('bridge', {
+          status: 'policy-error',
+          url: this._url,
+          error: error && error.message ? error.message : String(error)
+        });
+      }
+    }
+    const configured = this._configuredPolicyRaw();
+    let merged = null;
+    if (configured && discovered) {
+      const pick = (snake, camel) => {
+        if (discovered[snake] !== undefined) return discovered[snake];
+        if (discovered[camel] !== undefined) return discovered[camel];
+        if (configured[snake] !== undefined) return configured[snake];
+        return configured[camel];
+      };
+      merged = {
+        ...configured,
+        ...discovered,
+        read_only_mode: pick('read_only_mode', 'readOnlyMode'),
+        write_allow: pick('write_allow', 'writeAllow'),
+        workspace_root: discovered.workspace_root !== undefined ? discovered.workspace_root
+          : (discovered.workspaceRoot !== undefined ? discovered.workspaceRoot : configured.workspace_root),
+        read_only_tools: pick('read_only_tools', 'readOnlyTools'),
+        write_tools: pick('write_tools', 'writeTools'),
+        kill_switch: discovered.kill_switch !== undefined ? discovered.kill_switch
+          : (discovered.killSwitch !== undefined ? discovered.killSwitch : configured.kill_switch)
+      };
+    } else {
+      merged = discovered || configured;
+    }
+    if (!merged) return BMAgentTools.normalizePolicy(null);
+    const normalized = BMAgentTools.normalizePolicy(merged);
+    if (!normalized.workspaceRoot && merged.workspace_root) normalized.workspaceRoot = merged.workspace_root;
+    return normalized;
+  }
+
+  _applyPolicy() {
+    const filtered = BMAgentTools.filterMcpTools(this._tools, {
+      policy: this._policy,
+      workspaceRoot: this._currentWorkspaceRoot()
+    });
+    this._exposedTools = filtered.tools;
+    this._blockedTools = filtered.blocked;
+    this._writesBlocked = filtered.writesBlocked;
+    this._blockReason = filtered.reason;
+    this._rebuildToolNameMap();
+  }
+
+  getPolicy() {
+    return this._policy ? { ...this._policy, readOnlyTools: [...this._policy.readOnlyTools], writeTools: [...this._policy.writeTools], writeAllow: this._policy.writeAllow ? [...this._policy.writeAllow] : null } : null;
+  }
+
+  getBlockedTools() {
+    return this._blockedTools.map(t => ({ ...t }));
   }
 
   _configGet(path, fallback) {
@@ -280,7 +386,19 @@ class McpBridgeClient {
 
   _rebuildToolNameMap() {
     this._toolNameMap.clear();
-    for (const tool of this._tools) {
+    this._blockedNameSet.clear();
+    this._blockedInfo.clear();
+    for (const item of this._blockedTools) {
+      if (!item || !item.name) continue;
+      const raw = String(item.name);
+      const safe = item.sanitized || sanitizeToolName(raw);
+      const info = { name: raw, sanitized: safe, reason: item.reason || 'writes are blocked by the MCP bridge policy' };
+      this._blockedNameSet.add(raw);
+      this._blockedNameSet.add(safe);
+      this._blockedInfo.set(raw, info);
+      this._blockedInfo.set(safe, info);
+    }
+    for (const tool of this._exposedTools) {
       if (!tool || !tool.name) continue;
       const original = String(tool.name);
       const safe = sanitizeToolName(original);
@@ -337,14 +455,17 @@ class McpBridgeClient {
       this._connected = true;
       this._token = token || '';
       this._lastError = null;
-      this._rebuildToolNameMap();
+      this._policy = await this._discoverPolicy(tools);
+      this._applyPolicy();
       this._emit('bridge', {
         status: 'connected',
         url,
         serverName: this._serverName,
-        toolCount: tools.length
+        toolCount: this._exposedTools.length,
+        blockedToolCount: this._blockedTools.length,
+        writesBlocked: this._writesBlocked
       });
-      return tools;
+      return this._exposedTools;
     } catch (error) {
       if (client && typeof client.close === 'function') {
         try { await client.close(); } catch (_) { /* ignore */ }
@@ -390,7 +511,14 @@ class McpBridgeClient {
       this._connected = false;
       this._token = '';
       this._tools = [];
+      this._exposedTools = [];
+      this._blockedTools = [];
+      this._policy = null;
+      this._writesBlocked = false;
+      this._blockReason = null;
       this._toolNameMap.clear();
+      this._blockedNameSet.clear();
+      this._blockedInfo.clear();
       this._serverName = null;
       const reason = error && error.message ? error.message : 'connection failed';
       const streamReason = streamError && streamError.message && streamError.message !== reason
@@ -440,7 +568,14 @@ class McpBridgeClient {
     this._token = '';
     this._tokenExpiresAt = 0;
     this._tools = [];
+    this._exposedTools = [];
+    this._blockedTools = [];
+    this._policy = null;
+    this._writesBlocked = false;
+    this._blockReason = null;
     this._toolNameMap.clear();
+    this._blockedNameSet.clear();
+    this._blockedInfo.clear();
     this._serverName = null;
     this._lastError = null;
     await this._closeQuietly();
@@ -451,7 +586,14 @@ class McpBridgeClient {
       this._token = '';
       this._tokenExpiresAt = 0;
       this._tools = [];
+      this._exposedTools = [];
+      this._blockedTools = [];
+      this._policy = null;
+      this._writesBlocked = false;
+      this._blockReason = null;
       this._toolNameMap.clear();
+      this._blockedNameSet.clear();
+      this._blockedInfo.clear();
       this._serverName = null;
       await this._closeQuietly();
     }
@@ -470,10 +612,15 @@ class McpBridgeClient {
       connected: !!this._connected,
       connecting: !!this._connecting && !this._connected,
       url: this._url,
-      toolCount: this._tools.length,
+      toolCount: this._exposedTools.length,
       serverName: this._serverName,
       tokenConfigured: !!this._token,
       refreshTokenConfigured: !!this._refreshToken,
+      workspaceRoot: this._currentWorkspaceRoot(),
+      writesBlocked: !!this._writesBlocked,
+      blockReason: this._blockReason,
+      blockedTools: this._blockedTools.map(t => ({ ...t })),
+      policy: this.getPolicy(),
       lastError: this._lastError
     };
   }
@@ -512,8 +659,9 @@ class McpBridgeClient {
   async _listToolsOnce() {
     const listed = await withTimeout(this._client.listTools(), this.timeoutMs, 'MCP tools/list');
     this._tools = listed && Array.isArray(listed.tools) ? listed.tools.filter(t => t && t.name) : [];
-    this._rebuildToolNameMap();
-    return this._tools;
+    this._policy = await this._discoverPolicy(this._tools);
+    this._applyPolicy();
+    return this._exposedTools.slice();
   }
 
   /** OpenAI-compatible tools array for the active MCP tools. */
@@ -554,7 +702,15 @@ class McpBridgeClient {
       throw new Error(this._lastError || `tim-mcp-bridge is not reachable at ${this._url}`);
     }
     const requested = String(name == null ? '' : name);
-    const originalName = this._toolNameMap.get(requested) || requested;
+    if (this._blockedNameSet.has(requested) || this._blockedNameSet.has(sanitizeToolName(requested))) {
+      const info = this._blockedInfo.get(requested) || this._blockedInfo.get(sanitizeToolName(requested));
+      const reason = info && info.reason ? info.reason : 'writes are blocked by the MCP bridge policy';
+      throw new Error(`MCP tool "${requested}" is blocked by bridge policy: ${reason}.`);
+    }
+    if (!this._toolNameMap.has(requested) && !this._toolNameMap.has(sanitizeToolName(requested))) {
+      throw new Error(`Unknown MCP tool: ${requested}`);
+    }
+    const originalName = this._toolNameMap.get(requested) || this._toolNameMap.get(sanitizeToolName(requested)) || requested;
     const timeoutMs = Number(opts && opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : this.timeoutMs;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => {

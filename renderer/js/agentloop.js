@@ -8,8 +8,12 @@
  * step cap is reached. No MCP transport lives here; the caller supplies the
  * tool executor (normally window.Bridge.mcp.callTool).
  */
+const BMAgentToolsRef = (typeof BMAgentTools !== 'undefined')
+  ? BMAgentTools
+  : (typeof require === 'function' ? require('./agenttools') : null);
+
 const BMAgentLoop = (() => {
-  const AGENT_ACCESS_SENTENCE = "You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code. Never claim you cannot create files, run code, or build applications—inspect the workspace, write files, execute build/test commands, read errors, and iterate until the task passes.";
+  const AGENT_ACCESS_SENTENCE = 'Use only the tools registered for this session. Never call a tool that is not in the registered list.';
 
   function abortError() {
     const err = new Error('Aborted');
@@ -117,18 +121,19 @@ const BMAgentLoop = (() => {
   }
 
   /**
-   * Build the Agent Mode system prompt. Accepts OpenAI tools or raw MCP tools.
+   * Build the Agent Mode system prompt from the exact live tool list. Accepts
+   * OpenAI tools or raw MCP tools. Delegates to the shared builder.
    */
-  function buildAgentSystemPrompt(tools = [], basePrompt = '') {
+  function buildAgentSystemPrompt(tools = [], basePrompt = '', opts = {}) {
+    if (BMAgentToolsRef) return BMAgentToolsRef.buildAgentSystemPrompt(tools, basePrompt, opts);
     const list = (Array.isArray(tools) ? tools : []).map(toolLabel).filter(t => t.name);
     const toolText = list.length
       ? list.map(t => `- ${t.name}${t.description ? ': ' + t.description : ''}`).join('\n')
-      : '- No MCP tools are currently connected.';
+      : 'Available tools: none.';
     const parts = [];
     if (basePrompt && String(basePrompt).trim()) parts.push(String(basePrompt).trim());
-    parts.push('Agent Mode is active. Use the provided tools when they help, and report what you actually did.');
     parts.push(AGENT_ACCESS_SENTENCE);
-    parts.push('Active MCP tools:\n' + toolText);
+    parts.push('Available tools:\n' + toolText);
     return parts.join('\n\n');
   }
 
@@ -158,9 +163,21 @@ const BMAgentLoop = (() => {
       autoApprove = false,
       onRound,
       onToolStart,
-      onToolResult
+      onToolResult,
+      requireWritable = false,
+      sessionKind = null,
+      blockedTools = [],
+      toolKinds = null
     } = opts;
     if (typeof requestFn !== 'function') throw new Error('runAgentLoop requires requestFn');
+    if (BMAgentToolsRef && (requireWritable === true || BMAgentToolsRef.isWritableSession(sessionKind))) {
+      BMAgentToolsRef.requireWritableTools(tools, {
+        sessionKind,
+        blockedTools,
+        cause: opts.cause || null,
+        toolKinds
+      });
+    }
     const cap = Math.max(1, Number.isFinite(Number(maxSteps)) ? Math.trunc(Number(maxSteps)) : 15);
     const working = messages.map(m => ({ ...(m || {}) }));
     const contentParts = [];

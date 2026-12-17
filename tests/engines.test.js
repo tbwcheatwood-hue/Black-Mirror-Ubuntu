@@ -480,18 +480,23 @@ describe('Tool-calling flags and Agent Mode prompt', () => {
     assert.ok(max.notes.some(n => /--kv-unified/.test(n)));
   });
 
-  test('Agent Mode prompt injects the tool list and the non-refusal directive', () => {
+  test('Agent Mode prompt is generated dynamically from the live tools with no hardcoded server or phantom names', () => {
     const prompt = buildAgentSystemPrompt([
       { type: 'function', function: { name: 'read_file', description: 'Read a workspace file' } },
       { name: 'write_file', description: 'Write a workspace file' }
     ], 'You are a local assistant.');
     assert.match(prompt, /You are a local assistant\./);
-    assert.ok(prompt.includes(AGENT_TOOL_DIRECTIVE), 'exact non-refusal sentence is present');
     assert.match(prompt, /read_file: Read a workspace file/);
     assert.match(prompt, /write_file: Write a workspace file/);
+    assert.equal(prompt.includes('ide_write_file'), false);
+    assert.equal(prompt.includes('tim-mcp-bridge'), false);
+    assert.equal(AGENT_TOOL_DIRECTIVE.includes('ide_write_file'), false);
+    const listed = [...prompt.matchAll(/^- ([A-Za-z0-9_-]+)/gm)].map(m => m[1]);
+    assert.deepEqual(listed, ['read_file', 'write_file']);
     const empty = buildAgentSystemPrompt([], '');
-    assert.ok(empty.includes(AGENT_TOOL_DIRECTIVE));
-    assert.match(empty, /No MCP tools are connected/);
+    assert.match(empty, /Available tools: none\./);
+    assert.match(empty, /no tools are registered/);
+    assert.equal(empty.includes('tim-mcp-bridge'), false);
   });
 });
 

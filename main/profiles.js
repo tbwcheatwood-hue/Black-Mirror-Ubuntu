@@ -21,8 +21,9 @@ const {
   clampLoraScale: normalizeLoraScale,
   normalizeDraftMax: clampDraftMax
 } = require('./engines/adapters');
+const BMAgentTools = require('../renderer/js/agenttools');
 
-const AGENT_TOOL_DIRECTIVE = "You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code. Never claim you cannot create files, run code, or build applications—inspect the workspace, write files, execute build/test commands, read errors, and iterate until the task passes.";
+const AGENT_TOOL_DIRECTIVE = 'Use only the tools registered for this session. Never call a tool that is not in the registered list.';
 
 const GOALS = [
   'cpu-performance', 'cpu-memory-efficient', 'igpu-experimental',
@@ -532,32 +533,12 @@ function buildOptimalProfileFromBenchmark({ model, run, runs, existing } = {}) {
 }
 
 /**
- * Build the Agent Mode system prompt. The tool list may be raw MCP tools or
- * OpenAI function tools; both shapes are accepted. The directive is explicit
- * so a local model does not refuse work it can do through the bridge.
+ * Build the Agent Mode system prompt from the exact live tool list. Accepts
+ * raw MCP tools or OpenAI function tools. No hardcoded tool names or server
+ * names are injected; the shared builder lists only registered tools.
  */
-function buildAgentSystemPrompt(tools = [], basePrompt = '') {
-  const parts = [];
-  const base = String(basePrompt == null ? '' : basePrompt).trim();
-  if (base) parts.push(base);
-  parts.push('Agent Mode (MCP). ' + AGENT_TOOL_DIRECTIVE);
-  const list = Array.isArray(tools) ? tools : [];
-  const lines = [];
-  for (const tool of list) {
-    const fn = tool && tool.function ? tool.function : tool;
-    const name = fn && fn.name ? String(fn.name).trim() : '';
-    if (!name) continue;
-    const description = fn.description
-      ? String(fn.description).replace(/\s+/g, ' ').trim().slice(0, 240)
-      : '';
-    lines.push(`- ${name}${description ? ': ' + description : ''}`);
-  }
-  if (lines.length) {
-    parts.push('Active MCP tools:\n' + lines.join('\n'));
-  } else {
-    parts.push('No MCP tools are connected right now. If the task needs workspace access, ask the user to connect tim-mcp-bridge and enable Agent Mode.');
-  }
-  return parts.join('\n\n');
+function buildAgentSystemPrompt(tools = [], basePrompt = '', opts = {}) {
+  return BMAgentTools.buildAgentSystemPrompt(tools, basePrompt, opts);
 }
 
 function buildOptimalProfile(input = {}) {

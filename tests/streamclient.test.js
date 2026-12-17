@@ -88,6 +88,19 @@ describe('StreamClient (SSE parsing)', () => {
     await new Promise(r => srv.on('close', r));
   });
 
+  test('a stalled stream times out instead of hanging', async () => {
+    const { srv, port } = await sseServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      // never writes or ends
+    });
+    await assert.rejects(
+      () => StreamClient.chat({ baseUrl: `http://127.0.0.1:${port}`, messages: [], idleTimeoutMs: 120 }),
+      /No response from the engine/s
+    );
+    srv.close();
+    await new Promise(r => srv.on('close', r));
+  });
+
   test('HTTP errors surface a readable message', async () => {
     const { srv, port } = await sseServer((req, res) => {
       res.writeHead(503);

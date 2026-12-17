@@ -74,18 +74,28 @@ describe('Agent Mode UI state', () => {
     assert.equal(state.error, 'permission denied');
   });
 
-  test('agent prompt includes the non-refusal instruction and active tool names', () => {
-    const prompt = AgentUI.buildAgentSystemPrompt([
+  test('agent prompt lists only the live tool schema and does not invent phantom tools', () => {
+    const tools = [
       { type: 'function', function: { name: 'read_file', description: 'Read a file' } },
       { type: 'function', function: { name: 'run_shell', description: 'Run a command' } }
-    ], 'Base prompt');
+    ];
+    const prompt = AgentUI.buildAgentSystemPrompt(tools, 'Base prompt');
     assert.match(prompt, /Base prompt/);
-    assert.match(prompt, /You have live access to the user's local workspace through the provided MCP tools/);
-    assert.match(prompt, /Never claim you cannot create files or execute code/);
-    assert.match(prompt, /execute build\/test commands/);
-    assert.match(prompt, /iterate until the task passes/);
-    assert.match(prompt, /read_file/);
-    assert.match(prompt, /run_shell/);
+    assert.match(prompt, /Use only the tools listed for this session/);
+    assert.match(prompt, /Available tools \(2\)/);
+    assert.match(prompt, /- read_file: Read a file/);
+    assert.match(prompt, /- run_shell: Run a command/);
+    assert.equal(prompt.includes('ide_write_file'), false);
+    const listed = [...prompt.matchAll(/^- ([A-Za-z0-9_-]+)/gm)].map(m => m[1]);
+    assert.deepEqual(listed, ['read_file', 'run_shell']);
+    const readOnly = AgentUI.buildAgentSystemPrompt([
+      { type: 'function', function: { name: 'ide_read_file', description: 'Read a file' } }
+    ], '');
+    assert.match(readOnly, /read-only tools/);
+    assert.equal(readOnly.includes('ide_write_file'), false);
+    const empty = AgentUI.buildAgentSystemPrompt([], '');
+    assert.match(empty, /Available tools: none\./);
+    assert.match(empty, /no tools are registered/);
   });
 
   test('warns when the active Agent Mode server lacks --jinja or 16k context', () => {
@@ -436,6 +446,8 @@ describe('Renderer audit regressions', () => {
     assert.match(msg, /terminated/);
     assert.match(msg, /8,192 tokens/);
     assert.match(msg, /context window/i);
+    assert.match(formatChatError('Engine protocol predict request failed: fetch failed'), /GPU memory/i);
+    assert.match(formatChatError('CUDA error: out of memory'), /GPU memory/i);
     assert.equal(formatChatError('some other failure'), 'some other failure');
   });
 

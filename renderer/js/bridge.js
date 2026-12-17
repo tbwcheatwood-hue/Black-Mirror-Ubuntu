@@ -128,7 +128,42 @@ function ensureVoiceBridge(bridge) {
   return bridge;
 }
 
+function ensureWorkspaceBridge(bridge) {
+  if (!bridge) return bridge;
+  if (!bridge.workspace || typeof bridge.workspace !== 'object') {
+    try { bridge.workspace = {}; } catch (_) { return bridge; }
+  }
+  const ws = bridge.workspace;
+  const isHttp = typeof HttpBridge !== 'undefined' && bridge instanceof HttpBridge;
+  const isMock = typeof MockBridge !== 'undefined' && bridge instanceof MockBridge;
+  if (typeof ws.status !== 'function') {
+    ws.status = async () => {
+      if (isHttp) return bridge._rpc('workspace:status');
+      return { root: null, sandboxDir: null, isSandbox: false, writable: false, toolCount: 0, tools: [] };
+    };
+  }
+  if (typeof ws.tools !== 'function') {
+    ws.tools = async () => {
+      if (isHttp) return bridge._rpc('workspace:tools');
+      return [];
+    };
+  }
+  if (isHttp || typeof ws.callTool !== 'function') {
+    const originalCallTool = typeof ws.callTool === 'function' ? ws.callTool.bind(ws) : null;
+    try {
+      ws.callTool = async (name, args) => {
+        if (isHttp) return bridge._rpc('workspace:callTool', [name, args]);
+        if (originalCallTool) return originalCallTool(name, args);
+        if (isMock) throw new Error('Local workspace tools are not available in preview mode');
+        throw new Error('Local workspace tools are not available in this bridge');
+      };
+    } catch (_) { /* frozen Electron bridge already provides callTool */ }
+  }
+  return bridge;
+}
+
 ensureMcpBridge(window.Bridge);
+ensureWorkspaceBridge(window.Bridge);
 ensureVoiceBridge(window.Bridge);
 
 /**
@@ -199,3 +234,6 @@ window.api = window.api || {};
 window.api.mcpCallTool = (name, args, opts) => window.Bridge.mcp.callTool(name, args, opts);
 window.api.mcpListTools = () => window.Bridge.mcp.listTools();
 window.api.mcpStatus = () => window.Bridge.mcp.status();
+window.api.workspaceCallTool = (name, args) => window.Bridge.workspace.callTool(name, args);
+window.api.workspaceTools = () => window.Bridge.workspace.tools();
+window.api.workspaceStatus = () => window.Bridge.workspace.status();

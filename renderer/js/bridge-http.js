@@ -204,9 +204,18 @@ class HttpBridge {
     list: () => this._rpc('mcp:list'),
     refresh: () => this._rpc('mcp:refresh'),
     tools: () => this._rpc('mcp:tools'),
+    status: () => this._rpc('mcp:status'),
+    connect: (url, token) => this._rpc('mcp:connect', [url, token]),
+    disconnect: () => this._rpc('mcp:disconnect'),
+    listTools: () => this._rpc('mcp:listTools'),
     callTool: (name, args) => this._rpc('mcp:callTool', [name, args]),
     setServers: (servers) => this._rpc('mcp:setServers', [servers]),
     setApproval: (name, allowed) => this._rpc('mcp:setApproval', [name, allowed])
+  };
+  workspace = {
+    status: () => this._rpc('workspace:status'),
+    tools: () => this._rpc('workspace:tools'),
+    callTool: (name, args) => this._rpc('workspace:callTool', [name, args])
   };
   bench = {
     results: () => this._rpc('bench:results'),

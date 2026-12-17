@@ -24,6 +24,7 @@ const { CompatibilityLab } = require('../compatlab/lab');
 const { Diagnostics } = require('../diagnostics');
 const { DaemonService } = require('../daemon-service');
 const { McpManager } = require('../mcp');
+const { WorkspaceTools } = require('../workspace/tools');
 const { RpcCluster } = require('../cluster/rpc');
 
 let PKG_VERSION = '1.2.2';
@@ -48,7 +49,11 @@ function createBackend(opts = {}) {
     pingTimeoutMs: config.get('cluster.pingTimeoutMs', 1500)
   });
   const conversations = new Conversations(dd, logger);
-  const mcp = new McpManager(config, logger, { onEvent: e => send('mcp-event', e) });
+  const workspaceTools = new WorkspaceTools({ dataDir: dd, config });
+  const mcp = new McpManager(config, logger, {
+    onEvent: e => send('mcp-event', e),
+    workspaceRoot: () => workspaceTools.root()
+  });
   const library = new ModelLibrary(dd, logger, {
     onDownload: p => send('library-download-progress', p)
   });
@@ -208,6 +213,8 @@ function createBackend(opts = {}) {
     bus,
     config,
     conversations,
+    workspaceTools,
+    workspace: workspaceTools,
     mcp,
     library,
     registry,

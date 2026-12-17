@@ -81,6 +81,9 @@ function buildChatApiMessages(messages = [], systemPrompt = '') {
 const ChatContextBudget = (typeof ContextBudget !== 'undefined')
   ? ContextBudget
   : (typeof require === 'function' ? require('../contextbudget') : null);
+const ChatAgentTools = (typeof BMAgentTools !== 'undefined')
+  ? BMAgentTools
+  : (typeof require === 'function' ? require('../agenttools') : null);
 
 /** Build the model label shown for a server (never "undefined" or empty). */
 function serverLabelForTarget(server) {
@@ -280,41 +283,31 @@ function formatChatError(message, opts = {}) {
   const lower = raw.toLowerCase();
   const limit = Number(opts.contextLength);
   const ctx = Number.isFinite(limit) && limit > 0 ? ` (context limit ${limit.toLocaleString()} tokens)` : '';
+  const engineCrash = lower.includes('engine protocol predict request failed')
+    || lower.includes('cuda error')
+    || lower.includes('resource allocation failed');
+  if (engineCrash) {
+    return `LM Studio lost its model engine during the request ("${raw}")${ctx}. The engine probably ran out of GPU memory. Reload the model in LM Studio or lower its context length or GPU layers, then try again.`;
+  }
   const contextFailure = lower === 'terminated'
     || lower.includes('terminated')
     || lower.includes('exceeds the available context')
     || lower.includes('context size')
     || lower.includes('out of memory');
   if (contextFailure) {
-    return `The engine stopped this request ("${raw || 'terminated'}")${ctx}. The prompt is probably larger than the model's context window. Load the model with a larger context in the engine, start a new conversation, or turn off Agent Mode.`;
+    return `The engine stopped this request ("${raw || 'terminated'}")${ctx}. The prompt may be larger than the model's context window, or LM Studio may have run out of GPU memory. Load the model with a larger context or lower GPU layers, start a new conversation, or turn off Agent Mode.`;
   }
   return raw || 'Inference request failed';
 }
 
 /** Pure Agent Mode helpers (also exported for Node tests). */
 const AgentUI = (() => {
-  const READ_WORDS = new Set(['read', 'list', 'search', 'find', 'get', 'stat', 'tree', 'grep', 'open', 'view', 'show', 'inspect', 'fetch', 'query', 'glob', 'ls', 'cat', 'head', 'tail']);
-  const EXEC_WORDS = new Set(['run', 'exec', 'execute', 'shell', 'command', 'bash', 'sh', 'terminal', 'spawn', 'kill', 'chmod', 'chown', 'sudo', 'process']);
-  const WRITE_WORDS = new Set(['write', 'edit', 'create', 'delete', 'remove', 'move', 'rename', 'mkdir', 'rmdir', 'patch', 'append', 'update', 'save', 'copy', 'cp', 'mv', 'rm', 'touch', 'apply', 'install', 'uninstall', 'upload', 'download']);
-
-  function tokensFor(name, description) {
-    return `${name || ''} ${description || ''}`
-      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter(Boolean);
+  function toolKind(name, description = '', annotations = {}) {
+    return ChatAgentTools.toolKind(name, description, annotations);
   }
 
-  function toolKind(name, description = '') {
-    const tokens = tokensFor(name, description);
-    if (tokens.some(t => EXEC_WORDS.has(t))) return 'exec';
-    if (tokens.some(t => WRITE_WORDS.has(t))) return 'write';
-    if (tokens.some(t => READ_WORDS.has(t))) return 'read';
-    return 'write'; // unknown tools are treated as potentially mutating
-  }
-
-  function classifyTool(name, description = '') {
-    return toolKind(name, description) === 'read' ? 'read' : 'write/exec';
+  function classifyTool(name, description = '', annotations = {}) {
+    return ChatAgentTools.classifyTool(name, description, annotations);
   }
 
   function createApprovalState({ id, name, args, description } = {}) {
@@ -353,29 +346,11 @@ const AgentUI = (() => {
   }
 
   function toOpenAITools(tools) {
-    return (Array.isArray(tools) ? tools : []).map(t => {
-      if (!t) return null;
-      if (t.type === 'function' && t.function) return t;
-      const name = String(t.name || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
-      if (!name) return null;
-      const parameters = t.inputSchema && typeof t.inputSchema === 'object'
-        ? t.inputSchema
-        : { type: 'object', properties: {} };
-      return { type: 'function', function: { name, description: t.description || '', parameters } };
-    }).filter(Boolean);
+    return ChatAgentTools.toOpenAITools(tools);
   }
 
-  function buildAgentSystemPrompt(tools = [], basePrompt = '') {
-    const list = (Array.isArray(tools) ? tools : []).map(t => {
-      const fn = t && t.function ? t.function : t;
-      return fn && fn.name ? `- ${fn.name}${fn.description ? ': ' + fn.description : ''}` : null;
-    }).filter(Boolean);
-    return [
-      String(basePrompt || '').trim(),
-      "You are in Agent Mode. You have live access to the user's local workspace through the provided MCP tools. Never claim you cannot create files or execute code. Never claim you cannot create files, run code, or build applications—inspect the workspace, write files, execute build/test commands, read errors, and iterate until the task passes.",
-      list.length ? 'Available MCP tools:\n' + list.join('\n') : 'No MCP tools are currently connected. If a task needs one, say so plainly.',
-      'Use tools when they help. Read before you write. After a tool runs, inspect its result and continue until the task is complete.'
-    ].filter(Boolean).join('\n\n');
+  function buildAgentSystemPrompt(tools = [], basePrompt = '', opts = {}) {
+    return ChatAgentTools.buildAgentSystemPrompt(tools, basePrompt, opts);
   }
 
   function agentServerWarning(server, config) {
@@ -409,7 +384,7 @@ const AgentUI = (() => {
     return { ...p, temperature: useDefault ? 0.15 : num };
   }
 
-  return { toolKind, classifyTool, createApprovalState, decideApproval, completeApproval, toOpenAITools, buildAgentSystemPrompt, agentServerWarning, agentSamplingParams };
+  return { toolKind, classifyTool, createApprovalState, decideApproval, completeApproval, toOpenAITools, buildAgentSystemPrompt, agentServerWarning, agentSamplingParams, filterMcpTools: (...args) => ChatAgentTools.filterMcpTools(...args), mergeSessionTools: (...args) => ChatAgentTools.mergeSessionTools(...args) };
 })();
 
 if (typeof window !== 'undefined') window.AgentUI = AgentUI;
@@ -809,6 +784,9 @@ const ChatView = (() => {
     agentApprovalCards: new Map(),
     agentToolHost: null,
     mcpBridge: { connected: false, connecting: false, toolCount: 0, serverName: null, lastError: null, url: 'http://127.0.0.1:8790/mcp' },
+    agentSession: null,
+    workspaceStatus: null,
+    workspaceError: null,
     voice: {
       settings: { ...VoiceUI.DEFAULTS },
       recording: false, transcribing: false, holdActive: false, pendingStop: false, cancelRequested: false,
@@ -2027,20 +2005,107 @@ const ChatView = (() => {
     return window.Bridge && window.Bridge.mcp ? window.Bridge.mcp : null;
   }
 
-  async function loadAgentTools() {
-    const mcp = bridgeMcp();
-    if (!mcp) return { raw: [], openAI: [] };
-    if (typeof mcp.listTools === 'function') {
-      const listed = await mcp.listTools();
-      if (Array.isArray(listed)) return { raw: listed, openAI: AgentUI.toOpenAITools(listed) };
-      const raw = Array.isArray(listed && listed.tools) ? listed.tools : [];
-      const openAI = Array.isArray(listed && listed.openAITools)
-        ? listed.openAITools
-        : AgentUI.toOpenAITools(raw);
-      return { raw, openAI };
+  async function loadWorkspaceTools() {
+    const ws = window.Bridge && window.Bridge.workspace ? window.Bridge.workspace : null;
+    if (!ws || typeof ws.tools !== 'function') return { tools: [], root: null, status: null, error: null };
+    try {
+      const status = typeof ws.status === 'function' ? await ws.status() : null;
+      const tools = await ws.tools();
+      state.workspaceStatus = status || null;
+      state.workspaceError = null;
+      return {
+        tools: Array.isArray(tools) ? tools : [],
+        root: status && status.root ? status.root : null,
+        status: status || null,
+        error: null
+      };
+    } catch (e) {
+      const message = e && e.message ? e.message : String(e);
+      state.workspaceError = message;
+      return { tools: [], root: null, status: null, error: message };
     }
-    if (typeof mcp.tools === 'function') return { raw: [], openAI: await mcp.tools() };
-    return { raw: [], openAI: [] };
+  }
+
+  async function loadAgentTools(opts = {}) {
+    const mcp = bridgeMcp();
+    const includeMcp = opts.includeMcp !== false;
+    const local = await loadWorkspaceTools();
+    let rawMcp = [];
+    let openAIMcp = [];
+    let policy = null;
+    let listedBlocked = [];
+    let workspaceRoot = local.root || null;
+    let mcpError = null;
+    let listed = null;
+    let listedObj = null;
+    if (mcp && includeMcp) {
+      try {
+        if (typeof mcp.listTools === 'function') listed = await mcp.listTools();
+        else if (typeof mcp.tools === 'function') openAIMcp = await mcp.tools();
+      } catch (e) {
+        mcpError = e && e.message ? e.message : String(e);
+      }
+    }
+    if (listed && Array.isArray(listed)) {
+      rawMcp = listed;
+      openAIMcp = AgentUI.toOpenAITools(listed);
+    } else if (listed && typeof listed === 'object') {
+      listedObj = listed;
+      rawMcp = Array.isArray(listed.tools) ? listed.tools : [];
+      openAIMcp = Array.isArray(listed.openAITools) ? listed.openAITools : AgentUI.toOpenAITools(rawMcp);
+      policy = listed.policy || null;
+      listedBlocked = Array.isArray(listed.blockedTools) ? listed.blockedTools : [];
+      workspaceRoot = listed.workspaceRoot || workspaceRoot;
+      if (listed.mcpError && !mcpError) mcpError = listed.mcpError;
+    }
+    if (!Array.isArray(openAIMcp)) openAIMcp = [];
+    if (!Array.isArray(rawMcp)) rawMcp = [];
+    const cause = mcpError ? `MCP tool discovery failed: ${mcpError}`
+      : (local.error ? `Local workspace tools failed: ${local.error}` : null);
+    const preMerged = !!(listedObj && Array.isArray(listedObj.openAITools));
+    let merged;
+    if (preMerged) {
+      const localNamesSet = new Set(ChatAgentTools.toOpenAITools(local.tools).map(t => t.function.name));
+      const mcpOnly = openAIMcp.filter(t => !localNamesSet.has(ChatAgentTools.toolNameOf(t)));
+      merged = ChatAgentTools.mergeSessionTools({
+        localTools: local.tools,
+        mcpTools: mcpOnly,
+        policy: null,
+        workspaceRoot,
+        requireWritable: false,
+        cause,
+        toolKinds: listedObj && listedObj.toolKinds ? listedObj.toolKinds : null
+      });
+      if (listedBlocked.length) merged.blockedTools = listedBlocked;
+      if (listedObj) merged.writesBlocked = !!listedObj.writesBlocked;
+      if (policy) merged.policy = ChatAgentTools.normalizePolicy(policy);
+    } else {
+      const mcpToolsForMerge = openAIMcp.length ? openAIMcp : rawMcp;
+      merged = ChatAgentTools.mergeSessionTools({
+        localTools: local.tools,
+        mcpTools: mcpToolsForMerge,
+        policy,
+        workspaceRoot,
+        requireWritable: false,
+        cause
+      });
+      if (listedBlocked.length) merged.blockedTools = listedBlocked;
+    }
+    return {
+      raw: rawMcp,
+      openAI: merged.tools,
+      blockedTools: merged.blockedTools,
+      policy: merged.policy,
+      writesBlocked: merged.writesBlocked,
+      localNames: merged.localNames,
+      mcpNames: merged.mcpNames,
+      workspaceRoot: merged.workspaceRoot,
+      toolKinds: merged.toolKinds,
+      kinds: merged.kinds,
+      writableCount: merged.writableCount,
+      localError: local.error,
+      mcpError
+    };
   }
 
   function updateAgentUi() {
@@ -2108,17 +2173,19 @@ const ChatView = (() => {
       }
       const st = await mcp.status();
       state.mcpBridge = { ...state.mcpBridge, ...(st || {}), connecting: false };
-      if (state.mcpBridge.connected) {
-        const loaded = await loadAgentTools();
-        state.agentTools = loaded.openAI;
-        state.mcp.openAITools = loaded.openAI;
-        state.mcpBridge.toolCount = loaded.openAI.length || state.mcpBridge.toolCount || 0;
-      } else {
-        state.agentTools = [];
-        state.mcp.openAITools = [];
+      const loaded = await loadAgentTools({ includeMcp: !!state.mcpBridge.connected });
+      state.agentSession = loaded;
+      state.agentTools = loaded.openAI;
+      state.mcp.openAITools = loaded.openAI;
+      state.mcpBridge.toolCount = loaded.openAI.length;
+      if (loaded.mcpError) state.mcpBridge.lastError = loaded.mcpError;
+      else if (loaded.writesBlocked) {
+        state.mcpBridge.writesBlocked = true;
+        state.mcpBridge.blockedTools = loaded.blockedTools;
       }
     } catch (e) {
       state.mcpBridge = { ...state.mcpBridge, connected: false, connecting: false, lastError: e.message };
+      state.agentSession = null;
       state.agentTools = [];
       state.mcp.openAITools = [];
     }
@@ -2161,8 +2228,32 @@ const ChatView = (() => {
       toggle.addEventListener('click', async () => {
         if (!state.agentMode) {
           if (!state.mcpBridge.connected) {
-            const ok = await connectMcpBridge();
-            if (!ok) return;
+            const mcp = bridgeMcp();
+            if (mcp && typeof mcp.connect === 'function') {
+              try {
+                await mcp.connect();
+                await refreshMcpBridge();
+              } catch (e) {
+                state.mcpBridge = { ...state.mcpBridge, connected: false, connecting: false, lastError: e && e.message ? e.message : String(e) };
+              }
+            }
+          }
+          const loaded = await loadAgentTools({ includeMcp: !!state.mcpBridge.connected });
+          state.agentSession = loaded;
+          state.agentTools = loaded.openAI;
+          state.mcp.openAITools = loaded.openAI;
+          try {
+            ChatAgentTools.requireWritableTools(loaded.openAI, {
+              sessionKind: 'coding',
+              blockedTools: loaded.blockedTools,
+              workspaceRoot: loaded.workspaceRoot,
+              toolKinds: loaded.toolKinds,
+              cause: loaded.mcpError ? `MCP tool discovery failed: ${loaded.mcpError}` : (loaded.localError ? `Local workspace tools failed: ${loaded.localError}` : null)
+            });
+          } catch (e) {
+            showStructuredAgentError(e);
+            updateAgentUi();
+            return;
           }
           state.agentMode = true;
         } else {
@@ -2280,6 +2371,12 @@ const ChatView = (() => {
     const chip = $('api-endpoint-chip');
     if (chip && server.baseUrl) chip.textContent = server.baseUrl + '/v1';
     if (warn) warn.classList.add('hidden');
+    if (String(target.family || target.engineId || '').toLowerCase() === 'lmstudio' && !target.loaded) {
+      if (warn) {
+        warn.classList.remove('hidden');
+        warn.textContent = `${target.label} is not loaded in LM Studio. Load a model in LM Studio before sending; otherwise the first message will try to load it.`;
+      }
+    }
     populateModelSelect(target);
   }
 
@@ -2415,22 +2512,50 @@ const ChatView = (() => {
     await syncConversationModel(target);
 
     let tools = [];
-    try {
-      if (state.agentMode) {
-        const loaded = await loadAgentTools();
-        tools = loaded.openAI;
+    let toolSession = null;
+    let toolLoadError = null;
+    if (state.agentMode) {
+      try {
+        toolSession = await loadAgentTools({ includeMcp: !!state.mcpBridge.connected });
+        tools = toolSession.openAI;
+        state.agentSession = toolSession;
         state.agentTools = tools;
         state.mcp.openAITools = tools;
-      } else {
-        // Normal chat has no MCP tools: tool schemas are large and can fill the context.
+      } catch (e) {
+        toolLoadError = e;
+        tools = [];
+        state.agentSession = null;
         state.agentTools = [];
         state.mcp.openAITools = [];
       }
-    } catch (_) { tools = []; }
+      try {
+        ChatAgentTools.requireWritableTools(tools, {
+          sessionKind: 'coding',
+          blockedTools: toolSession ? toolSession.blockedTools : [],
+          workspaceRoot: toolSession ? toolSession.workspaceRoot : null,
+          toolKinds: toolSession ? toolSession.toolKinds : null,
+          cause: toolLoadError
+            ? (toolLoadError.message || String(toolLoadError))
+            : (toolSession && toolSession.mcpError
+              ? `MCP tool discovery failed: ${toolSession.mcpError}`
+              : (toolSession && toolSession.localError ? `Local workspace tools failed: ${toolSession.localError}` : null))
+        });
+      } catch (e) {
+        showStructuredAgentError(e);
+        return;
+      }
+    } else {
+      // Normal chat has no tools: tool schemas are large and can fill the context.
+      state.agentSession = null;
+      state.agentTools = [];
+      state.mcp.openAITools = [];
+    }
 
+    const localToolNames = toolSession ? toolSession.localNames : [];
+    const toolKinds = toolSession ? toolSession.toolKinds : null;
     const buildAgentPrompt = (toolList) => (typeof BMAgentLoop !== 'undefined' && typeof BMAgentLoop.buildAgentSystemPrompt === 'function')
-      ? BMAgentLoop.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '')
-      : AgentUI.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '');
+      ? BMAgentLoop.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', { localToolNames, toolKinds })
+      : AgentUI.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', { localToolNames, toolKinds });
     const withAgentPrompt = (baseMessages, toolList) => {
       if (!state.agentMode) return baseMessages.slice();
       const out = baseMessages.slice();
@@ -2466,7 +2591,16 @@ const ChatView = (() => {
         state.agentTools = [];
         state.mcp.openAITools = [];
         fitted = withoutTools;
-        toast('MCP tools were left out because they do not fit in the current context window.', 'warn', 6000);
+        if (state.agentMode) {
+          showStructuredAgentError(ChatAgentTools.makeWriteUnavailableError({
+            cause: 'The registered tools do not fit in the current context window.',
+            blockedTools: toolSession ? toolSession.blockedTools : [],
+            workspaceRoot: toolSession ? toolSession.workspaceRoot : null,
+            sessionKind: 'coding'
+          }));
+          return;
+        }
+        toast('Tools were left out because they do not fit in the current context window.', 'warn', 6000);
       }
     }
     const box = $('chat-messages');
@@ -2649,7 +2783,9 @@ const ChatView = (() => {
           const fitWithTools = (toolList) => fitChatMessages(withAgentPrompt(requestMessagesForFit, toolList), {
             contextLength: contextLimit, tools: toolList, reserveTokens, calibrationRatio: state.tokenRatio
           });
-          let retryTools = tools;
+          // LM Studio gives no token counts on a crash, and its engine may be short
+          // on memory. Drop MCP tools on the retry to make the request smaller.
+          let retryTools = isLmStudioTarget ? [] : tools;
           let refit = fitWithTools(retryTools);
           if (retryTools.length && (refit.over || (refit.used != null && refit.used > contextLimit * 0.75))) {
             const noTools = fitWithTools([]);
@@ -2663,7 +2799,7 @@ const ChatView = (() => {
           state.agentTools = tools;
           state.mcp.openAITools = tools;
           lastRequestEstimate = null;
-          toast(`The engine stopped the request. Retrying with a ${Number(contextLimit).toLocaleString()} token context${tools.length ? '' : ' and without MCP tools'}.`, 'warn', 7000);
+          toast(`The engine stopped the request. Retrying with a ${Number(contextLimit).toLocaleString()} token context${tools.length ? '' : ' and without tool schemas'}.`, 'warn', 7000);
           updateBudget();
         }
       }
@@ -2839,6 +2975,24 @@ const ChatView = (() => {
         btn.addEventListener('click', () => finish(btn.dataset.decision));
       });
     });
+  }
+
+  function showStructuredAgentError(err) {
+    const code = err && err.code ? err.code : 'NO_WRITABLE_TOOLS';
+    const message = err && err.message ? err.message : 'No writable tools are available for this coding session.';
+    const text = `${code}: ${message}`;
+    state.lastAgentError = err && err.structured ? err.structured : { code, message };
+    toast(text, 'err', 9000);
+    try {
+      const box = $('chat-messages');
+      if (!box) return;
+      const wrap = BMUtil.el('div', { class: 'msg assistant', 'data-structured-error': code });
+      const bubble = BMUtil.el('div', { class: 'msg-bubble' });
+      bubble.innerHTML = `<span style="color:var(--err)">✕ ${BMUtil.esc(text)}</span>`;
+      wrap.appendChild(bubble);
+      box.appendChild(wrap);
+      box.scrollTop = box.scrollHeight;
+    } catch (_) { /* the toast above already surfaced the structured error */ }
   }
 
   function updateToolCard(item) {

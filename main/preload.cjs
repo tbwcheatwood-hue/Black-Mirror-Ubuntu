@@ -189,6 +189,13 @@ contextBridge.exposeInMainWorld('blackMirror', {
     setApproval: (name, allowed) => invoke('mcp:setApproval', name, allowed)
   },
 
+  // local workspace coding tools
+  workspace: {
+    status: () => invoke('workspace:status'),
+    tools: () => invoke('workspace:tools'),
+    callTool: (name, args) => invoke('workspace:callTool', name, args)
+  },
+
   // benchmark
   bench: {
     results: () => invoke('bench:results'),

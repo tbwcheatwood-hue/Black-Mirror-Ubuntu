@@ -60,6 +60,9 @@ const DEFAULTS = {
     bridgeClientSecret: null,
     maxAgentSteps: 15       // safety cap for the agent tool loop
   },
+  workspace: {
+    root: null              // active project directory; null uses <dataDir>/sandbox
+  },
   daemon: {
     host: '127.0.0.1',      // loopback only by default
     port: 8788              // headless daemon RPC/API port
@@ -135,6 +138,14 @@ class Config {
         this.store.data.mcp.maxAgentSteps = DEFAULTS.mcp.maxAgentSteps;
         changed = true;
       }
+    }
+    // Ensure the local workspace section exists for older configs.
+    if (!this.store.data.workspace || typeof this.store.data.workspace !== 'object' || Array.isArray(this.store.data.workspace)) {
+      this.store.data.workspace = structuredClone(DEFAULTS.workspace);
+      changed = true;
+    } else if (this.store.data.workspace.root === undefined) {
+      this.store.data.workspace.root = null;
+      changed = true;
     }
     // Ensure the daemon section exists for older configs.
     if (this.store.data.daemon === undefined || this.store.data.daemon === null) {
@@ -217,6 +228,7 @@ class Config {
 
   gateway() { return { ...DEFAULTS.gateway, ...(this.store.data.gateway || {}) }; }
   mcp() { return { ...DEFAULTS.mcp, ...(this.store.data.mcp || {}) }; }
+  workspace() { return { ...DEFAULTS.workspace, ...(this.store.data.workspace || {}) }; }
   daemon() { return { ...DEFAULTS.daemon, ...(this.store.data.daemon || {}) }; }
   cluster() { return { ...DEFAULTS.cluster, ...(this.store.data.cluster || {}) }; }
   voice() { return normalizeVoiceConfig(this.store.data.voice); }

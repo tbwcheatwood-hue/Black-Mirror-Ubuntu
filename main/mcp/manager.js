@@ -10,6 +10,7 @@
  *   mcp.approvals: { "<openai-tool-name>": true, ... }   // Always Allow
  */
 const { createTransport } = require('./transports');
+const BMAgentTools = require('../../renderer/js/agenttools');
 
 const PROTOCOL_VERSION = '2024-11-05';
 
@@ -43,6 +44,7 @@ class McpManager {
     this.logger = logger || { info() {}, warn() {}, error() {} };
     this.onEvent = opts.onEvent || (() => {});
     this.fetchImpl = opts.fetchImpl || null;
+    this.workspaceRoot = typeof opts.workspaceRoot === 'function' ? opts.workspaceRoot : (opts.workspaceRoot || null);
     this.clients = new Map();
     this.toolMap = new Map();
     this._initialized = false;
@@ -86,6 +88,39 @@ class McpManager {
     return Array.isArray(list) ? list : [];
   }
 
+  _currentWorkspaceRoot() {
+    if (typeof this.workspaceRoot === 'function') {
+      try {
+        const value = this.workspaceRoot();
+        return typeof value === 'string' && value.trim() ? value.trim() : null;
+      } catch (_) { return null; }
+    }
+    if (typeof this.workspaceRoot === 'string' && this.workspaceRoot.trim()) return this.workspaceRoot.trim();
+    const configured = this._configGet('workspace.root', null);
+    return typeof configured === 'string' && configured.trim() ? configured.trim() : null;
+  }
+
+  _policyForServer(server) {
+    if (!server || typeof server !== 'object') return BMAgentTools.normalizePolicy(null);
+    const raw = server.policy && typeof server.policy === 'object' ? { ...server.policy } : {};
+    const copy = (keys, value) => {
+      if (value === undefined) return;
+      for (const key of keys) if (raw[key] === undefined) raw[key] = value;
+    };
+    copy(['read_only_mode', 'readOnly', 'readOnlyMode', 'read_only'], server.readOnly !== undefined ? server.readOnly : (server.read_only !== undefined ? server.read_only : server.read_only_mode));
+    if (raw.read_only_mode === undefined && typeof server.mode === 'string') {
+      const mode = server.mode.toLowerCase();
+      if (mode.includes('read') && mode.includes('only')) raw.read_only_mode = true;
+      else if (mode === 'readwrite' || mode === 'write' || mode === 'writable') raw.read_only_mode = false;
+    }
+    copy(['write_allow', 'writeAllow'], server.writeAllow !== undefined ? server.writeAllow : server.write_allow);
+    copy(['workspace_root', 'workspaceRoot'], server.workspaceRoot !== undefined ? server.workspaceRoot : server.workspace_root);
+    copy(['read_only_tools', 'readOnlyTools'], server.readOnlyTools !== undefined ? server.readOnlyTools : server.read_only_tools);
+    copy(['write_tools', 'writeTools'], server.writeTools !== undefined ? server.writeTools : server.write_tools);
+    copy(['kill_switch', 'killSwitch'], server.killSwitch !== undefined ? server.killSwitch : server.kill_switch);
+    return BMAgentTools.normalizePolicy(raw);
+  }
+
   _approvals() {
     const map = this._configGet('mcp.approvals', {});
     return map && typeof map === 'object' && !Array.isArray(map) ? { ...map } : {};
@@ -110,7 +145,8 @@ class McpManager {
     this.toolMap.clear();
     for (const client of this.clients.values()) {
       if (client.status !== 'connected') continue;
-      for (const tool of client.tools) {
+      const exposed = Array.isArray(client.exposedTools) ? client.exposedTools : client.tools;
+      for (const tool of exposed) {
         if (!tool || !tool.name) continue;
         const openaiName = this._makeToolName(client.id, tool.name);
         const parameters = (tool.inputSchema && typeof tool.inputSchema === 'object')
@@ -167,6 +203,11 @@ class McpManager {
         transport: null,
         status: server.enabled === false ? 'disabled' : 'connecting',
         tools: [],
+        exposedTools: [],
+        blockedTools: [],
+        policy: null,
+        writesBlocked: false,
+        blockReason: null,
         error: null
       };
       this.clients.set(id, client);
@@ -218,13 +259,32 @@ class McpManager {
         guard++;
       } while (cursor && guard < 20);
       client.tools = tools.filter(t => t && t.name);
+      client.policy = this._policyForServer(server);
+      const filtered = BMAgentTools.filterMcpTools(client.tools, {
+        policy: client.policy,
+        workspaceRoot: this._currentWorkspaceRoot()
+      });
+      client.exposedTools = filtered.tools;
+      client.blockedTools = filtered.blocked;
+      client.writesBlocked = filtered.writesBlocked;
+      client.blockReason = filtered.reason;
       client.status = 'connected';
       client.error = null;
-      this._emit('server', { id: client.id, status: 'connected', toolCount: client.tools.length });
+      this._emit('server', {
+        id: client.id,
+        status: 'connected',
+        toolCount: client.exposedTools.length,
+        blockedToolCount: client.blockedTools.length,
+        writesBlocked: client.writesBlocked
+      });
     } catch (e) {
       client.status = 'error';
       client.error = e.message;
       client.tools = [];
+      client.exposedTools = [];
+      client.blockedTools = [];
+      client.writesBlocked = false;
+      client.blockReason = null;
       this._emit('server', { id: client.id, status: 'error', error: e.message });
       if (client.transport) {
         try { await client.transport.close(); } catch (_) { /* ignore */ }
@@ -263,15 +323,22 @@ class McpManager {
   }
 
   statusSync() {
-    const servers = [...this.clients.values()].map(c => ({
-      id: c.id,
-      label: c.label,
-      transport: (c.config && (c.config.transport || (c.config.url ? 'http' : 'stdio'))) || 'stdio',
-      status: c.status,
-      error: c.error || null,
-      toolCount: c.tools.length,
-      tools: c.tools.map(t => t.name)
-    }));
+    const servers = [...this.clients.values()].map(c => {
+      const exposed = Array.isArray(c.exposedTools) ? c.exposedTools : c.tools;
+      return {
+        id: c.id,
+        label: c.label,
+        transport: (c.config && (c.config.transport || (c.config.url ? 'http' : 'stdio'))) || 'stdio',
+        status: c.status,
+        error: c.error || null,
+        toolCount: exposed.length,
+        tools: exposed.map(t => t.name),
+        blockedTools: (c.blockedTools || []).map(t => ({ ...t })),
+        writesBlocked: !!c.writesBlocked,
+        blockReason: c.blockReason || null,
+        policy: c.policy || null
+      };
+    });
     const tools = [...this.toolMap.values()].map(i => ({
       name: i.name,
       serverId: i.serverId,
@@ -318,7 +385,18 @@ class McpManager {
   async callTool(name, args) {
     await this.ensureReady();
     const info = this.toolMap.get(name);
-    if (!info) throw new Error(`Unknown MCP tool: ${name}`);
+    if (!info) {
+      for (const client of this.clients.values()) {
+        for (const blocked of (client.blockedTools || [])) {
+          if (!blocked || !blocked.name) continue;
+          const namespaced = this._toolNameBase(client.id, blocked.name);
+          if (name === blocked.name || name === namespaced || name === `${safePart(client.id, 20)}__${safePart(blocked.sanitized || blocked.name, 40)}`.slice(0, 64)) {
+            throw new Error(`MCP tool "${name}" is blocked by server "${client.id}" policy: ${blocked.reason || 'writes are blocked'}.`);
+          }
+        }
+      }
+      throw new Error(`Unknown MCP tool: ${name}`);
+    }
     const client = this.clients.get(info.serverId);
     if (!client || client.status !== 'connected' || !client.transport) {
       throw new Error(`MCP server "${info.serverId}" is not connected`);

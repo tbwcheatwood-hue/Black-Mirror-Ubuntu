@@ -184,7 +184,7 @@ describe('v1.2.2 StreamClient thinking + usage payload', () => {
   });
 
   test('LM Studio receives stream_options and reasoning_effort instead of llama.cpp fields', async () => {
-    for (const [thinking, expected] of [['off', 'none'], ['on', 'medium']]) {
+    for (const [thinking, expected] of [['off', 'none'], ['on', 'high']]) {
       let body = null;
       const { srv, port } = await sseServer((req, res) => {
         let raw = '';

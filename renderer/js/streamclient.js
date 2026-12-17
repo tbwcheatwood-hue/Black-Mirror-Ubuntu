@@ -82,7 +82,8 @@ class StreamClient {
         body.think = true;
       } else if (family === 'lmstudio') {
         // LM Studio 0.4.8+ maps reasoning_effort on /v1/chat/completions.
-        body.reasoning_effort = 'medium';
+        // Use 'high' because some models (Qwen4) reject 'medium'.
+        body.reasoning_effort = 'high';
       }
     } else if (thinking === 'off') {
       if (family === 'llama.cpp') {
@@ -98,31 +99,53 @@ class StreamClient {
       }
     }
 
-    const res = await fetchImpl(`${opts.baseUrl}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(opts.apiKey) },
-      body: JSON.stringify(body),
-      signal: opts.signal
-    });
-
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try { detail += ' — ' + (await res.text()).slice(0, 300); } catch (_) { /* ignore */ }
-      throw new Error(`Inference request failed: ${detail}`);
+    const idleTimeoutMs = Number(opts.idleTimeoutMs) > 0 ? Number(opts.idleTimeoutMs) : 180000;
+    const requestController = new AbortController();
+    const externalSignal = opts.signal || null;
+    let timedOut = false;
+    let idleTimer = null;
+    const armIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        try { requestController.abort(); } catch (_) { /* ignore */ }
+      }, idleTimeoutMs);
+      if (idleTimer.unref) idleTimer.unref();
+    };
+    const onExternalAbort = () => {
+      try { requestController.abort(); } catch (_) { /* ignore */ }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) requestController.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    if (!res.body) throw new Error('Streaming not supported by this response');
+    let reader = null;
+    try {
+      armIdleTimer();
+      const res = await fetchImpl(`${opts.baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders(opts.apiKey) },
+        body: JSON.stringify(body),
+        signal: requestController.signal
+      });
+
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try { detail += ' — ' + (await res.text()).slice(0, 300); } catch (_) { /* ignore */ }
+        throw new Error(`Inference request failed: ${detail}`);
+      }
+      if (!res.body) throw new Error('Streaming not supported by this response');
 
     // <think> tag state (some models emit raw DeepSeek-style tags)
-    let inThink = false;
-    let sawThinkClose = false;
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-    try {
+      let inThink = false;
+      let sawThinkClose = false;
+      reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
+        armIdleTimer();
         buf += decoder.decode(value, { stream: true });
         let idx;
         while ((idx = buf.indexOf('\n')) >= 0) {
@@ -201,11 +224,16 @@ class StreamClient {
         }
       }
     } catch (e) {
-      if (opts.signal && opts.signal.aborted) stopped = true;
+      if (timedOut) {
+        throw new Error(`No response from the engine for ${Math.round(idleTimeoutMs / 1000)}s. The model engine may have stopped or run out of memory. Reload the model in the engine and try again.`);
+      }
+      if (externalSignal && externalSignal.aborted) stopped = true;
       else if (e && (e.name === 'AbortError')) stopped = true;
       else throw e;
     } finally {
-      try { await reader.cancel(); } catch (_) { /* stream already closed */ }
+      if (idleTimer) clearTimeout(idleTimer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+      try { if (reader) await reader.cancel(); } catch (_) { /* stream already closed */ }
     }
     const elapsedMs = Date.now() - started;
     usage = normalizeUsage(usage);

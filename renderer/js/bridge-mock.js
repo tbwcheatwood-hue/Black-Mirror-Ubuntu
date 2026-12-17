@@ -379,6 +379,12 @@ class MockBridge {
     }
   };
 
+  workspace = {
+    status: () => Promise.resolve({ root: null, sandboxDir: null, isSandbox: false, writable: false, toolCount: 0, tools: [] }),
+    tools: () => Promise.resolve([]),
+    callTool: () => Promise.reject(new Error('Local workspace tools are not available in preview mode'))
+  };
+
   // ---- v1.2.0 mock surface (compatlab-mock) ----
   lab = {
     assess: (opts) => Promise.resolve({
