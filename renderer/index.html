@@ -75,6 +75,8 @@
             </div>
             <footer class="composer glass">
               <div id="composer-warn" class="composer-warn hidden"></div>
+              <div id="skill-picker" class="skill-picker hidden" role="listbox" aria-label="Skills" aria-hidden="true"></div>
+              <div id="skill-pills" class="skill-pills hidden" aria-label="Active skills"></div>
               <div class="composer-row">
                 <button id="btn-attach" class="btn btn-ghost" title="Attach text or image">📎</button>
                 <input id="attach-input" type="file" multiple class="hidden" accept=".txt,.md,.markdown,.json,.jsonl,.csv,.tsv,.log,.py,.js,.mjs,.cjs,.ts,.tsx,.jsx,.c,.h,.cc,.cpp,.hpp,.cs,.java,.go,.rs,.rb,.php,.sh,.bash,.sql,.html,.htm,.css,.scss,.xml,.yaml,.yml,.toml,.ini,.cfg,.conf,.env,image/*" />
@@ -374,6 +376,11 @@
             <h3>MCP tools</h3>
             <div id="settings-mcp"></div>
             <p class="dim small">Model Context Protocol servers add tools the model can call. Every call asks for approval in chat unless you choose Always Allow. Transport configs are stored locally in config.json.</p>
+          </div>
+          <div class="panel glass">
+            <h3>Agent Skills</h3>
+            <div id="settings-skills"></div>
+            <p class="dim small">Skills are progressive-disclosure instructions stored as SKILL.md folders. Enabled skills appear in the chat “/” picker; read-only skills cannot use write or shell tools.</p>
           </div>
           <div class="panel glass">
             <h3>Diagnostics</h3>

@@ -389,6 +389,173 @@ const AgentUI = (() => {
 
 if (typeof window !== 'undefined') window.AgentUI = AgentUI;
 
+/**
+ * Pure Agent Skill picker / pill helpers (also exported for Node tests).
+ * Skills are progressive-disclosure metadata only; the full SKILL.md body is
+ * fetched by the runtime branch when a skill is activated.
+ */
+const SkillUI = (() => {
+  const NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+  function normalizeSkill(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const name = String(raw.name == null ? '' : raw.name).trim();
+    if (!name) return null;
+    const sourceRaw = String(raw.source == null ? '' : raw.source).trim();
+    let origin = String(raw.origin == null ? '' : raw.origin).trim().toLowerCase();
+    if (!origin) {
+      origin = sourceRaw.startsWith('mcp:') ? 'mcp' : (sourceRaw === 'user' ? 'user' : 'builtin');
+    }
+    if (origin.startsWith('mcp')) origin = 'mcp';
+    const rawCommand = String(raw.command == null ? '' : raw.command).trim().replace(/^\/+/, '').toLowerCase();
+    const command = NAME_RE.test(rawCommand) ? rawCommand : '';
+    let allowedTools = null;
+    if (Array.isArray(raw.allowedTools)) {
+      allowedTools = raw.allowedTools.map(v => String(v == null ? '' : v).trim()).filter(Boolean);
+    } else if (typeof raw.allowedTools === 'string') {
+      allowedTools = raw.allowedTools.split(/[\s,]+/).map(v => v.trim()).filter(Boolean);
+    }
+    return {
+      ...raw,
+      name,
+      command,
+      description: String(raw.description == null ? '' : raw.description).trim(),
+      allowedTools,
+      readOnly: raw.readOnly === true,
+      source: sourceRaw || origin,
+      origin,
+      enabled: raw.enabled === undefined ? true : raw.enabled !== false,
+      references: Array.isArray(raw.references) ? raw.references.slice() : []
+    };
+  }
+
+  function normalizeSkillsPayload(payload) {
+    const errors = [];
+    let list = [];
+    let mcpSupported = false;
+    if (Array.isArray(payload)) {
+      list = payload;
+    } else if (payload && typeof payload === 'object') {
+      if (Array.isArray(payload.skills)) list = payload.skills;
+      if (Array.isArray(payload.errors)) errors.push(...payload.errors.map(e => String(e)));
+      mcpSupported = !!payload.mcpSupported;
+    }
+    const skills = list.map(normalizeSkill).filter(Boolean);
+    return { skills, errors, mcpSupported };
+  }
+
+  function skillOriginLabel(skill) {
+    const origin = skill && skill.origin ? String(skill.origin).toLowerCase() : '';
+    if (origin === 'user') return 'User';
+    if (origin.startsWith('mcp')) return 'MCP';
+    if (origin === 'builtin') return 'Built-in';
+    return 'Unknown';
+  }
+
+  function skillOriginClass(skill) {
+    const origin = skill && skill.origin ? String(skill.origin).toLowerCase() : '';
+    if (origin === 'user') return 'skill-badge skill-badge-user';
+    if (origin.startsWith('mcp')) return 'skill-badge skill-badge-mcp';
+    return 'skill-badge skill-badge-builtin';
+  }
+
+  function skillAccessLabel(skill) {
+    return skill && skill.readOnly === true ? 'Read-Only' : 'Read/Write';
+  }
+
+  function skillBadgeClass(skill) {
+    return skill && skill.readOnly === true
+      ? 'skill-badge skill-badge-readonly'
+      : 'skill-badge skill-badge-readwrite';
+  }
+
+  function skillCommandLabel(skill) {
+    if (!skill) return '';
+    return '/' + (skill.command || skill.name || '');
+  }
+
+  /** Return the typed slash query when the composer starts with "/<partial>" (no spaces yet). */
+  function composerSkillQuery(text) {
+    const s = String(text == null ? '' : text);
+    const m = /^\/([a-zA-Z0-9_-]*)$/.exec(s);
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  function filterSkills(skills, query) {
+    const q = String(query == null ? '' : query).trim().toLowerCase().replace(/^\/+/, '');
+    const list = (Array.isArray(skills) ? skills : [])
+      .map(normalizeSkill)
+      .filter(s => s && s.enabled !== false);
+    if (!q) {
+      return list.slice().sort((a, b) => (a.command || a.name).localeCompare(b.command || b.name));
+    }
+    const scored = [];
+    for (const s of list) {
+      const command = (s.command || '').toLowerCase();
+      const name = s.name.toLowerCase();
+      let score = -1;
+      if (command === q || name === q) score = 0;
+      else if (command.startsWith(q) || name.startsWith(q)) score = 1;
+      else if (command.includes(q) || name.includes(q)) score = 2;
+      if (score >= 0) scored.push({ s, score });
+    }
+    scored.sort((a, b) => a.score - b.score || (a.s.command || a.s.name).localeCompare(b.s.command || b.s.name));
+    return scored.map(x => x.s);
+  }
+
+  function skillPickerState(skills, text, activeIndex = 0) {
+    const query = composerSkillQuery(text);
+    if (query === null) return { open: false, query: '', items: [], activeIndex: 0 };
+    const items = filterSkills(skills, query);
+    const idx = items.length ? Math.max(0, Math.min(items.length - 1, Number(activeIndex) || 0)) : 0;
+    return { open: true, query, items, activeIndex: idx };
+  }
+
+  function movePickerHighlight(state, delta) {
+    if (!state || !state.open || !Array.isArray(state.items) || !state.items.length) return state;
+    const len = state.items.length;
+    const next = ((Number(state.activeIndex) || 0) + (Number(delta) || 0) + len) % len;
+    return { ...state, activeIndex: next };
+  }
+
+  function attachSkillPill(pills, skill) {
+    const list = Array.isArray(pills) ? pills.slice() : [];
+    const meta = normalizeSkill(skill);
+    if (!meta) return list;
+    if (!list.some(p => p.name === meta.name)) list.push(meta);
+    return list;
+  }
+
+  function removeSkillPill(pills, name) {
+    const key = String(name == null ? '' : name);
+    return (Array.isArray(pills) ? pills : []).filter(p => p && p.name !== key);
+  }
+
+  /** Match a leading "/command task" against enabled skills or the active skill. */
+  function resolveSlashCommand(text, skills, activeSkill = null) {
+    const raw = String(text == null ? '' : text);
+    const m = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(raw.trim());
+    if (!m) return { text, skill: null, matched: false };
+    const token = m[1].toLowerCase();
+    const candidates = (Array.isArray(skills) ? skills : []).map(normalizeSkill).filter(s => s && s.enabled !== false);
+    const skill = candidates.find(s => (s.command || '').toLowerCase() === token)
+      || candidates.find(s => s.name.toLowerCase() === token)
+      || ((activeSkill && (String(activeSkill.command || '').toLowerCase() === token || String(activeSkill.name || '').toLowerCase() === token))
+        ? normalizeSkill(activeSkill) : null);
+    if (!skill) return { text, skill: null, matched: false };
+    const rest = m[2] !== undefined ? String(m[2]).trim() : '';
+    return { text: rest, skill, matched: true };
+  }
+
+  return {
+    NAME_RE, normalizeSkill, normalizeSkillsPayload, skillOriginLabel, skillOriginClass,
+    skillAccessLabel, skillBadgeClass, skillCommandLabel, composerSkillQuery, filterSkills,
+    skillPickerState, movePickerHighlight, attachSkillPill, removeSkillPill, resolveSlashCommand
+  };
+})();
+
+if (typeof window !== 'undefined') window.SkillUI = SkillUI;
+
 /** Pure local voice UI helpers (also exported for Node tests). */
 const VoiceUI = (() => {
   const DEFAULTS = Object.freeze({
@@ -785,6 +952,12 @@ const ChatView = (() => {
     agentToolHost: null,
     mcpBridge: { connected: false, connecting: false, toolCount: 0, serverName: null, lastError: null, url: 'http://127.0.0.1:8790/mcp' },
     agentSession: null,
+    skills: [],
+    skillsMeta: { errors: [], mcpSupported: false },
+    skillPills: [],
+    skillPicker: { open: false, query: '', items: [], activeIndex: 0 },
+    activeSkill: null,
+    agentsMd: null,
     workspaceStatus: null,
     workspaceError: null,
     voice: {
@@ -824,6 +997,7 @@ const ChatView = (() => {
     wireAgentMode();
     await refreshMcp();
     await refreshMcpBridge();
+    await refreshSkills();
     await reloadConvs();
     window.Bridge.on('server-state', onServerState);
     try { window.Bridge.on('mcp-event', () => { refreshMcpBridge().catch(() => {}); }); } catch (_) { /* bridge without events */ }
@@ -1479,17 +1653,194 @@ const ChatView = (() => {
     syncStructuredUi();
   }
 
+  /* ---------- agent skills (picker + active skill pills) ---------- */
+  function skillsBridge() {
+    return window.Bridge && window.Bridge.skills ? window.Bridge.skills : null;
+  }
+
+  async function refreshSkills(opts = {}) {
+    const sb = skillsBridge();
+    if (!sb || typeof sb.list !== 'function') {
+      state.skills = [];
+      state.skillsMeta = { errors: [], mcpSupported: false };
+      renderSkillPills();
+      updateSkillPicker();
+      return { skills: [], errors: [], mcpSupported: false };
+    }
+    try {
+      const payload = SkillUI.normalizeSkillsPayload(await sb.list(opts));
+      state.skills = payload.skills;
+      state.skillsMeta = { errors: payload.errors, mcpSupported: payload.mcpSupported };
+    } catch (e) {
+      state.skills = [];
+      state.skillsMeta = { errors: [e && e.message ? e.message : String(e)], mcpSupported: false };
+    }
+    if (state.activeSkill) {
+      const fresh = state.skills.find(s => s.name === state.activeSkill.name);
+      if (fresh) state.activeSkill = fresh;
+    }
+    state.skillPills = state.skillPills.map(p => state.skills.find(s => s.name === p.name) || p);
+    renderSkillPills();
+    updateSkillPicker();
+    return { skills: state.skills, ...state.skillsMeta };
+  }
+
+  function updateSkillPicker() {
+    const input = $('composer-input');
+    const menu = $('skill-picker');
+    if (!input || !menu) return;
+    const prev = state.skillPicker || { activeIndex: 0 };
+    const next = SkillUI.skillPickerState(state.skills, input.value, prev.activeIndex);
+    state.skillPicker = next;
+    renderSkillPicker();
+  }
+
+  function renderSkillPicker() {
+    const menu = $('skill-picker');
+    if (!menu) return;
+    const picker = state.skillPicker || { open: false, items: [], activeIndex: 0 };
+    const input = $('composer-input');
+    if (!picker.open || !picker.items.length) {
+      menu.classList.add('hidden');
+      menu.innerHTML = '';
+      menu.setAttribute('aria-hidden', 'true');
+      if (input) input.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    menu.classList.remove('hidden');
+    menu.setAttribute('aria-hidden', 'false');
+    if (input) input.setAttribute('aria-expanded', 'true');
+    menu.innerHTML = '';
+    picker.items.forEach((skill, idx) => {
+      const active = idx === picker.activeIndex;
+      menu.appendChild(BMUtil.el('div', {
+        class: 'skill-picker-item' + (active ? ' active' : ''),
+        role: 'option',
+        'aria-selected': active ? 'true' : 'false',
+        'data-skill': skill.name,
+        'data-index': String(idx),
+        onmousedown: e => { e.preventDefault(); selectSkill(skill); }
+      }, [
+        BMUtil.el('span', { class: 'skill-picker-cmd mono', text: SkillUI.skillCommandLabel(skill) }),
+        BMUtil.el('span', { class: 'skill-picker-desc', text: skill.description || 'No description' }),
+        BMUtil.el('span', { class: SkillUI.skillOriginClass(skill), text: SkillUI.skillOriginLabel(skill) }),
+        BMUtil.el('span', { class: SkillUI.skillBadgeClass(skill), text: SkillUI.skillAccessLabel(skill) })
+      ]));
+    });
+    const activeRow = menu.querySelector('.skill-picker-item.active');
+    if (activeRow && typeof activeRow.scrollIntoView === 'function') {
+      try { activeRow.scrollIntoView({ block: 'nearest' }); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function closeSkillPicker() {
+    state.skillPicker = { open: false, query: '', items: [], activeIndex: 0 };
+    renderSkillPicker();
+  }
+
+  function renderSkillPills() {
+    const box = $('skill-pills');
+    if (!box) return;
+    box.innerHTML = '';
+    const pills = Array.isArray(state.skillPills) ? state.skillPills : [];
+    state.activeSkill = pills[0] || null;
+    if (!pills.length) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    for (const skill of pills) {
+      box.appendChild(BMUtil.el('span', { class: 'skill-pill', 'data-skill': skill.name }, [
+        BMUtil.el('span', { class: 'skill-pill-cmd mono', text: SkillUI.skillCommandLabel(skill) }),
+        BMUtil.el('span', { class: 'skill-pill-name', text: skill.name, title: skill.description || '' }),
+        BMUtil.el('span', { class: SkillUI.skillOriginClass(skill), text: SkillUI.skillOriginLabel(skill) }),
+        BMUtil.el('span', { class: SkillUI.skillBadgeClass(skill), text: SkillUI.skillAccessLabel(skill) }),
+        BMUtil.el('button', {
+          class: 'skill-pill-remove',
+          type: 'button',
+          'aria-label': `Remove skill ${skill.name}`,
+          title: 'Remove skill',
+          text: '×',
+          onclick: () => removePill(skill.name)
+        })
+      ]));
+    }
+  }
+
+  function selectSkill(skill) {
+    const meta = SkillUI.normalizeSkill(skill);
+    if (!meta) return;
+    state.skillPills = SkillUI.attachSkillPill(state.skillPills, meta);
+    state.activeSkill = state.skillPills[0] || meta;
+    const input = $('composer-input');
+    if (input) {
+      const q = SkillUI.composerSkillQuery(input.value);
+      if (q !== null) {
+        input.value = '';
+        input.style.height = 'auto';
+      }
+      input.focus();
+    }
+    closeSkillPicker();
+    renderSkillPills();
+    updateBudget();
+  }
+
+  function removePill(name) {
+    state.skillPills = SkillUI.removeSkillPill(state.skillPills, name);
+    state.activeSkill = state.skillPills[0] || null;
+    renderSkillPills();
+    updateBudget();
+  }
+
   /* ---------- composer ---------- */
   function wireComposer() {
     const input = $('composer-input');
     input.addEventListener('keydown', e => {
+      const picker = state.skillPicker || { open: false, items: [], activeIndex: 0 };
+      if (picker.open && Array.isArray(picker.items) && picker.items.length) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          state.skillPicker = SkillUI.movePickerHighlight(picker, 1);
+          renderSkillPicker();
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          state.skillPicker = SkillUI.movePickerHighlight(picker, -1);
+          renderSkillPicker();
+          return;
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          const idx = Math.max(0, Math.min(picker.items.length - 1, Number(picker.activeIndex) || 0));
+          selectSkill(picker.items[idx]);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeSkillPicker();
+          return;
+        }
+      }
       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
     });
     input.addEventListener('input', () => {
       input.style.height = 'auto';
       input.style.height = Math.min(180, input.scrollHeight) + 'px';
+      updateSkillPicker();
       updateBudget();
     });
+    input.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (state.skillPicker && state.skillPicker.open) closeSkillPicker();
+      }, 150);
+    });
+    if (input && $('skill-picker')) {
+      input.setAttribute('aria-controls', 'skill-picker');
+      input.setAttribute('aria-expanded', 'false');
+    }
+    renderSkillPills();
     $('btn-send').addEventListener('click', () => send());
     $('btn-stop').addEventListener('click', () => { if (state.abort) state.abort.abort(); });
     $('btn-new-chat').addEventListener('click', () => newConv());
@@ -2461,8 +2812,26 @@ const ChatView = (() => {
 
   async function send() {
     const input = $('composer-input');
-    const text = input.value.trim();
+    let text = input.value.trim();
     if ((!text && !state.attachments.length) || state.streaming) return;
+    const slash = SkillUI.resolveSlashCommand(text, state.skills, state.activeSkill);
+    if (slash.matched) {
+      state.skillPills = [slash.skill, ...SkillUI.removeSkillPill(state.skillPills, slash.skill.name)];
+      state.activeSkill = slash.skill;
+      if (!slash.text && !state.attachments.length) {
+        // "/build" alone attaches the skill pill; wait for the task text.
+        input.value = '';
+        input.style.height = 'auto';
+        closeSkillPicker();
+        renderSkillPills();
+        updateBudget();
+        input.focus();
+        return;
+      }
+      text = slash.text;
+      closeSkillPicker();
+      renderSkillPills();
+    }
     await refreshChatTargets({ timeoutMs: 900 }).catch(() => {});
     const target = activeTarget();
     if (!target) { toast('Start a server first (Servers view)', 'warn'); return; }
@@ -2553,9 +2922,18 @@ const ChatView = (() => {
 
     const localToolNames = toolSession ? toolSession.localNames : [];
     const toolKinds = toolSession ? toolSession.toolKinds : null;
+    const activeSkill = state.activeSkill || null;
+    const promptSkillOpts = {
+      localToolNames,
+      toolKinds,
+      skills: Array.isArray(state.skills) ? state.skills : [],
+      activeSkill: activeSkill ? activeSkill.name : null,
+      activeSkillName: activeSkill ? activeSkill.name : null,
+      agentsMd: state.agentsMd || null
+    };
     const buildAgentPrompt = (toolList) => (typeof BMAgentLoop !== 'undefined' && typeof BMAgentLoop.buildAgentSystemPrompt === 'function')
-      ? BMAgentLoop.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', { localToolNames, toolKinds })
-      : AgentUI.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', { localToolNames, toolKinds });
+      ? BMAgentLoop.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', promptSkillOpts)
+      : AgentUI.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', promptSkillOpts);
     const withAgentPrompt = (baseMessages, toolList) => {
       if (!state.agentMode) return baseMessages.slice();
       const out = baseMessages.slice();
@@ -2764,6 +3142,7 @@ const ChatView = (() => {
             approve,
             maxSteps: state.agentMode ? maxSteps : 6,
             maxRounds: state.agentMode ? maxSteps : 6,
+            activeSkill: state.activeSkill || null,
             signal: state.abort.signal,
             onToolResult
           });
@@ -3083,7 +3462,7 @@ const ChatView = (() => {
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    ChatView, AgentUI, VoiceUI, StructuredOutput, buildChatApiMessages,
+    ChatView, AgentUI, SkillUI, VoiceUI, StructuredOutput, buildChatApiMessages,
     buildChatTargets, chooseChatTargetId, chatContextLimit, fitChatMessages, formatChatError,
     parseChatContextError
   };
