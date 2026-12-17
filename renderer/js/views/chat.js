@@ -84,6 +84,9 @@ const ChatContextBudget = (typeof ContextBudget !== 'undefined')
 const ChatAgentTools = (typeof BMAgentTools !== 'undefined')
   ? BMAgentTools
   : (typeof require === 'function' ? require('../agenttools') : null);
+const ChatSkillRuntime = (typeof BMSkillRuntime !== 'undefined')
+  ? BMSkillRuntime
+  : (typeof require === 'function' ? require('../skillruntime') : null);
 
 /** Build the model label shown for a server (never "undefined" or empty). */
 function serverLabelForTarget(server) {
@@ -785,6 +788,13 @@ const ChatView = (() => {
     agentToolHost: null,
     mcpBridge: { connected: false, connecting: false, toolCount: 0, serverName: null, lastError: null, url: 'http://127.0.0.1:8790/mcp' },
     agentSession: null,
+    skills: [],
+    skillsLoaded: false,
+    activeSkill: null,
+    turnSkill: null,
+    skillCache: new Map(),
+    agentsMd: '',
+    agentsMdLoaded: false,
     workspaceStatus: null,
     workspaceError: null,
     voice: {
@@ -822,6 +832,8 @@ const ChatView = (() => {
     state.voice.settings = VoiceUI.normalizeSettings(state.config && state.config.voice);
     wireVoice();
     wireAgentMode();
+    loadSkills().catch(() => {});
+    ensureAgentsMd().catch(() => {});
     await refreshMcp();
     await refreshMcpBridge();
     await reloadConvs();
@@ -2238,6 +2250,8 @@ const ChatView = (() => {
               }
             }
           }
+          loadSkills().catch(() => {});
+          ensureAgentsMd().catch(() => {});
           const loaded = await loadAgentTools({ includeMcp: !!state.mcpBridge.connected });
           state.agentSession = loaded;
           state.agentTools = loaded.openAI;
@@ -2459,10 +2473,85 @@ const ChatView = (() => {
     }
   }
 
+  async function loadSkills(opts) {
+    const sk = window.Bridge && window.Bridge.skills;
+    if (!sk || typeof sk.list !== 'function') {
+      state.skillsLoaded = true;
+      return state.skills;
+    }
+    try {
+      const res = await sk.list(opts);
+      state.skills = Array.isArray(res) ? res : (res && Array.isArray(res.skills) ? res.skills : []);
+    } catch (_) {
+      state.skills = [];
+    }
+    state.skillsLoaded = true;
+    return state.skills;
+  }
+
+  async function ensureAgentsMd(opts) {
+    if (state.agentsMdLoaded === true && !(opts && opts.refresh)) return state.agentsMd;
+    const sk = window.Bridge && window.Bridge.skills;
+    if (!sk || typeof sk.loadWorkspaceAgentsMd !== 'function') {
+      state.agentsMd = '';
+      state.agentsMdLoaded = true;
+      return state.agentsMd;
+    }
+    try {
+      const res = await sk.loadWorkspaceAgentsMd(opts);
+      state.agentsMd = res && typeof res.content === 'string' ? res.content : '';
+    } catch (_) {
+      state.agentsMd = '';
+    }
+    state.agentsMdLoaded = true;
+    return state.agentsMd;
+  }
+
+  /** Fetch the full SKILL.md body only when a skill is activated. */
+  async function activateSkill(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    if (meta.body || meta.content || meta.raw) return meta;
+    if (state.skillCache && state.skillCache.has(meta.name)) {
+      return { ...meta, ...state.skillCache.get(meta.name) };
+    }
+    const sk = window.Bridge && window.Bridge.skills;
+    if (!sk || typeof sk.get !== 'function') return meta;
+    try {
+      const full = await sk.get(meta.name);
+      if (full && (full.body || full.content || full.raw)) {
+        if (state.skillCache) state.skillCache.set(meta.name, full);
+        return { ...meta, ...full };
+      }
+    } catch (e) {
+      toast(`Could not load skill ${meta.name}: ${e && e.message ? e.message : e}`, 'warn');
+    }
+    return meta;
+  }
+
+  /** Resolve references/<file> requests inside the active skill folder only. */
+  function resolveSkillReferenceCall(name, args, activeSkill) {
+    if (!ChatSkillRuntime || !activeSkill) return null;
+    const kind = ChatAgentTools ? ChatAgentTools.toolKind(name) : 'read';
+    if (kind !== 'read') return null;
+    const obj = args && typeof args === 'object' ? args : {};
+    const rawPath = obj.ref !== undefined ? obj.ref
+      : (obj.reference !== undefined ? obj.reference
+        : (obj.path !== undefined ? obj.path
+          : (obj.file !== undefined ? obj.file : obj.file_path)));
+    if (typeof rawPath !== 'string' || !rawPath.trim()) return null;
+    const trimmed = rawPath.trim();
+    const slashNormalized = trimmed.replace(/\\/g, '/');
+    const refList = Array.isArray(activeSkill.references) ? activeSkill.references : [];
+    const looksLikeRef = /^references(?:\/|$)/.test(slashNormalized)
+      || refList.some(r => r === trimmed || r === slashNormalized || r === slashNormalized.split('/').pop());
+    if (!looksLikeRef) return null;
+    return ChatSkillRuntime.resolveReferenceRequest(activeSkill, trimmed);
+  }
+
   async function send() {
     const input = $('composer-input');
-    const text = input.value.trim();
-    if ((!text && !state.attachments.length) || state.streaming) return;
+    const rawText = input.value.trim();
+    if ((!rawText && !state.attachments.length) || state.streaming) return;
     await refreshChatTargets({ timeoutMs: 900 }).catch(() => {});
     const target = activeTarget();
     if (!target) { toast('Start a server first (Servers view)', 'warn'); return; }
@@ -2470,6 +2559,16 @@ const ChatView = (() => {
     input.style.height = 'auto';
     await syncConversationModel(target);
 
+    let text = rawText;
+    state.turnSkill = null;
+    if (state.agentMode && ChatSkillRuntime && rawText.startsWith('/')) {
+      if (!state.skillsLoaded) await loadSkills().catch(() => {});
+      const parsed = ChatSkillRuntime.parseSkillCommand(rawText, state.skills);
+      if (parsed.matched) {
+        text = parsed.task;
+        state.turnSkill = await activateSkill(parsed.skill);
+      }
+    }
     const attachments = state.attachments.splice(0, state.attachments.length);
     renderAttachments();
     const userMsg = await window.Bridge.chat.append(state.current.id, {
@@ -2511,6 +2610,14 @@ const ChatView = (() => {
 
     await syncConversationModel(target);
 
+    // Activate the turn's skill (slash command or pinned skill pill). The full
+    // SKILL.md body is fetched via skills:get only at activation time.
+    const activeSkill = state.turnSkill || (state.activeSkill ? await activateSkill(state.activeSkill) : null);
+    if (state.agentMode) {
+      if (!state.skillsLoaded) await loadSkills().catch(() => {});
+      if (state.agentsMdLoaded !== true) await ensureAgentsMd().catch(() => {});
+    }
+
     let tools = [];
     let toolSession = null;
     let toolLoadError = null;
@@ -2518,6 +2625,9 @@ const ChatView = (() => {
       try {
         toolSession = await loadAgentTools({ includeMcp: !!state.mcpBridge.connected });
         tools = toolSession.openAI;
+        if (activeSkill && ChatSkillRuntime) {
+          tools = ChatSkillRuntime.filterToolsForSkill(tools, activeSkill);
+        }
         state.agentSession = toolSession;
         state.agentTools = tools;
         state.mcp.openAITools = tools;
@@ -2528,18 +2638,21 @@ const ChatView = (() => {
         state.agentTools = [];
         state.mcp.openAITools = [];
       }
+      const skillReadOnly = !!(activeSkill && ChatSkillRuntime && ChatSkillRuntime.skillIsReadOnly(activeSkill));
       try {
-        ChatAgentTools.requireWritableTools(tools, {
-          sessionKind: 'coding',
-          blockedTools: toolSession ? toolSession.blockedTools : [],
-          workspaceRoot: toolSession ? toolSession.workspaceRoot : null,
-          toolKinds: toolSession ? toolSession.toolKinds : null,
-          cause: toolLoadError
-            ? (toolLoadError.message || String(toolLoadError))
-            : (toolSession && toolSession.mcpError
-              ? `MCP tool discovery failed: ${toolSession.mcpError}`
-              : (toolSession && toolSession.localError ? `Local workspace tools failed: ${toolSession.localError}` : null))
-        });
+        if (!skillReadOnly) {
+          ChatAgentTools.requireWritableTools(tools, {
+            sessionKind: 'coding',
+            blockedTools: toolSession ? toolSession.blockedTools : [],
+            workspaceRoot: toolSession ? toolSession.workspaceRoot : null,
+            toolKinds: toolSession ? toolSession.toolKinds : null,
+            cause: toolLoadError
+              ? (toolLoadError.message || String(toolLoadError))
+              : (toolSession && toolSession.mcpError
+                ? `MCP tool discovery failed: ${toolSession.mcpError}`
+                : (toolSession && toolSession.localError ? `Local workspace tools failed: ${toolSession.localError}` : null))
+          });
+        }
       } catch (e) {
         showStructuredAgentError(e);
         return;
@@ -2553,9 +2666,19 @@ const ChatView = (() => {
 
     const localToolNames = toolSession ? toolSession.localNames : [];
     const toolKinds = toolSession ? toolSession.toolKinds : null;
+    const agentsMd = state.agentMode && typeof state.agentsMd === 'string' ? state.agentsMd : '';
+    const skillsIndex = ChatSkillRuntime ? ChatSkillRuntime.buildSkillsIndex(state.skills) : '';
+    const promptOpts = {
+      localToolNames,
+      toolKinds,
+      skills: state.skills,
+      skillsIndex,
+      agentsMd,
+      activeSkill
+    };
     const buildAgentPrompt = (toolList) => (typeof BMAgentLoop !== 'undefined' && typeof BMAgentLoop.buildAgentSystemPrompt === 'function')
-      ? BMAgentLoop.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', { localToolNames, toolKinds })
-      : AgentUI.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', { localToolNames, toolKinds });
+      ? BMAgentLoop.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', promptOpts)
+      : AgentUI.buildAgentSystemPrompt(toolList, state.current.systemPrompt || '', promptOpts);
     const withAgentPrompt = (baseMessages, toolList) => {
       if (!state.agentMode) return baseMessages.slice();
       const out = baseMessages.slice();
@@ -2591,7 +2714,7 @@ const ChatView = (() => {
         state.agentTools = [];
         state.mcp.openAITools = [];
         fitted = withoutTools;
-        if (state.agentMode) {
+        if (state.agentMode && !skillReadOnly) {
           showStructuredAgentError(ChatAgentTools.makeWriteUnavailableError({
             cause: 'The registered tools do not fit in the current context window.',
             blockedTools: toolSession ? toolSession.blockedTools : [],
@@ -2758,13 +2881,26 @@ const ChatView = (() => {
             messages,
             tools,
             requestFn,
-            callTool: (name, args) => (window.api && typeof window.api.mcpCallTool === 'function')
-              ? window.api.mcpCallTool(name, args)
-              : window.Bridge.mcp.callTool(name, args),
+            callTool: async (name, args) => {
+              if (activeSkill && ChatSkillRuntime) {
+                ChatSkillRuntime.assertToolAllowedForSkill(name, activeSkill);
+                const refCall = resolveSkillReferenceCall(name, args, activeSkill);
+                if (refCall) {
+                  const sk = window.Bridge && window.Bridge.skills;
+                  if (!sk || typeof sk.readRef !== 'function') throw new Error('Skill reference loading is not available in this bridge');
+                  const out = await sk.readRef(activeSkill.name, refCall.ref);
+                  return out && typeof out === 'object' && out.content != null ? String(out.content) : String(out == null ? '' : out);
+                }
+              }
+              return (window.api && typeof window.api.mcpCallTool === 'function')
+                ? window.api.mcpCallTool(name, args)
+                : window.Bridge.mcp.callTool(name, args);
+            },
             approve,
             maxSteps: state.agentMode ? maxSteps : 6,
             maxRounds: state.agentMode ? maxSteps : 6,
             signal: state.abort.signal,
+            activeSkill,
             onToolResult
           });
           break;
@@ -2900,6 +3036,7 @@ const ChatView = (() => {
     } finally {
       contentBatcher.dispose();
       reasoningBatcher.dispose();
+      state.turnSkill = null;
       state.streaming = false;
       state.abort = null;
       $('btn-send').classList.remove('hidden');

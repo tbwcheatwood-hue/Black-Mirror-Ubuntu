@@ -14,6 +14,7 @@ const path = require('path');
 const vm = require('vm');
 const { StreamClient, StreamBatcher } = require('../renderer/js/streamclient');
 const BMAgentLoop = require('../renderer/js/agentloop');
+const BMSkillRuntime = require('../renderer/js/skillruntime');
 const { Conversations } = require('../main/core/conversations');
 
 function sseServer(handler) {
@@ -455,5 +456,286 @@ describe('StreamBatcher (RAF batching)', () => {
     sched.tick();
     assert.deepEqual(flushes, ['tail']);
     b.dispose();
+  });
+});
+
+describe('Agent skills runtime (progressive disclosure + allowlist)', () => {
+  const SKILLS = [
+    {
+      name: 'repo-auditor', command: 'audit', description: 'Read-only architecture audit.',
+      allowedTools: ['read_file', 'list_files', 'search_*'], readOnly: true, source: 'builtin', origin: 'builtin', enabled: true,
+      body: 'AUDITOR_FULL_BODY: map the repo and cite file:line. Never write.'
+    },
+    {
+      name: 'tdd-builder', command: 'build', description: 'Test-first implementation workflow.',
+      allowedTools: ['read_*', 'write_*', 'edit_*', 'run_*'], readOnly: false, source: 'builtin', origin: 'builtin', enabled: true,
+      body: 'TDD_FULL_BODY: write a failing test first, then implement.'
+    },
+    {
+      name: 'disabled-skill', description: 'Hidden from the prompt.',
+      allowedTools: ['read_*'], readOnly: true, enabled: false,
+      body: 'DISABLED_BODY_SHOULD_NOT_APPEAR'
+    }
+  ];
+
+  test('/skill parsing resolves names and command aliases and strips only the prefix', () => {
+    const byName = BMSkillRuntime.parseSkillCommand('/repo-auditor check auth flow', SKILLS);
+    assert.equal(byName.matched, true);
+    assert.equal(byName.skill.name, 'repo-auditor');
+    assert.equal(byName.task, 'check auth flow');
+
+    const byAlias = BMSkillRuntime.parseSkillCommand('/build write tests for cache', SKILLS);
+    assert.equal(byAlias.matched, true);
+    assert.equal(byAlias.skill.name, 'tdd-builder');
+    assert.equal(byAlias.command, 'build');
+    assert.equal(byAlias.task, 'write tests for cache');
+
+    const multiline = BMSkillRuntime.parseSkillCommand('  /audit line1\nline2', SKILLS);
+    assert.equal(multiline.matched, true);
+    assert.equal(multiline.task, 'line1\nline2');
+
+    const unknown = BMSkillRuntime.parseSkillCommand('/nope do something', SKILLS);
+    assert.equal(unknown.matched, false);
+    assert.equal(unknown.task, '/nope do something');
+
+    const slashOnly = BMSkillRuntime.parseSkillCommand('/', SKILLS);
+    assert.equal(slashOnly.matched, false);
+    assert.equal(slashOnly.task, '/');
+
+    const disabled = BMSkillRuntime.parseSkillCommand('/disabled-skill go', SKILLS);
+    assert.equal(disabled.matched, false, 'disabled skills are not activated');
+    assert.equal(disabled.task, '/disabled-skill go');
+
+    const plain = BMSkillRuntime.parseSkillCommand('fix the bug', SKILLS);
+    assert.equal(plain.matched, false);
+    assert.equal(plain.task, 'fix the bug');
+  });
+
+  test('prompt injects compact metadata index, AGENTS.md, and full body only for the active skill', () => {
+    const tools = [
+      { type: 'function', function: { name: 'read_file', description: 'Read a file' } },
+      { type: 'function', function: { name: 'write_file', description: 'Write a file' } }
+    ];
+    const index = BMSkillRuntime.buildSkillsIndex(SKILLS);
+    assert.match(index, /repo-auditor \(\/audit\): Read-only architecture audit\./);
+    assert.match(index, /tdd-builder \(\/build\)/);
+    assert.equal(index.includes('disabled-skill'), false);
+    assert.equal(index.includes('AUDITOR_FULL_BODY'), false);
+    assert.equal(index.includes('TDD_FULL_BODY'), false);
+
+    const inactivePrompt = BMSkillRuntime.buildProgressivePrompt({
+      tools, basePrompt: 'Base', skills: SKILLS,
+      agentsMd: 'AGENTS_RULE: run npm test before commit.'
+    });
+    assert.match(inactivePrompt, /Base/);
+    assert.match(inactivePrompt, /repo-auditor \(\/audit\): Read-only architecture audit\./);
+    assert.match(inactivePrompt, /AGENTS_RULE: run npm test before commit\./);
+    assert.equal(inactivePrompt.includes('AUDITOR_FULL_BODY'), false, 'inactive skill body must not be injected');
+    assert.equal(inactivePrompt.includes('TDD_FULL_BODY'), false, 'inactive skill body must not be injected');
+    assert.equal(inactivePrompt.includes('DISABLED_BODY_SHOULD_NOT_APPEAR'), false);
+
+    const activePrompt = BMSkillRuntime.buildProgressivePrompt({
+      tools, basePrompt: 'Base', skills: SKILLS,
+      activeSkill: SKILLS[0]
+    });
+    assert.match(activePrompt, /## Active skill: repo-auditor \(\/audit\)/);
+    assert.match(activePrompt, /AUDITOR_FULL_BODY: map the repo and cite file:line\./);
+    assert.match(activePrompt, /READ-ONLY/);
+    assert.match(activePrompt, /Allowed tools for this skill: read_file, list_files, search_\*\./);
+    assert.equal(activePrompt.includes('TDD_FULL_BODY'), false, 'only the active skill body is injected');
+
+    // The shared builders (profiles, agent loop, chat AgentUI) all accept the
+    // same progressive-disclosure options.
+    for (const build of [
+      BMAgentLoop.buildAgentSystemPrompt,
+      require('../main/profiles').buildAgentSystemPrompt
+    ]) {
+      const prompt = build(tools, 'Base', {
+        skills: SKILLS, agentsMd: 'AGENTS_MD_INJECTED', activeSkill: SKILLS[0]
+      });
+      assert.match(prompt, /Available agent skills/);
+      assert.match(prompt, /AGENTS_MD_INJECTED/);
+      assert.match(prompt, /AUDITOR_FULL_BODY/);
+      assert.equal(prompt.includes('TDD_FULL_BODY'), false);
+    }
+  });
+
+  test('read-only skill filters requested tools and hard-blocks hallucinated write/exec calls', async () => {
+    const tools = [
+      { type: 'function', function: { name: 'read_file', description: 'Read a file' } },
+      { type: 'function', function: { name: 'list_files', description: 'List files' } },
+      { type: 'function', function: { name: 'search_workspace', description: 'Search text' } },
+      { type: 'function', function: { name: 'write_file', description: 'Write a file' } },
+      { type: 'function', function: { name: 'run_command', description: 'Run a shell command' } }
+    ];
+    const filtered = BMSkillRuntime.filterToolsForSkill(tools, SKILLS[0]);
+    assert.deepEqual(filtered.map(t => t.function.name), ['read_file', 'list_files', 'search_workspace']);
+
+    assert.equal(BMSkillRuntime.toolAllowedBySkill('read_file', SKILLS[0]), true);
+    assert.equal(BMSkillRuntime.toolAllowedBySkill('write_file', SKILLS[0]), false);
+    assert.equal(BMSkillRuntime.toolAllowedBySkill('run_command', SKILLS[0]), false);
+    assert.throws(() => BMSkillRuntime.assertToolAllowedForSkill('write_file', SKILLS[0]), err => {
+      assert.equal(err.code, 'SKILL_TOOL_BLOCKED');
+      assert.match(err.message, /read-only/);
+      assert.match(err.message, /write_file/);
+      return true;
+    });
+
+    // Read-only wins even when allowedTools is null or over-broad.
+    const readOnlyBroad = BMSkillRuntime.normalizeSkillMeta({ name: 'audit', readOnly: true, allowedTools: ['*'] });
+    assert.equal(BMSkillRuntime.toolAllowedBySkill('write_file', readOnlyBroad), false);
+    assert.equal(BMSkillRuntime.toolAllowedBySkill('read_file', readOnlyBroad), true);
+
+    let seenTools = null;
+    let executorCalls = 0;
+    const roundTools = [];
+    let round = 0;
+    const result = await BMAgentLoop.runAgentLoop({
+      messages: [{ role: 'user', content: 'audit this repo' }],
+      tools,
+      activeSkill: SKILLS[0],
+      requestFn: async (_messages, requestTools) => {
+        round++;
+        seenTools = requestTools;
+        roundTools.push(requestTools.map(t => t.function.name));
+        if (round === 1) {
+          return {
+            content: '',
+            toolCalls: [
+              { id: 'call_write', type: 'function', function: { name: 'write_file', arguments: '{"path":"x","content":"y"}' } },
+              { id: 'call_read', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }
+            ]
+          };
+        }
+        return { content: 'done', toolCalls: [] };
+      },
+      callTool: async (name) => {
+        executorCalls++;
+        assert.equal(name, 'read_file');
+        return 'file body';
+      }
+    });
+    assert.deepEqual(roundTools[0], ['read_file', 'list_files', 'search_workspace']);
+    assert.equal(seenTools.some(t => t.function.name === 'write_file'), false);
+    assert.equal(executorCalls, 1, 'blocked tool was never executed');
+    const blockedItem = result.toolCalls.find(t => t.name === 'write_file');
+    assert.equal(blockedItem.blocked, true);
+    assert.equal(blockedItem.isError, true);
+    assert.match(blockedItem.result, /Tool error: Skill \/audit \(repo-auditor\) is read-only and blocked tool "write_file"\./);
+    const toolMessage = result.messages.find(m => m.role === 'tool' && m.tool_call_id === 'call_write');
+    assert.match(toolMessage.content, /blocked tool "write_file"/);
+    assert.equal(result.content, 'done');
+  });
+
+  test('allowed-tools globs filter non-readonly skills and block calls outside the allowlist', async () => {
+    const skill = SKILLS[1]; // read_*, write_*, edit_*, run_*
+    assert.equal(BMSkillRuntime.toolAllowedBySkill('write_file', skill), true);
+    assert.equal(BMSkillRuntime.toolAllowedBySkill('run_command', skill), true);
+    assert.equal(BMSkillRuntime.toolAllowedBySkill('delete_repo', skill), false);
+    const tools = [
+      { type: 'function', function: { name: 'read_file', description: 'Read a file' } },
+      { type: 'function', function: { name: 'write_file', description: 'Write a file' } },
+      { type: 'function', function: { name: 'delete_repo', description: 'Delete repo' } }
+    ];
+    assert.deepEqual(
+      BMSkillRuntime.filterToolsForSkill(tools, skill).map(t => t.function.name),
+      ['read_file', 'write_file']
+    );
+    let called = false;
+    const res = await BMAgentLoop.runAgentLoop({
+      messages: [{ role: 'user', content: 'go' }],
+      tools,
+      activeSkill: skill,
+      requestFn: async () => ({
+        content: '',
+        toolCalls: [{ id: 'c1', type: 'function', function: { name: 'delete_repo', arguments: '{}' } }]
+      }),
+      callTool: async () => { called = true; return 'x'; }
+    });
+    assert.equal(called, false);
+    assert.equal(res.toolCalls[0].blocked, true);
+    assert.match(res.toolCalls[0].result, /allowlist blocked tool "delete_repo"/);
+  });
+
+  test('skill references resolve only inside the active skill folder', () => {
+    const skill = { name: 'repo-auditor', references: ['checklist.md'] };
+    assert.deepEqual(BMSkillRuntime.resolveReferenceRequest(skill, 'references/checklist.md').ref, 'references/checklist.md');
+    assert.deepEqual(BMSkillRuntime.resolveReferenceRequest(skill, 'checklist.md').ref, 'references/checklist.md');
+    assert.deepEqual(BMSkillRuntime.resolveReferenceRequest(skill, { path: './references/sub/notes.md' }).ref, 'references/sub/notes.md');
+    for (const bad of [
+      'references/../secret.txt', '../secret.txt', 'references/a/../../b.md',
+      '/etc/passwd', 'C:\\Windows\\win.ini', 'references\\..\\x.md', 'references/',
+      '', 'references/a\u0000b.md'
+    ]) {
+      assert.throws(() => BMSkillRuntime.resolveReferenceRequest(skill, bad), err => {
+        assert.ok(err.code === 'SKILL_REF_TRAVERSAL' || err.code === 'SKILL_REF_INVALID', `${bad}: ${err.code}`);
+        return true;
+      }, `expected ${JSON.stringify(bad)} to be rejected`);
+    }
+  });
+
+  test('bridge exposes uniform skills methods and falls back offline', async () => {
+    const code = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'js', 'bridge.js'), 'utf8');
+    const rpcCalls = [];
+    class HttpBridge {
+      constructor() { this.mcp = {}; this.workspace = {}; this.voice = {}; }
+      async _rpc(method, args) {
+        rpcCalls.push([method, args]);
+        if (method === 'skills:list') return { skills: SKILLS, errors: [], mcpSupported: false };
+        if (method === 'skills:get') return { ...SKILLS[0], body: 'AUDITOR_FULL_BODY' };
+        if (method === 'skills:readRef') return { ref: args[1], content: 'ref body' };
+        if (method === 'skills:loadWorkspaceAgentsMd') return { found: true, content: 'AGENTS', cached: true };
+        return { ok: true };
+      }
+    }
+    class MockBridge {
+      constructor() { this.mcp = {}; this.workspace = {}; this.voice = {}; }
+    }
+    const liveSandbox = { window: {}, MockBridge, HttpBridge, wantLive: () => true, apiUrl: () => 'http://127.0.0.1/api/bm', console };
+    vm.runInNewContext(code, liveSandbox);
+    const http = liveSandbox.window.Bridge;
+    const listed = await http.skills.list({ refreshMcp: true });
+    assert.equal(listed.skills.length, 3);
+    assert.deepEqual(rpcCalls[0], ['skills:list', [{ refreshMcp: true }]]);
+    assert.equal((await http.skills.get('repo-auditor')).body, 'AUDITOR_FULL_BODY');
+    assert.deepEqual(rpcCalls[1], ['skills:get', ['repo-auditor']]);
+    assert.equal((await http.skills.readRef('repo-auditor', 'references/x.md')).content, 'ref body');
+    assert.deepEqual(rpcCalls[2], ['skills:readRef', ['repo-auditor', 'references/x.md']]);
+    await http.skills.toggle('repo-auditor', false);
+    assert.deepEqual(rpcCalls[3], ['skills:toggle', ['repo-auditor', false]]);
+    await http.skills.saveUserSkill({ name: 'mine' });
+    assert.equal(rpcCalls[4][0], 'skills:saveUserSkill');
+    await http.skills.deleteUserSkill('mine');
+    assert.equal(rpcCalls[5][0], 'skills:deleteUserSkill');
+    await http.skills.loadWorkspaceAgentsMd();
+    assert.equal(rpcCalls[6][0], 'skills:loadWorkspaceAgentsMd');
+    assert.equal(typeof liveSandbox.window.api.skillsList, 'function');
+    assert.equal(typeof liveSandbox.window.api.skillsGet, 'function');
+
+    const offlineSandbox = { window: {}, MockBridge, HttpBridge, wantLive: () => false, apiUrl: () => '', console };
+    vm.runInNewContext(code, offlineSandbox);
+    const mock = offlineSandbox.window.Bridge;
+    assert.deepEqual(await mock.skills.list(), { skills: [], errors: [], mcpSupported: false });
+    assert.deepEqual(await mock.skills.loadWorkspaceAgentsMd(), { found: false, content: null, cached: false, workspaceRoot: null, source: 'unavailable' });
+    await assert.rejects(() => mock.skills.get('repo-auditor'), /preview mode/);
+    await assert.rejects(() => mock.skills.saveUserSkill({ name: 'x' }), /preview mode/);
+  });
+
+  test('conversation persistence keeps skill metadata on message turns', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bm-skill-conv-'));
+    try {
+      const conversations = new Conversations(dir);
+      const conv = conversations.create({ title: 'skills' });
+      conversations.appendMessage(conv.id, {
+        role: 'user', content: 'check auth', skill: { name: 'repo-auditor', command: 'audit' },
+        activeSkill: { name: 'repo-auditor', readOnly: true }
+      });
+      const reloaded = new Conversations(dir).get(conv.id);
+      const msg = reloaded.messages.find(m => m.role === 'user');
+      assert.deepEqual(msg.skill, { name: 'repo-auditor', command: 'audit' });
+      assert.deepEqual(msg.activeSkill, { name: 'repo-auditor', readOnly: true });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

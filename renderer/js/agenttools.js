@@ -492,6 +492,75 @@ const BMAgentTools = (() => {
     } else {
       parts.push('Do not claim access to files or commands.');
     }
+    // Progressive-disclosure skill context: compact metadata index, cached
+    // workspace AGENTS.md and (only when active) the full SKILL.md body.
+    const compactDescription = (value) => String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, 240);
+    let skillsIndex = typeof opts.skillsIndex === 'string' ? opts.skillsIndex : '';
+    const skillList = Array.isArray(opts.skills) ? opts.skills : [];
+    if (!skillsIndex && skillList.length) {
+      const lines = [];
+      const seenSkills = new Set();
+      for (const rawSkill of skillList) {
+        if (!rawSkill || typeof rawSkill !== 'object' || rawSkill.enabled === false) continue;
+        const name = typeof rawSkill.name === 'string' ? rawSkill.name.trim() : '';
+        if (!name || seenSkills.has(name)) continue;
+        seenSkills.add(name);
+        const cmd = String(rawSkill.command || '').trim().replace(/^\/+/, '').toLowerCase();
+        const desc = compactDescription(rawSkill.description);
+        lines.push(`- ${name}${cmd ? ` (/${cmd})` : ''}${desc ? ': ' + desc : ''}`);
+      }
+      skillsIndex = lines.join('\n');
+    }
+    if (skillsIndex.trim()) {
+      parts.push(`Available agent skills (compact index only; invoke with /command or select a skill to load its full body):\n${skillsIndex.trim()}`);
+    }
+    const agentsRaw = typeof opts.agentsMd === 'string'
+      ? opts.agentsMd
+      : (isPlainObject(opts.agentsMd) && typeof opts.agentsMd.content === 'string' ? opts.agentsMd.content : '');
+    if (agentsRaw.trim()) {
+      const MAX_AGENTS_MD = 16000;
+      const trimmedAgents = agentsRaw.trim().length > MAX_AGENTS_MD
+        ? agentsRaw.trim().slice(0, MAX_AGENTS_MD) + '\n[… truncated …]'
+        : agentsRaw.trim();
+      parts.push(`Workspace AGENTS.md (cached, read-only; follow it for this workspace):\n${trimmedAgents}`);
+    }
+    let activeSkill = opts.activeSkill || null;
+    if (typeof activeSkill === 'string' && skillList.length) {
+      const wanted = activeSkill.trim().replace(/^\/+/, '').toLowerCase();
+      activeSkill = skillList.find(s => s && typeof s === 'object'
+        && ((s.name && s.name.toLowerCase() === wanted)
+          || (s.command && String(s.command).replace(/^\/+/, '').toLowerCase() === wanted))) || null;
+    }
+    if (isPlainObject(activeSkill)) {
+      const skillName = typeof activeSkill.name === 'string' ? activeSkill.name : 'skill';
+      const cmd = String(activeSkill.command || '').trim().replace(/^\/+/, '').toLowerCase();
+      const body = typeof activeSkill.body === 'string'
+        ? activeSkill.body
+        : (typeof activeSkill.content === 'string' ? activeSkill.content
+          : (typeof activeSkill.raw === 'string' ? activeSkill.raw : ''));
+      if (body.trim()) {
+        const skillLines = [`## Active skill: ${skillName}${cmd ? ` (/${cmd})` : ''}`];
+        const constraints = [];
+        const readOnly = activeSkill.readOnly === true || activeSkill['read-only'] === true || activeSkill.read_only === true;
+        if (readOnly) constraints.push('This skill is READ-ONLY. Use only read/list/search tools. Never call write, edit, patch, delete, or shell/command tools.');
+        const rawAllowed = activeSkill.allowedTools !== undefined ? activeSkill.allowedTools
+          : (activeSkill['allowed-tools'] !== undefined ? activeSkill['allowed-tools'] : activeSkill.allowed_tools);
+        let allowedList = [];
+        if (Array.isArray(rawAllowed)) allowedList = rawAllowed.map(v => String(v).trim()).filter(Boolean);
+        else if (typeof rawAllowed === 'string' && rawAllowed.trim()) {
+          allowedList = rawAllowed.trim().replace(/^\[|\]$/g, '').split(/[,\s]+/).map(v => v.trim()).filter(Boolean);
+        }
+        if (allowedList.length) constraints.push(`Allowed tools for this skill: ${allowedList.join(', ')}.`);
+        if (Array.isArray(activeSkill.references) && activeSkill.references.length) {
+          constraints.push(`Reference files (load on demand from references/): ${activeSkill.references.join(', ')}.`);
+        }
+        if (constraints.length) skillLines.push(constraints.join('\n'));
+        skillLines.push('--- skill begin ---');
+        skillLines.push(body.trim());
+        skillLines.push('--- skill end ---');
+        parts.push(skillLines.join('\n'));
+      }
+    }
     return parts.join('\n\n');
   }
 
