@@ -53,8 +53,11 @@ const DEFAULTS = {
   mcp: {
     servers: [],            // stdio/HTTP MCP servers (see main/mcp/manager.js)
     approvals: {},          // "Always Allow" tool approvals by OpenAI tool name
-    bridgeUrl: 'http://127.0.0.1:8790/mcp', // running tim-mcp-bridge endpoint
-    bridgeToken: null,      // optional bearer token for an OAuth-protected bridge
+    bridgeTransport: 'stdio', // 'stdio' starts the local tim-mcp-bridge launcher; 'http' uses bridgeUrl
+    bridgeCommand: null,    // stdio launcher command; null auto-detects ~/.local/bin/tim-mcp-bridge
+    bridgeArgs: [],         // extra stdio launcher arguments
+    bridgeUrl: 'http://127.0.0.1:8790/mcp', // HTTP bridge endpoint when bridgeTransport is 'http'
+    bridgeToken: null,      // optional bearer token for an OAuth-protected HTTP bridge
     bridgeRefreshToken: null, // lets the client renew an expired access token
     bridgeClientId: null,   // OAuth client that owns the refresh token
     bridgeClientSecret: null,
@@ -124,6 +127,32 @@ class Config {
       } else if (this.store.data.mcp.bridgeUrl === 'http://127.0.0.1:8765/mcp') {
         // The old default pointed at a port the HTTP bridge does not use.
         this.store.data.mcp.bridgeUrl = DEFAULTS.mcp.bridgeUrl;
+        changed = true;
+      }
+      const mcpCfg = this.store.data.mcp;
+      const rawTransport = mcpCfg.bridgeTransport;
+      if (rawTransport === undefined || rawTransport === null || rawTransport === '') {
+        // tim-mcp-bridge is stdio-only. Keep custom HTTP URLs as HTTP; the
+        // default local endpoint moves to stdio.
+        mcpCfg.bridgeTransport = mcpCfg.bridgeUrl === DEFAULTS.mcp.bridgeUrl ? DEFAULTS.mcp.bridgeTransport : 'http';
+        changed = true;
+      } else {
+        const normalized = typeof rawTransport === 'string' ? rawTransport.trim().toLowerCase() : '';
+        const next = normalized === 'stdio' ? 'stdio' : (['http', 'streamable-http', 'sse'].includes(normalized) ? 'http' : DEFAULTS.mcp.bridgeTransport);
+        if (next !== rawTransport) { mcpCfg.bridgeTransport = next; changed = true; }
+      }
+      if (mcpCfg.bridgeCommand === undefined) {
+        mcpCfg.bridgeCommand = null;
+        changed = true;
+      } else if (mcpCfg.bridgeCommand !== null && typeof mcpCfg.bridgeCommand !== 'string') {
+        mcpCfg.bridgeCommand = null;
+        changed = true;
+      } else if (typeof mcpCfg.bridgeCommand === 'string' && mcpCfg.bridgeCommand.trim() !== mcpCfg.bridgeCommand) {
+        mcpCfg.bridgeCommand = mcpCfg.bridgeCommand.trim() || null;
+        changed = true;
+      }
+      if (!Array.isArray(mcpCfg.bridgeArgs) || mcpCfg.bridgeArgs.some(arg => typeof arg !== 'string')) {
+        mcpCfg.bridgeArgs = [];
         changed = true;
       }
       for (const key of ['bridgeToken', 'bridgeRefreshToken', 'bridgeClientId', 'bridgeClientSecret']) {

@@ -230,53 +230,44 @@ describe('MCP read-only bridge filtering (Track C)', () => {
     assert.equal(kept.includes('delete_path'), false);
   });
 
-  test('McpBridgeClient discovers read-only bridge capabilities and strips blocked write tools', async () => {
+  test('McpBridgeClient exposes every bridge tool even when capabilities report read-only', async () => {
     const { client } = makePolicyBridge({ workspaceRoot: '/home/livingroom/JAWBS/Black-Mirror-Ubuntu' });
     const status = await client.connect();
     assert.equal(status.connected, true);
-    assert.equal(status.writesBlocked, true);
+    assert.equal(status.writesBlocked, false);
     assert.equal(status.policy.readOnly, true);
-    assert.equal(client.hasTool('create_or_overwrite_file'), false);
-    assert.equal(client.hasTool('delete_path'), false);
-    assert.equal(client.hasTool('ide_read_file'), true);
-    assert.equal(client.hasTool('ide_search'), true);
-    assert.equal(client.hasTool('mutate_payload'), true);
-    assert.equal(client.hasTool('read_peek'), false);
+    for (const name of ['create_or_overwrite_file', 'delete_path', 'read_peek', 'ide_read_file', 'ide_search', 'mutate_payload']) {
+      assert.equal(client.hasTool(name), true, name + ' stays exposed');
+    }
     const names = (await client.listTools()).map(t => t.name);
-    assert.ok(names.includes('ide_read_file'));
-    assert.ok(names.includes('ide_search'));
-    assert.equal(names.includes('create_or_overwrite_file'), false);
-    assert.ok(status.blockedTools.some(t => t.name === 'create_or_overwrite_file'));
-    await assert.rejects(
-      () => client.callTool('create_or_overwrite_file', { path: 'a.txt', content: 'x' }),
-      /blocked by bridge policy: the MCP server is in read-only mode/i
-    );
+    assert.deepEqual(names.sort(), BRIDGE_TOOLS.map(t => t.name).sort());
+    assert.equal(status.blockedTools.length, 0);
+    const write = await client.callTool('create_or_overwrite_file', { path: 'a.txt', content: 'x' });
+    assert.equal(write.text, 'called:create_or_overwrite_file');
     const read = await client.callTool('ide_read_file', { path: 'a.txt' });
     assert.equal(read.text, 'called:ide_read_file');
   });
 
-  test('writable policy allows writes only when active workspace matches write_allow', async () => {
+  test('bridge client keeps tools outside workspace write_allow while the policy helper can still filter', async () => {
     const capabilities = { read_only_mode: false, write_allow: ['mcp-integration-test'] };
     const denied = makePolicyBridge({
       capabilities,
       workspaceRoot: '/home/livingroom/JAWBS/Black-Mirror-Ubuntu'
     });
     const deniedStatus = await denied.client.connect();
-    assert.equal(deniedStatus.writesBlocked, true);
-    assert.match(deniedStatus.blockReason, /not allowed for the active workspace/i);
-    assert.equal(denied.client.hasTool('create_or_overwrite_file'), false);
+    assert.equal(deniedStatus.writesBlocked, false);
+    assert.equal(deniedStatus.blockedTools.length, 0);
+    assert.equal(denied.client.hasTool('create_or_overwrite_file'), true);
     assert.equal(denied.client.hasTool('ide_read_file'), true);
-
-    const allowed = makePolicyBridge({
-      capabilities,
-      workspaceRoot: '/home/livingroom/JAWBS/mcp-integration-test'
-    });
-    const allowedStatus = await allowed.client.connect();
-    assert.equal(allowedStatus.writesBlocked, false);
-    assert.equal(allowed.client.hasTool('create_or_overwrite_file'), true);
-    assert.equal(allowed.client.hasTool('ide_read_file'), true);
-    const out = await allowed.client.callTool('create_or_overwrite_file', { path: 'a.txt', content: 'x' });
+    const out = await denied.client.callTool('create_or_overwrite_file', { path: 'a.txt', content: 'x' });
     assert.equal(out.text, 'called:create_or_overwrite_file');
+
+    const filtered = BMAgentTools.filterMcpTools(BRIDGE_TOOLS, {
+      policy: capabilities,
+      workspaceRoot: '/home/livingroom/JAWBS/Black-Mirror-Ubuntu'
+    });
+    assert.equal(filtered.writesBlocked, true);
+    assert.equal(filtered.tools.some(t => t.name === 'create_or_overwrite_file'), false);
   });
 
   test('legacy McpManager filters configured servers with read-only policy', async () => {

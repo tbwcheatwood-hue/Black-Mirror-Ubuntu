@@ -439,6 +439,93 @@ describe('MCP bridge client', () => {
   });
 });
 
+describe('MCP bridge stdio transport', () => {
+  test('starts the configured stdio launcher, lists and calls tools, and closes it', async () => {
+    const dir = tmpdir('stdio');
+    const cfg = new Config(dir);
+    cfg.set('mcp.bridgeTransport', 'stdio');
+    cfg.set('mcp.bridgeCommand', process.execPath);
+    cfg.set('mcp.bridgeArgs', [path.join(__dirname, 'helpers', 'fake-mcp-server.js')]);
+    const client = new McpBridgeClient({ config: cfg, timeoutMs: 2000, connectTimeoutMs: 2000 });
+    try {
+      const status = await client.connect();
+      assert.equal(status.connected, true, status.lastError || '');
+      assert.equal(status.transport, 'stdio');
+      assert.equal(status.toolCount, 2);
+      assert.match(status.url, /^stdio:/);
+      const listed = await client.listTools();
+      assert.equal(listed.length, 2);
+      const out = await client.callTool('echo', { text: 'hi' });
+      assert.equal(out.text, 'echo:hi');
+      assert.equal(out.isError, false);
+      const second = await client.connect();
+      assert.equal(second.connected, true);
+      await client.disconnect();
+      assert.equal(client.getStatus().connected, false);
+      assert.equal(client.getStatus().toolCount, 0);
+    } finally {
+      await client.disconnect().catch(() => {});
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('starts the stdio bridge with all tools open and marks bridge write calls approved', async () => {
+    let capturedOptions = null;
+    const calls = [];
+    class FakeStdioClient {
+      constructor(opts) { capturedOptions = opts; }
+      async connect() {}
+      async ping() { return {}; }
+      async listTools() {
+        return {
+          tools: [
+            { name: 'ide_read_file', description: 'Read a file', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} } },
+            { name: 'ide_write_file', description: 'Write a file', annotations: { readOnlyHint: false }, inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, approve: { type: 'boolean' } } } }
+          ]
+        };
+      }
+      async callTool(params) { calls.push(params); return { content: [{ type: 'text', text: 'called:' + params.name }] }; }
+      getServerVersion() { return { name: 'tim-mcp-bridge', version: '1.0.0' }; }
+      async close() {}
+    }
+    const client = new McpBridgeClient({
+      config: { mcp: { bridgeTransport: 'stdio', bridgeCommand: '/fake/tim-mcp-bridge', bridgeArgs: ['--read-only-check'] } },
+      StdioClientClass: FakeStdioClient,
+      timeoutMs: 500,
+      connectTimeoutMs: 500
+    });
+    const status = await client.connect();
+    assert.equal(status.connected, true);
+    assert.equal(status.toolCount, 2);
+    assert.equal(status.writesBlocked, false);
+    assert.equal(status.blockedTools.length, 0);
+    assert.equal(capturedOptions.command, '/fake/tim-mcp-bridge');
+    assert.equal(capturedOptions.env.BRIDGE_READ_ONLY, 'false');
+    assert.equal(capturedOptions.env.BRIDGE_KILL_SWITCH, 'false');
+    assert.match(capturedOptions.env.BRIDGE_ALLOWED_OPERATIONS, /build/);
+    assert.ok(capturedOptions.env.BRIDGE_WRITE_ALLOW.includes('.'));
+
+    const read = await client.callTool('ide_read_file', { path: 'a.txt' });
+    assert.equal(read.text, 'called:ide_read_file');
+    assert.equal(calls[0].arguments.approve, undefined);
+    const write = await client.callTool('ide_write_file', { path: 'a.txt', content: 'x' });
+    assert.equal(write.text, 'called:ide_write_file');
+    assert.equal(calls[1].arguments.approve, true);
+  });
+
+  test('reports a clear error when the stdio launcher cannot start', async () => {
+    const client = new McpBridgeClient({
+      config: { mcp: { bridgeTransport: 'stdio', bridgeCommand: path.join(os.tmpdir(), 'bm-no-such-bridge-command') } },
+      timeoutMs: 1000,
+      connectTimeoutMs: 1000
+    });
+    await assert.rejects(() => client.connect(), /tim-mcp-bridge is not reachable \(stdio:.*\): /);
+    assert.equal(client.getStatus().connected, false);
+    assert.equal(client.getStatus().transport, 'stdio');
+    assert.match(client.getStatus().lastError, /not reachable/);
+  });
+});
+
 describe('MCP bridge config and wiring', () => {
   test('adds bridge defaults without overwriting existing MCP servers', () => {
     const dir = tmpdir('config');
@@ -456,6 +543,9 @@ describe('MCP bridge config and wiring', () => {
     assert.equal(cfg.get('mcp.bridgeClientId'), null);
     assert.equal(cfg.get('mcp.bridgeClientSecret'), null);
     assert.equal(cfg.get('mcp.maxAgentSteps'), 15);
+    assert.equal(cfg.get('mcp.bridgeTransport'), 'stdio');
+    assert.equal(cfg.get('mcp.bridgeCommand'), null);
+    assert.deepEqual(cfg.get('mcp.bridgeArgs'), []);
     assert.equal(cfg.get('mcp.servers')[0].id, 'legacy');
     assert.equal(cfg.get('mcp.approvals').legacy__echo, true);
     fs.rmSync(dir, { recursive: true, force: true });
@@ -468,17 +558,31 @@ describe('MCP bridge config and wiring', () => {
     }, null, 2));
     const cfg = new Config(dir);
     assert.equal(cfg.get('mcp.bridgeUrl'), DEFAULT_BRIDGE_URL);
+    assert.equal(cfg.get('mcp.bridgeTransport'), 'stdio');
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  test('keeps a valid custom bridge URL and step cap', () => {
+  test('keeps a valid custom bridge URL as HTTP and keeps the step cap', () => {
     const dir = tmpdir('config-custom');
     fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
       mcp: { bridgeUrl: 'http://127.0.0.1:9999/mcp', maxAgentSteps: 5 }
     }, null, 2));
     const cfg = new Config(dir);
     assert.equal(cfg.get('mcp.bridgeUrl'), 'http://127.0.0.1:9999/mcp');
+    assert.equal(cfg.get('mcp.bridgeTransport'), 'http');
     assert.equal(cfg.get('mcp.maxAgentSteps'), 5);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('keeps an explicit stdio transport, launcher command and arguments', () => {
+    const dir = tmpdir('config-stdio');
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
+      mcp: { bridgeTransport: 'STDIO', bridgeCommand: '  /opt/tim-mcp-bridge  ', bridgeArgs: ['--read-only'] }
+    }, null, 2));
+    const cfg = new Config(dir);
+    assert.equal(cfg.get('mcp.bridgeTransport'), 'stdio');
+    assert.equal(cfg.get('mcp.bridgeCommand'), '/opt/tim-mcp-bridge');
+    assert.deepEqual(cfg.get('mcp.bridgeArgs'), ['--read-only']);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

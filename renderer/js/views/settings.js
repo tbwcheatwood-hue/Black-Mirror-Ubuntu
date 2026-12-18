@@ -2,6 +2,8 @@
 /* Settings view + shared UI helpers (toast, modal). */
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790/mcp';
+const DEFAULT_BRIDGE_TRANSPORT = 'stdio';
+const DEFAULT_BRIDGE_COMMAND = 'tim-mcp-bridge';
 const DEFAULT_MAX_AGENT_STEPS = 15;
 const DEFAULT_VOICE_SETTINGS = Object.freeze({
   enabled: true,
@@ -17,6 +19,11 @@ const DEFAULT_VOICE_SETTINGS = Object.freeze({
 });
 
 function normalizeBridgeSettings(input = {}) {
+  const rawTransport = String(input.bridgeTransport == null ? DEFAULT_BRIDGE_TRANSPORT : input.bridgeTransport).trim().toLowerCase();
+  const bridgeTransport = rawTransport === 'stdio' ? 'stdio' : (rawTransport === 'http' ? 'http' : null);
+  if (!bridgeTransport) throw new Error('Bridge transport must be stdio or http');
+  const rawCommand = String(input.bridgeCommand == null ? '' : input.bridgeCommand).trim();
+  const bridgeCommand = rawCommand || null;
   const rawUrl = String(input.bridgeUrl == null ? '' : input.bridgeUrl).trim() || DEFAULT_BRIDGE_URL;
   let parsed = null;
   try { parsed = new URL(rawUrl); } catch (_) { parsed = null; }
@@ -32,6 +39,8 @@ function normalizeBridgeSettings(input = {}) {
     ? Math.max(1, Math.min(50, Math.round(rawSteps)))
     : DEFAULT_MAX_AGENT_STEPS;
   return {
+    bridgeTransport,
+    bridgeCommand,
     bridgeUrl: rawUrl,
     bridgeToken: rawToken || null,
     bridgeRefreshToken: rawRefreshToken || null,
@@ -44,6 +53,8 @@ function normalizeBridgeSettings(input = {}) {
 async function saveBridgeSettings(bridge, input = {}) {
   const settings = normalizeBridgeSettings(input);
   if (!bridge || typeof bridge.setConfig !== 'function') throw new Error('Settings bridge is unavailable');
+  await bridge.setConfig('mcp.bridgeTransport', settings.bridgeTransport);
+  await bridge.setConfig('mcp.bridgeCommand', settings.bridgeCommand);
   await bridge.setConfig('mcp.bridgeUrl', settings.bridgeUrl);
   await bridge.setConfig('mcp.bridgeToken', settings.bridgeToken);
   await bridge.setConfig('mcp.bridgeRefreshToken', settings.bridgeRefreshToken);
@@ -634,14 +645,26 @@ const SettingsView = (() => {
     const servers = Array.isArray(cfgMcp.servers) ? cfgMcp.servers.map(s => ({ ...s })) : [];
     const rows = BMUtil.el('div');
 
+    const configuredUrl = cfgMcp.bridgeUrl || DEFAULT_BRIDGE_URL;
+    const inferredTransport = cfgMcp.bridgeTransport
+      ? (String(cfgMcp.bridgeTransport).toLowerCase() === 'http' ? 'http' : 'stdio')
+      : (configuredUrl === DEFAULT_BRIDGE_URL ? DEFAULT_BRIDGE_TRANSPORT : 'http');
     const bridgeCfg = {
-      bridgeUrl: cfgMcp.bridgeUrl || DEFAULT_BRIDGE_URL,
+      bridgeTransport: inferredTransport,
+      bridgeCommand: cfgMcp.bridgeCommand || '',
+      bridgeUrl: configuredUrl,
       bridgeToken: cfgMcp.bridgeToken || '',
       bridgeRefreshToken: cfgMcp.bridgeRefreshToken || '',
       bridgeClientId: cfgMcp.bridgeClientId || '',
       bridgeClientSecret: cfgMcp.bridgeClientSecret || '',
       maxAgentSteps: cfgMcp.maxAgentSteps || DEFAULT_MAX_AGENT_STEPS
     };
+    const bridgeTransportSelect = BMUtil.el('select', {}, [
+      BMUtil.el('option', { value: 'stdio', text: 'stdio (local tim-mcp-bridge launcher)' }),
+      BMUtil.el('option', { value: 'http', text: 'HTTP (Streamable HTTP / SSE endpoint)' })
+    ]);
+    bridgeTransportSelect.value = bridgeCfg.bridgeTransport;
+    const bridgeCommandInput = BMUtil.el('input', { type: 'text', class: 'mono', value: bridgeCfg.bridgeCommand, placeholder: DEFAULT_BRIDGE_COMMAND });
     const bridgeUrlInput = BMUtil.el('input', { type: 'text', class: 'mono', value: bridgeCfg.bridgeUrl, placeholder: DEFAULT_BRIDGE_URL });
     const bridgeTokenInput = BMUtil.el('input', { type: 'password', class: 'mono', value: bridgeCfg.bridgeToken, placeholder: 'Optional bearer token' });
     const bridgeRefreshTokenInput = BMUtil.el('input', { type: 'password', class: 'mono', value: bridgeCfg.bridgeRefreshToken, placeholder: 'Optional refresh token' });
@@ -661,25 +684,31 @@ const SettingsView = (() => {
       }
       if (!tools.length) bridgeResult.appendChild(BMUtil.el('div', { class: 'dim small', text: 'No tools discovered.' }));
     };
+    const collectBridgeForm = () => ({
+      bridgeTransport: bridgeTransportSelect.value,
+      bridgeCommand: bridgeCommandInput.value,
+      bridgeUrl: bridgeUrlInput.value,
+      bridgeToken: bridgeTokenInput.value,
+      bridgeRefreshToken: bridgeRefreshTokenInput.value,
+      bridgeClientId: bridgeClientIdInput.value,
+      bridgeClientSecret: bridgeClientSecretInput.value,
+      maxAgentSteps: maxStepsInput.value
+    });
     const saveBridgeBtn = BMUtil.el('button', {
       class: 'btn btn-primary btn-sm', text: 'Save bridge settings',
       onclick: async () => {
         try {
-          const saved = await saveBridgeSettings(window.Bridge, {
-            bridgeUrl: bridgeUrlInput.value,
-            bridgeToken: bridgeTokenInput.value,
-            bridgeRefreshToken: bridgeRefreshTokenInput.value,
-            bridgeClientId: bridgeClientIdInput.value,
-            bridgeClientSecret: bridgeClientSecretInput.value,
-            maxAgentSteps: maxStepsInput.value
-          });
+          const saved = await saveBridgeSettings(window.Bridge, collectBridgeForm());
           state.config.mcp = { ...(state.config.mcp || {}), ...saved };
+          bridgeTransportSelect.value = saved.bridgeTransport;
+          bridgeCommandInput.value = saved.bridgeCommand || '';
           bridgeUrlInput.value = saved.bridgeUrl;
           bridgeTokenInput.value = saved.bridgeToken || '';
           bridgeRefreshTokenInput.value = saved.bridgeRefreshToken || '';
           bridgeClientIdInput.value = saved.bridgeClientId || '';
           bridgeClientSecretInput.value = saved.bridgeClientSecret || '';
           maxStepsInput.value = saved.maxAgentSteps;
+          syncBridgeTransportUi();
           toast('MCP bridge settings saved', 'ok');
         } catch (e) { toast(e.message, 'err'); }
       }
@@ -699,12 +728,11 @@ const SettingsView = (() => {
         try {
           const existingMcp = (state.config && state.config.mcp) || {};
           const settings = normalizeBridgeSettings({
-            bridgeUrl: bridgeUrlInput.value,
+            ...collectBridgeForm(),
             bridgeToken: existingMcp.bridgeToken,
             bridgeRefreshToken: existingMcp.bridgeRefreshToken,
             bridgeClientId: existingMcp.bridgeClientId,
-            bridgeClientSecret: existingMcp.bridgeClientSecret,
-            maxAgentSteps: maxStepsInput.value
+            bridgeClientSecret: existingMcp.bridgeClientSecret
           });
           await saveBridgeSettings(window.Bridge, settings);
           state.config.mcp = { ...existingMcp, ...settings };
@@ -712,12 +740,15 @@ const SettingsView = (() => {
           const cfg = await window.Bridge.getConfig();
           state.config = cfg;
           const savedMcp = (cfg && cfg.mcp) || {};
+          bridgeTransportSelect.value = savedMcp.bridgeTransport || settings.bridgeTransport;
+          bridgeCommandInput.value = savedMcp.bridgeCommand || '';
           bridgeUrlInput.value = savedMcp.bridgeUrl || settings.bridgeUrl;
           bridgeTokenInput.value = savedMcp.bridgeToken || '';
           bridgeRefreshTokenInput.value = savedMcp.bridgeRefreshToken || '';
           bridgeClientIdInput.value = savedMcp.bridgeClientId || '';
           bridgeClientSecretInput.value = savedMcp.bridgeClientSecret || '';
           maxStepsInput.value = savedMcp.maxAgentSteps || settings.maxAgentSteps;
+          syncBridgeTransportUi();
           let listed = null;
           if (typeof mcp.listTools === 'function') listed = await mcp.listTools();
           const tools = Array.isArray(listed) ? listed : ((listed && listed.tools) || []);
@@ -738,18 +769,14 @@ const SettingsView = (() => {
       onclick: async () => {
         bridgeResult.textContent = 'Connecting…';
         try {
-          const settings = normalizeBridgeSettings({
-            bridgeUrl: bridgeUrlInput.value,
-            bridgeToken: bridgeTokenInput.value,
-            bridgeRefreshToken: bridgeRefreshTokenInput.value,
-            bridgeClientId: bridgeClientIdInput.value,
-            bridgeClientSecret: bridgeClientSecretInput.value,
-            maxAgentSteps: maxStepsInput.value
-          });
+          const settings = normalizeBridgeSettings(collectBridgeForm());
           await saveBridgeSettings(window.Bridge, settings);
           state.config.mcp = { ...(state.config.mcp || {}), ...settings };
           const mcp = (window.Bridge && window.Bridge.mcp) || {};
-          if (typeof mcp.connect === 'function') await mcp.connect(settings.bridgeUrl, settings.bridgeToken);
+          if (typeof mcp.connect === 'function') {
+            if (settings.bridgeTransport === 'http') await mcp.connect(settings.bridgeUrl, settings.bridgeToken);
+            else await mcp.connect();
+          }
           let listed = null;
           if (typeof mcp.listTools === 'function') listed = await mcp.listTools();
           else if (typeof mcp.tools === 'function') listed = { tools: await mcp.tools() };
@@ -761,28 +788,53 @@ const SettingsView = (() => {
         }
       }
     });
+    const bridgeTransportRow = BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Transport' }), bridgeTransportSelect,
+      BMUtil.el('span', { class: 'hint', text: 'tim-mcp-bridge is a stdio server. Use HTTP only for a Streamable HTTP / SSE endpoint.' })
+    ]);
+    const bridgeCommandRow = BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Launcher command' }), bridgeCommandInput,
+      BMUtil.el('span', { class: 'hint', text: 'Command to start the stdio bridge. Leave empty to use tim-mcp-bridge from ~/.local/bin or PATH.' })
+    ]);
+    const bridgeUrlRow = BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Bridge URL' }), bridgeUrlInput,
+      BMUtil.el('span', { class: 'hint', text: 'Streamable HTTP endpoint, used only by the HTTP transport. Default http://127.0.0.1:8790/mcp.' })
+    ]);
+    const bridgeTokenRow = BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Bridge token' }), bridgeTokenInput,
+      BMUtil.el('span', { class: 'hint', text: 'Optional OAuth bearer token for the HTTP bridge. It is stored in config.json.' })
+    ]);
+    const bridgeRefreshRow = BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'Refresh token' }), bridgeRefreshTokenInput,
+      BMUtil.el('span', { class: 'hint', text: 'Lets Black Mirror renew an expired access token automatically.' })
+    ]);
+    const bridgeClientIdRow = BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'OAuth client ID' }), bridgeClientIdInput,
+      BMUtil.el('span', { class: 'hint', text: 'The client that owns the refresh token.' })
+    ]);
+    const bridgeClientSecretRow = BMUtil.el('div', { class: 'settings-row' }, [
+      BMUtil.el('span', { text: 'OAuth client secret' }), bridgeClientSecretInput,
+      BMUtil.el('span', { class: 'hint', text: 'Required only when the OAuth client has a secret.' })
+    ]);
+    const syncBridgeTransportUi = () => {
+      const isHttp = bridgeTransportSelect.value === 'http';
+      bridgeCommandRow.style.display = isHttp ? 'none' : '';
+      for (const row of [bridgeUrlRow, bridgeTokenRow, bridgeRefreshRow, bridgeClientIdRow, bridgeClientSecretRow]) {
+        row.style.display = isHttp ? '' : 'none';
+      }
+      oauthBridgeBtn.style.display = isHttp ? '' : 'none';
+    };
+    bridgeTransportSelect.addEventListener('change', syncBridgeTransportUi);
+    syncBridgeTransportUi();
     box.appendChild(BMUtil.el('div', { class: 'mcp-bridge-section' }, [
       BMUtil.el('h4', { text: 'MCP Bridge (tim-mcp-bridge)' }),
-      BMUtil.el('div', { class: 'settings-row' }, [
-        BMUtil.el('span', { text: 'Bridge URL' }), bridgeUrlInput,
-        BMUtil.el('span', { class: 'hint', text: 'Streamable HTTP endpoint. Default http://127.0.0.1:8790/mcp.' })
-      ]),
-      BMUtil.el('div', { class: 'settings-row' }, [
-        BMUtil.el('span', { text: 'Bridge token' }), bridgeTokenInput,
-        BMUtil.el('span', { class: 'hint', text: 'Optional OAuth bearer token for the HTTP bridge. It is stored in config.json.' })
-      ]),
-      BMUtil.el('div', { class: 'settings-row' }, [
-        BMUtil.el('span', { text: 'Refresh token' }), bridgeRefreshTokenInput,
-        BMUtil.el('span', { class: 'hint', text: 'Lets Black Mirror renew an expired access token automatically.' })
-      ]),
-      BMUtil.el('div', { class: 'settings-row' }, [
-        BMUtil.el('span', { text: 'OAuth client ID' }), bridgeClientIdInput,
-        BMUtil.el('span', { class: 'hint', text: 'The client that owns the refresh token.' })
-      ]),
-      BMUtil.el('div', { class: 'settings-row' }, [
-        BMUtil.el('span', { text: 'OAuth client secret' }), bridgeClientSecretInput,
-        BMUtil.el('span', { class: 'hint', text: 'Required only when the OAuth client has a secret.' })
-      ]),
+      bridgeTransportRow,
+      bridgeCommandRow,
+      bridgeUrlRow,
+      bridgeTokenRow,
+      bridgeRefreshRow,
+      bridgeClientIdRow,
+      bridgeClientSecretRow,
       BMUtil.el('div', { class: 'settings-row' }, [
         BMUtil.el('span', { text: 'Max agent steps' }), maxStepsInput,
         BMUtil.el('span', { class: 'hint', text: 'Safety cap for tool-call rounds (default 15).' })
@@ -1266,7 +1318,7 @@ const SettingsView = (() => {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     SettingsView, normalizeBridgeSettings, saveBridgeSettings, normalizeVoiceSettings, saveVoiceSettings,
-    DEFAULT_BRIDGE_URL, DEFAULT_MAX_AGENT_STEPS, DEFAULT_VOICE_SETTINGS,
+    DEFAULT_BRIDGE_URL, DEFAULT_BRIDGE_TRANSPORT, DEFAULT_BRIDGE_COMMAND, DEFAULT_MAX_AGENT_STEPS, DEFAULT_VOICE_SETTINGS,
     parseAllowedTools, normalizeSkillForm, validateSkillForm, buildSkillMarkdown, normalizeSkillsList
   };
 }

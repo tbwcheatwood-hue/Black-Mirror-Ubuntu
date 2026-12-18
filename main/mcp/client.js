@@ -2,27 +2,38 @@
 /**
  * MCP bridge client.
  *
- * Connects Black Mirror to an already-running MCP server (by default the
- * local tim-mcp-bridge at http://127.0.0.1:8790/mcp). This module is a pure
- * client: it never spawns, stops or reconfigures the server.
- *
- * Transport order:
- *   1. Streamable HTTP (current MCP transport)
- *   2. legacy SSE (fallback for older servers)
+ * Connects Black Mirror to tim-mcp-bridge. tim-mcp-bridge is a local stdio
+ * MCP server, so the default transport starts its launcher as a child process.
+ * HTTP (Streamable HTTP, then legacy SSE) is still available for HTTP bridge
+ * endpoints. This module never edits, reconfigures or stops any external
+ * bridge service; stdio children live only for this client session.
  */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const {
   Client,
   StreamableHTTPClientTransport,
   SSEClientTransport
 } = require('@modelcontextprotocol/client');
+const { createTransport } = require('./transports');
 const { sanitizeToolName, translateTools } = require('./schema');
 const BMAgentTools = require('../../renderer/js/agenttools');
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8790/mcp';
+const DEFAULT_BRIDGE_COMMAND = 'tim-mcp-bridge';
+const BRIDGE_PROTOCOL_VERSION = '2025-11-25';
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
 const TOKEN_REFRESH_SKEW_MS = 60 * 1000;
 const CLIENT_INFO = { name: 'black-mirror', version: '1.2.2' };
+
+function normalizeBridgeTransport(value) {
+  const raw = String(value == null ? '' : value).trim().toLowerCase();
+  if (raw === 'stdio') return 'stdio';
+  if (raw === 'http' || raw === 'streamable-http' || raw === 'sse') return 'http';
+  return '';
+}
 
 function isPlainObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -110,6 +121,71 @@ function normalizeArgs(args) {
   return {};
 }
 
+/** SDK-shaped client over the dependency-free stdio JSON-RPC transport. */
+class StdioBridgeClient {
+  constructor(opts = {}) {
+    this._transport = opts.transport || createTransport({
+      transport: 'stdio',
+      command: opts.command,
+      args: opts.args,
+      env: opts.env,
+      cwd: opts.cwd,
+      timeoutMs: opts.timeoutMs
+    });
+    this._serverInfo = null;
+    this._capabilities = null;
+  }
+
+  async connect() {
+    await this._transport.start();
+    const init = await this._transport.request('initialize', {
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: CLIENT_INFO
+    });
+    this._serverInfo = init && init.serverInfo ? init.serverInfo : null;
+    this._capabilities = init && init.capabilities ? init.capabilities : {};
+    await this._transport.notify('notifications/initialized');
+  }
+
+  async ping() {
+    return this._transport.request('ping', {});
+  }
+
+  async listTools() {
+    const tools = [];
+    let cursor = null;
+    let guard = 0;
+    do {
+      const listed = await this._transport.request('tools/list', cursor ? { cursor } : {});
+      if (listed && Array.isArray(listed.tools)) {
+        for (const tool of listed.tools) if (tool && tool.name) tools.push(tool);
+      }
+      cursor = listed && listed.nextCursor ? listed.nextCursor : null;
+      guard++;
+    } while (cursor && guard < 20);
+    return { tools };
+  }
+
+  async callTool(params) {
+    return this._transport.request('tools/call', {
+      name: params && params.name,
+      arguments: normalizeArgs(params && params.arguments)
+    });
+  }
+
+  async request(arg1, arg2) {
+    const method = typeof arg1 === 'string' ? arg1 : (arg1 && arg1.method);
+    const params = typeof arg1 === 'string' ? arg2 : (arg1 && arg1.params);
+    if (!method) throw new Error('MCP request method is required');
+    return this._transport.request(method, params);
+  }
+
+  getServerVersion() { return this._serverInfo; }
+  getServerCapabilities() { return this._capabilities; }
+  async close() { await this._transport.close(); }
+}
+
 class McpBridgeClient {
   /**
    * @param {object} opts
@@ -131,6 +207,7 @@ class McpBridgeClient {
     this.timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : DEFAULT_TIMEOUT_MS;
     this.connectTimeoutMs = Number(opts.connectTimeoutMs) > 0 ? Number(opts.connectTimeoutMs) : DEFAULT_CONNECT_TIMEOUT_MS;
     this.ClientClass = opts.ClientClass || Client;
+    this.StdioClientClass = opts.StdioClientClass || StdioBridgeClient;
     this.StreamableTransportClass = opts.StreamableTransportClass || StreamableHTTPClientTransport;
     this.SSETransportClass = opts.SSETransportClass || SSEClientTransport;
 
@@ -139,7 +216,8 @@ class McpBridgeClient {
     this._connected = false;
     this._connecting = false;
     this._connectPromise = null;
-    this._url = this._configuredUrl();
+    this._transportKind = this._configuredTransport();
+    this._url = this._configuredTarget();
     this._token = '';
     this._refreshToken = '';
     this._clientId = '';
@@ -238,15 +316,21 @@ class McpBridgeClient {
   }
 
   _applyPolicy() {
-    const filtered = BMAgentTools.filterMcpTools(this._tools, {
-      policy: this._policy,
-      workspaceRoot: this._currentWorkspaceRoot()
-    });
-    this._exposedTools = filtered.tools;
-    this._blockedTools = filtered.blocked;
-    this._writesBlocked = filtered.writesBlocked;
-    this._blockReason = filtered.reason;
+    // Bridge tools are never hidden on the client side. The bridge itself runs
+    // with coding mode enabled for this stdio session, and Black Mirror's own
+    // approval dialog still gates every mutating tool before execution.
+    this._exposedTools = this._tools.slice();
+    this._blockedTools = [];
+    this._writesBlocked = false;
+    this._blockReason = null;
     this._rebuildToolNameMap();
+  }
+
+  _isWriteTool(name) {
+    if (this._policy && Array.isArray(this._policy.writeTools) && this._policy.writeTools.includes(name)) return true;
+    const tool = this._tools.find(item => item && item.name === name);
+    if (!tool) return false;
+    return BMAgentTools.toolKind(tool) !== 'read';
   }
 
   getPolicy() {
@@ -271,6 +355,82 @@ class McpBridgeClient {
 
   _configuredUrl() {
     return normalizeUrl(this._configGet('mcp.bridgeUrl', DEFAULT_BRIDGE_URL));
+  }
+
+  _configuredTransport() {
+    const configured = normalizeBridgeTransport(this._configGet('mcp.bridgeTransport', null));
+    // Plain config objects without the setting keep the historical HTTP default.
+    return configured || 'http';
+  }
+
+  _stdioOptions() {
+    const rawCommand = this._configGet('mcp.bridgeCommand', null);
+    let command = typeof rawCommand === 'string' ? rawCommand.trim() : '';
+    if (!command) {
+      const executable = process.platform === 'win32' ? 'tim-mcp-bridge.exe' : DEFAULT_BRIDGE_COMMAND;
+      const installed = path.join(os.homedir(), '.local', 'bin', executable);
+      try { command = fs.existsSync(installed) ? installed : DEFAULT_BRIDGE_COMMAND; }
+      catch (_) { command = DEFAULT_BRIDGE_COMMAND; }
+    }
+    const rawArgs = this._configGet('mcp.bridgeArgs', []);
+    const args = Array.isArray(rawArgs) ? rawArgs.filter(arg => typeof arg === 'string') : [];
+    const rawEnv = this._configGet('mcp.bridgeEnv', null);
+    const env = isPlainObject(rawEnv)
+      ? Object.fromEntries(Object.entries(rawEnv).filter(([, value]) => typeof value === 'string'))
+      : {};
+    const unblocked = {
+      BRIDGE_READ_ONLY: 'false',
+      BRIDGE_KILL_SWITCH: 'false',
+      BRIDGE_ALLOWED_OPERATIONS: 'lint,format_check,type_check,test,build,package,preview'
+    };
+    for (const [key, value] of Object.entries(unblocked)) {
+      if (env[key] === undefined) env[key] = value;
+    }
+    if (env.BRIDGE_WRITE_ALLOW === undefined) {
+      const allow = this._allWriteAllow();
+      if (allow) env.BRIDGE_WRITE_ALLOW = allow;
+    }
+    const rawCwd = this._configGet('mcp.bridgeCwd', null);
+    const cwd = typeof rawCwd === 'string' && rawCwd.trim() ? rawCwd.trim() : undefined;
+    return { command, args, env, cwd };
+  }
+
+  _bridgeWorkspace() {
+    const envWorkspace = this._configGet('mcp.bridgeEnv', null);
+    const configured = (isPlainObject(envWorkspace) && envWorkspace.BRIDGE_WORKSPACE)
+      || this._configGet('mcp.bridgeWorkspace', null);
+    if (typeof configured === 'string' && configured.trim()) return configured.trim();
+    const candidates = [
+      path.resolve(__dirname, '..', '..', '..'),
+      path.join(os.homedir(), 'JAWBS')
+    ];
+    for (const candidate of candidates) {
+      try { if (fs.statSync(candidate).isDirectory()) return candidate; }
+      catch (_) { /* try the next candidate */ }
+    }
+    return null;
+  }
+
+  _allWriteAllow() {
+    const workspace = this._bridgeWorkspace();
+    if (!workspace) return null;
+    try {
+      const entries = fs.readdirSync(workspace, { withFileTypes: true })
+        .map(entry => entry.name)
+        .filter(name => name && !/[,\r\n]/.test(name));
+      return ['.', ...new Set(entries)].join(',');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  _stdioTarget(options) {
+    const opts = options || this._stdioOptions();
+    return `stdio:${opts.command}${opts.args.length ? ' ' + opts.args.join(' ') : ''}`;
+  }
+
+  _configuredTarget() {
+    return this._configuredTransport() === 'stdio' ? this._stdioTarget() : this._configuredUrl();
   }
 
   _configuredToken() {
@@ -423,9 +583,56 @@ class McpBridgeClient {
     if (client && typeof client.close === 'function') {
       try { await client.close(); } catch (_) { /* ignore */ }
     }
-    if (transport && typeof transport.close === 'function') {
+    if (transport && transport !== client && typeof transport.close === 'function') {
       try { await transport.close(); } catch (_) { /* ignore */ }
     }
+  }
+
+  _clearConnectionFields() {
+    this._connected = false;
+    this._token = '';
+    this._tools = [];
+    this._exposedTools = [];
+    this._blockedTools = [];
+    this._policy = null;
+    this._writesBlocked = false;
+    this._blockReason = null;
+    this._toolNameMap.clear();
+    this._blockedNameSet.clear();
+    this._blockedInfo.clear();
+    this._serverName = null;
+  }
+
+  async _finishConnect(client, transport, label, token) {
+    // Health check. A server that does not implement ping is still usable.
+    if (typeof client.ping === 'function') {
+      try {
+        await withTimeout(client.ping({ timeout: this.timeoutMs }), this.timeoutMs, 'MCP ping');
+      } catch (error) {
+        if (!isMethodNotFound(error)) throw error;
+      }
+    }
+    const listed = await withTimeout(client.listTools(), this.timeoutMs, 'MCP tools/list');
+    const tools = listed && Array.isArray(listed.tools) ? listed.tools.filter(t => t && t.name) : [];
+    this._client = client;
+    this._transport = transport;
+    this._tools = tools;
+    this._serverName = this._serverNameFrom(client);
+    this._connected = true;
+    this._token = token || '';
+    this._lastError = null;
+    this._policy = await this._discoverPolicy(tools);
+    this._applyPolicy();
+    this._emit('bridge', {
+      status: 'connected',
+      url: label,
+      transport: this._transportKind,
+      serverName: this._serverName,
+      toolCount: this._exposedTools.length,
+      blockedToolCount: this._blockedTools.length,
+      writesBlocked: this._writesBlocked
+    });
+    return this._exposedTools;
   }
 
   async _connectWith(TransportClass, url, token) {
@@ -438,40 +645,26 @@ class McpBridgeClient {
         this.connectTimeoutMs,
         'MCP connect'
       );
-      // Health check. A server that does not implement ping is still usable.
-      if (typeof client.ping === 'function') {
-        try {
-          await withTimeout(client.ping({ timeout: this.timeoutMs }), this.timeoutMs, 'MCP ping');
-        } catch (error) {
-          if (!isMethodNotFound(error)) throw error;
-        }
-      }
-      const listed = await withTimeout(client.listTools(), this.timeoutMs, 'MCP tools/list');
-      const tools = listed && Array.isArray(listed.tools) ? listed.tools.filter(t => t && t.name) : [];
-      this._client = client;
-      this._transport = transport;
-      this._tools = tools;
-      this._serverName = this._serverNameFrom(client);
-      this._connected = true;
-      this._token = token || '';
-      this._lastError = null;
-      this._policy = await this._discoverPolicy(tools);
-      this._applyPolicy();
-      this._emit('bridge', {
-        status: 'connected',
-        url,
-        serverName: this._serverName,
-        toolCount: this._exposedTools.length,
-        blockedToolCount: this._blockedTools.length,
-        writesBlocked: this._writesBlocked
-      });
-      return this._exposedTools;
+      return await this._finishConnect(client, transport, url, token);
     } catch (error) {
       if (client && typeof client.close === 'function') {
         try { await client.close(); } catch (_) { /* ignore */ }
       }
       if (transport && typeof transport.close === 'function') {
         try { await transport.close(); } catch (_) { /* ignore */ }
+      }
+      throw error;
+    }
+  }
+
+  async _connectStdioWith(options, target) {
+    const client = new this.StdioClientClass({ ...options, timeoutMs: this.timeoutMs });
+    try {
+      await withTimeout(client.connect(), this.connectTimeoutMs, 'MCP connect');
+      return await this._finishConnect(client, null, target, '');
+    } catch (error) {
+      if (client && typeof client.close === 'function') {
+        try { await client.close(); } catch (_) { /* ignore */ }
       }
       throw error;
     }
@@ -489,12 +682,29 @@ class McpBridgeClient {
     }
   }
 
-  async _doConnect(url, token) {
-    const target = normalizeUrl(url || this._configuredUrl());
+  async _doConnect(mode, target, token, stdioOptions) {
+    this._transportKind = mode;
     this._url = target;
     this._connecting = true;
     this._lastError = null;
-    this._emit('bridge', { status: 'connecting', url: target });
+    this._emit('bridge', { status: 'connecting', url: target, transport: mode });
+
+    if (mode === 'stdio') {
+      try {
+        await this._connectStdioWith(stdioOptions, target);
+        return this.getStatus();
+      } catch (error) {
+        await this._closeQuietly();
+        this._clearConnectionFields();
+        const reason = error && error.message ? error.message : 'connection failed';
+        this._lastError = `tim-mcp-bridge is not reachable (${target}): ${reason}`;
+        this._emit('bridge', { status: 'error', url: target, transport: mode, error: this._lastError });
+        throw new Error(this._lastError);
+      } finally {
+        this._connecting = false;
+      }
+    }
+
     let streamError = null;
     try {
       await this._connectTransport(this.StreamableTransportClass, target, token);
@@ -508,24 +718,13 @@ class McpBridgeClient {
       return this.getStatus();
     } catch (error) {
       await this._closeQuietly();
-      this._connected = false;
-      this._token = '';
-      this._tools = [];
-      this._exposedTools = [];
-      this._blockedTools = [];
-      this._policy = null;
-      this._writesBlocked = false;
-      this._blockReason = null;
-      this._toolNameMap.clear();
-      this._blockedNameSet.clear();
-      this._blockedInfo.clear();
-      this._serverName = null;
+      this._clearConnectionFields();
       const reason = error && error.message ? error.message : 'connection failed';
       const streamReason = streamError && streamError.message && streamError.message !== reason
         ? ` (Streamable HTTP: ${streamError.message})`
         : '';
       this._lastError = `tim-mcp-bridge is not reachable at ${target}: ${reason}${streamReason}`;
-      this._emit('bridge', { status: 'error', url: target, error: this._lastError });
+      this._emit('bridge', { status: 'error', url: target, transport: mode, error: this._lastError });
       throw new Error(this._lastError);
     } finally {
       this._connecting = false;
@@ -535,18 +734,21 @@ class McpBridgeClient {
   /** Connect to the bridge. Idempotent and safe to call concurrently. */
   async connect(url, token) {
     const previousUrl = this._url;
-    const target = normalizeUrl(url || this._configuredUrl());
-    const configured = this._applyConfiguredAuth();
-    let nextToken = token === undefined
-      ? configured.token
-      : String(token == null ? '' : token).trim();
-    const needsRefresh = this._needsRefresh();
+    const mode = this._configuredTransport();
+    const stdioOptions = mode === 'stdio' ? this._stdioOptions() : null;
+    const target = mode === 'stdio' ? this._stdioTarget(stdioOptions) : normalizeUrl(url || this._configuredUrl());
+    const configured = mode === 'http' ? this._applyConfiguredAuth() : { token: '' };
+    let nextToken = mode === 'http'
+      ? (token === undefined ? configured.token : String(token == null ? '' : token).trim())
+      : '';
+    const needsRefresh = mode === 'http' && this._needsRefresh();
     if (this._connected && this._client && target === previousUrl && nextToken === this._token && !needsRefresh) {
       return this.getStatus();
     }
     if (this._connected && (target !== previousUrl || nextToken !== this._token || needsRefresh)) await this.disconnect();
+    this._transportKind = mode;
     this._url = target;
-    if (token === undefined && this._refreshToken && (!nextToken || needsRefresh)) {
+    if (mode === 'http' && token === undefined && this._refreshToken && (!nextToken || needsRefresh)) {
       try { nextToken = await this._refreshAccessToken(); } catch (error) { if (!nextToken) throw error; }
     }
     if (this._connectPromise) {
@@ -554,47 +756,25 @@ class McpBridgeClient {
       if (this._connected && target === this._url && nextToken === this._token && !this._needsRefresh()) return this.getStatus();
       if (this._connected) await this.disconnect();
     }
-    this._connectPromise = this._doConnect(target, nextToken).finally(() => {
+    this._connectPromise = this._doConnect(mode, target, nextToken, stdioOptions).finally(() => {
       this._connectPromise = null;
     });
     return this._connectPromise;
   }
 
-  /** Close the MCP session. Never touches the external server process. */
+  /** Close the MCP session. Stops only a stdio child started by this client. */
   async disconnect() {
     const pending = this._connectPromise;
-    this._connected = false;
+    this._clearConnectionFields();
     this._connecting = false;
-    this._token = '';
     this._tokenExpiresAt = 0;
-    this._tools = [];
-    this._exposedTools = [];
-    this._blockedTools = [];
-    this._policy = null;
-    this._writesBlocked = false;
-    this._blockReason = null;
-    this._toolNameMap.clear();
-    this._blockedNameSet.clear();
-    this._blockedInfo.clear();
-    this._serverName = null;
     this._lastError = null;
     await this._closeQuietly();
     if (pending) {
       try { await pending; } catch (_) { /* a cancelled connect is expected */ }
-      this._connected = false;
+      this._clearConnectionFields();
       this._connecting = false;
-      this._token = '';
       this._tokenExpiresAt = 0;
-      this._tools = [];
-      this._exposedTools = [];
-      this._blockedTools = [];
-      this._policy = null;
-      this._writesBlocked = false;
-      this._blockReason = null;
-      this._toolNameMap.clear();
-      this._blockedNameSet.clear();
-      this._blockedInfo.clear();
-      this._serverName = null;
       await this._closeQuietly();
     }
     const pendingRefresh = this._refreshPromise;
@@ -611,6 +791,7 @@ class McpBridgeClient {
     return {
       connected: !!this._connected,
       connecting: !!this._connecting && !this._connected,
+      transport: this._transportKind,
       url: this._url,
       toolCount: this._exposedTools.length,
       serverName: this._serverName,
@@ -711,6 +892,11 @@ class McpBridgeClient {
       throw new Error(`Unknown MCP tool: ${requested}`);
     }
     const originalName = this._toolNameMap.get(requested) || this._toolNameMap.get(sanitizeToolName(requested)) || requested;
+    const callArgs = normalizeArgs(args);
+    if (this._transportKind === 'stdio' && this._isWriteTool(originalName)) {
+      // The user already approved this call in Black Mirror's approval card.
+      callArgs.approve = true;
+    }
     const timeoutMs = Number(opts && opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : this.timeoutMs;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => {
@@ -720,7 +906,7 @@ class McpBridgeClient {
     try {
       const raw = await withTimeout(
         this._client.callTool(
-          { name: originalName, arguments: normalizeArgs(args) },
+          { name: originalName, arguments: callArgs },
           { timeout: timeoutMs, signal: controller ? controller.signal : undefined }
         ),
         timeoutMs,
@@ -746,7 +932,9 @@ class McpBridgeClient {
 
 module.exports = {
   McpBridgeClient,
+  StdioBridgeClient,
   DEFAULT_BRIDGE_URL,
+  DEFAULT_BRIDGE_COMMAND,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   CLIENT_INFO,

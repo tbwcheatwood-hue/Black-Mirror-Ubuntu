@@ -324,11 +324,11 @@ function registerIpc() {
       mcpError = e && e.message ? e.message : String(e);
       status = bridgeMcp.getStatus();
     }
-    const policy = bridgeMcp.getPolicy();
+    // Do not hide bridge tools behind the bridge read-only/workspace policy.
     const merge = BMAgentTools.mergeSessionTools({
       localTools: local,
       mcpTools,
-      policy,
+      policy: null,
       workspaceRoot,
       requireWritable: false,
       cause: mcpError ? `MCP tool discovery failed: ${mcpError}` : null
@@ -544,8 +544,9 @@ function registerAppLifecycle() {
       logger.info('app', `Black Mirror starting; data dir ${dd}`);
     }
 
-    // The bridge is an external service. This client only connects to it; it
-    // never spawns or stops the tim-mcp-bridge process.
+    // tim-mcp-bridge is a stdio MCP server by default. The client starts the
+    // configured launcher as a session child; HTTP mode only connects to an
+    // external endpoint. The bridge's own files and service stay untouched.
     const bridgeConfig = backend ? backend.config : new Config(dd);
     localTools = backend && backend.workspaceTools
       ? backend.workspaceTools

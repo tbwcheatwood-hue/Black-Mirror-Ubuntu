@@ -15,6 +15,8 @@ const {
   normalizeBridgeSettings,
   saveBridgeSettings,
   DEFAULT_BRIDGE_URL,
+  DEFAULT_BRIDGE_TRANSPORT,
+  DEFAULT_BRIDGE_COMMAND,
   DEFAULT_MAX_AGENT_STEPS
 } = require('../renderer/js/views/settings');
 
@@ -154,7 +156,11 @@ describe('Agent Mode UI state', () => {
 
 describe('MCP bridge settings persistence', () => {
   test('normalizes defaults and clamps the agent step cap', () => {
+    assert.equal(DEFAULT_BRIDGE_TRANSPORT, 'stdio');
+    assert.equal(DEFAULT_BRIDGE_COMMAND, 'tim-mcp-bridge');
     assert.deepEqual(normalizeBridgeSettings({}), {
+      bridgeTransport: 'stdio',
+      bridgeCommand: null,
       bridgeUrl: DEFAULT_BRIDGE_URL,
       bridgeToken: null,
       bridgeRefreshToken: null,
@@ -163,6 +169,7 @@ describe('MCP bridge settings persistence', () => {
       maxAgentSteps: DEFAULT_MAX_AGENT_STEPS
     });
     assert.deepEqual(normalizeBridgeSettings({
+      bridgeTransport: 'http',
       bridgeUrl: ' http://127.0.0.1:9999/mcp ',
       bridgeToken: ' tok ',
       bridgeRefreshToken: ' refresh ',
@@ -170,6 +177,8 @@ describe('MCP bridge settings persistence', () => {
       bridgeClientSecret: ' secret ',
       maxAgentSteps: '7'
     }), {
+      bridgeTransport: 'http',
+      bridgeCommand: null,
       bridgeUrl: 'http://127.0.0.1:9999/mcp',
       bridgeToken: 'tok',
       bridgeRefreshToken: 'refresh',
@@ -182,16 +191,26 @@ describe('MCP bridge settings persistence', () => {
     assert.equal(normalizeBridgeSettings({ maxAgentSteps: 'nope' }).maxAgentSteps, 15);
   });
 
+  test('normalizes stdio transport and the launcher command', () => {
+    const stdio = normalizeBridgeSettings({ bridgeTransport: ' STDIO ', bridgeCommand: ' /opt/tim-mcp-bridge ' });
+    assert.equal(stdio.bridgeTransport, 'stdio');
+    assert.equal(stdio.bridgeCommand, '/opt/tim-mcp-bridge');
+    assert.equal(normalizeBridgeSettings({ bridgeCommand: '   ' }).bridgeCommand, null);
+    assert.throws(() => normalizeBridgeSettings({ bridgeTransport: 'ftp' }), /stdio or http/);
+  });
+
   test('rejects a bridge URL without http(s)', () => {
     assert.throws(() => normalizeBridgeSettings({ bridgeUrl: 'ftp://127.0.0.1/mcp' }), /http:\/\/ or https:\/\//);
   });
 
-  test('saves bridgeUrl, token and maxAgentSteps through the settings bridge', async () => {
+  test('saves transport, command, bridgeUrl, tokens and maxAgentSteps through the settings bridge', async () => {
     const calls = [];
     const bridge = {
       setConfig: async (key, value) => { calls.push([key, value]); return value; }
     };
     const saved = await saveBridgeSettings(bridge, {
+      bridgeTransport: 'http',
+      bridgeCommand: ' /opt/tim-mcp-bridge ',
       bridgeUrl: 'http://127.0.0.1:8790/mcp',
       bridgeToken: ' tok ',
       bridgeRefreshToken: ' refresh ',
@@ -200,6 +219,8 @@ describe('MCP bridge settings persistence', () => {
       maxAgentSteps: 9
     });
     assert.deepEqual(saved, {
+      bridgeTransport: 'http',
+      bridgeCommand: '/opt/tim-mcp-bridge',
       bridgeUrl: 'http://127.0.0.1:8790/mcp',
       bridgeToken: 'tok',
       bridgeRefreshToken: 'refresh',
@@ -208,6 +229,8 @@ describe('MCP bridge settings persistence', () => {
       maxAgentSteps: 9
     });
     assert.deepEqual(calls, [
+      ['mcp.bridgeTransport', 'http'],
+      ['mcp.bridgeCommand', '/opt/tim-mcp-bridge'],
       ['mcp.bridgeUrl', 'http://127.0.0.1:8790/mcp'],
       ['mcp.bridgeToken', 'tok'],
       ['mcp.bridgeRefreshToken', 'refresh'],
@@ -222,7 +245,7 @@ describe('MCP bridge settings persistence', () => {
     const bridge = { setConfig: async (key, value) => { calls.push([key, value]); return value; } };
     const saved = await saveBridgeSettings(bridge, { bridgeToken: '   ' });
     assert.equal(saved.bridgeToken, null);
-    assert.deepEqual(calls[1], ['mcp.bridgeToken', null]);
+    assert.deepEqual(calls.find(([key]) => key === 'mcp.bridgeToken'), ['mcp.bridgeToken', null]);
   });
 
   test('fails clearly when the settings bridge is unavailable', async () => {
